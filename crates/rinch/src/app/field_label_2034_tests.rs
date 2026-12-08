@@ -1,7 +1,7 @@
 //! A press on a field component's label focuses its field, on desktop
 //! (issue #2034).
 //!
-//! `rinch-components/tests/field_label_for_2034.rs` pins the markup — the
+//! `rinch-components/tests/it/field_label_for_2034.rs` pins the markup — the
 //! label's `for` is the field's id. Turning that `for` into focus is the
 //! runtime's label activation (#866), so the five `for` cases here wait for
 //! it. `Select` does not: its trigger is a `div`, which no `for` can reach on
@@ -83,7 +83,7 @@ fn by_class(app: &RinchApp, class: &str) -> u64 {
         .nodes
         .iter()
         .find(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|one| one == class))
         })
@@ -155,7 +155,7 @@ fn a_press_on_the_select_label_focuses_the_trigger() {
         let d = doc.borrow();
         d.tree
             .get(trigger)
-            .and_then(|n| n.attributes.get("aria-expanded").cloned())
+            .and_then(|n| n.attributes().get("aria-expanded").map(str::to_owned))
     };
     assert_eq!(expanded.as_deref(), Some("false"));
 }

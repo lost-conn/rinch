@@ -6,7 +6,7 @@
 //! `set_layer_shell_changes_and_size` falls back to `request_surface_size`
 //! for it and the turn's one request is the one size request it records.
 //! The commits themselves, on a compositor, are pinned live by
-//! `tests/layer_one_commit_2464.rs`.
+//! `tests/it/layer_one_commit_2464.rs`.
 
 use super::*;
 use crate::shell::layer_shell::LayerTurn;
@@ -168,7 +168,7 @@ impl winit::window::Window for AtOnceWindow {
 
 /// An event loop with no OS behind it, for the drain.
 #[derive(Debug, Default)]
-struct NoOsLoop;
+pub(super) struct NoOsLoop;
 
 impl winit::event_loop::ActiveEventLoop for NoOsLoop {
     fn create_proxy(&self) -> winit::event_loop::EventLoopProxy {

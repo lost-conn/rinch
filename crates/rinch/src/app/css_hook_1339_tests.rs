@@ -131,7 +131,7 @@ fn finish_transitions(app: &mut RinchApp) {
         }
         app.resolve_and_repaint(VIEWPORT.0 + 0.5 * round as f32, VIEWPORT.1);
         let doc = app.doc.as_ref().unwrap();
-        if doc.borrow().tree.active_transitions.is_empty() {
+        if doc.borrow().tree.animations.active_transitions.is_empty() {
             return;
         }
     }
@@ -156,7 +156,7 @@ fn nodes_with_class(app: &RinchApp, class: &str) -> Vec<u64> {
         .nodes
         .iter()
         .filter(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|one| one == class))
         })
@@ -191,7 +191,11 @@ fn probe(app: &RinchApp, marker: &str) -> u64 {
         .tree
         .nodes
         .iter()
-        .filter(|(_, n)| n.attributes.get("data-probe").is_some_and(|v| v == marker))
+        .filter(|(_, n)| {
+            n.attributes()
+                .get("data-probe")
+                .is_some_and(|v| v == marker)
+        })
         .map(|(id, _)| id)
         .collect();
     assert_eq!(found.len(), 1, "expected one `[data-probe={marker}]`");
@@ -213,7 +217,7 @@ fn has_class(app: &RinchApp, node: u64, class: &str) -> bool {
     let d = doc.borrow();
     d.tree
         .get(node)
-        .and_then(|n| n.attributes.get("class").cloned())
+        .and_then(|n| n.attributes().get("class").map(str::to_owned))
         .is_some_and(|c| c.split_whitespace().any(|one| one == class))
 }
 
@@ -241,6 +245,7 @@ fn animations(app: &RinchApp, node: u64) -> usize {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
     d.tree
+        .animations
         .active_animations
         .get(&node)
         .map(|v| v.len())
@@ -251,6 +256,7 @@ fn is_paused(app: &RinchApp, node: u64) -> bool {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
     d.tree
+        .animations
         .active_animations
         .get(&node)
         .and_then(|v| v.first())

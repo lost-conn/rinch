@@ -7,7 +7,7 @@
 //! says why not: with `native-menus` building the native bar registers the
 //! chords, without them the wrapped component arms them as it mounts.
 
-use super::with_menu_bar_in_document;
+use super::menu_bar::with_menu_bar_in_document;
 use crate::app::RinchApp;
 use crate::menu::{Menu, MenuItem};
 use rinch_core::dom::{NodeHandle, RenderScope};
@@ -82,7 +82,7 @@ fn with_class(app: &RinchApp, class: &str) -> Vec<u64> {
         .nodes
         .iter()
         .filter(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|one| one == class))
         })

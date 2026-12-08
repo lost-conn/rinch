@@ -69,7 +69,7 @@ fn send(app: &mut RinchApp, event: PlatformEvent) {
 }
 
 fn has_class(n: &rinch_dom::Node, class: &str) -> bool {
-    n.attributes
+    n.attributes()
         .get("class")
         .is_some_and(|c| c.split_whitespace().any(|one| one == class))
 }
@@ -81,7 +81,7 @@ fn row_box(app: &RinchApp, value: &str) -> (f32, f32, f32, f32) {
         .tree
         .nodes
         .iter()
-        .find(|(_, n)| n.attributes.get("data-value").map(String::as_str) == Some(value))
+        .find(|(_, n)| n.attributes().get("data-value") == Some(value))
         .map(|(id, _)| id)
         .unwrap_or_else(|| panic!("no row {value}"));
     let content = d.tree.nodes[li]
@@ -351,11 +351,15 @@ fn a_plain_tree_scrolls_at_mains_cost_and_a_draggable_one_pays_for_its_rows() {
         notches.push(notch);
     }
     let px = |f: &FrameStats| f.get(Counter::ClipMaskPx);
-    // The whole frame, as on main.
+    // The whole frame, as on main, but for the rows the notch brings into
+    // view: layout shaped them out of view, so they were evicted
+    // (`text_residency`) and the paint that first draws them shapes them
+    // again — as in `perf_regression_tests`' "wheel scroll, 500 rows".
     expect_frame(
         "a plain tree's second wheel notch",
         &notches[0],
         &[
+            (Counter::TextLayoutsRestored, 2),
             (Counter::LayoutResolves, 1),
             (Counter::LayoutSkippedPaintOnly, 1),
             (Counter::PaintFrames, 1),

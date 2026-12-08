@@ -62,7 +62,7 @@ impl RinchDocument {
     pub(crate) fn note_style_text_changed(&mut self, node_id: RawNodeId) {
         if self.is_style_element(node_id) {
             self.style_elements_stale = true;
-            self.tree.styles_dirty = true;
+            self.tree.invalidation.styles_dirty = true;
         }
     }
 
@@ -100,7 +100,7 @@ impl RinchDocument {
             });
         if changed {
             self.style_elements_stale = true;
-            self.tree.styles_dirty = true;
+            self.tree.invalidation.styles_dirty = true;
         }
     }
 
@@ -322,6 +322,11 @@ impl RinchDocument {
         let invalidated = {
             let guard = self.tree.guard.read();
             let guards = StylesheetGuards::same(&guard);
+            // A rebuilt cascade can change what equal rule nodes compute
+            // (registered custom properties, layer order): `cascade_sharing`.
+            if self.stylist.stylesheets_have_changed() {
+                self.tree.cascade_sharing.clear();
+            }
             let invalidations = self.stylist.flush(&guards);
             // 0.22 returns the set after a forced-dirty flush (viewport, DPR,
             // theme) too; only a sheet change here is ours to apply.
@@ -339,13 +344,13 @@ impl RinchDocument {
             for (nid, _) in self.tree.nodes.iter() {
                 self.tree.nodes[nid].stylo_element_data.clear();
             }
-            self.tree.style_roots.clear();
+            self.tree.invalidation.style_roots.clear();
             crate::node::invalidate_sibling_marks();
-            self.tree.full_style_walk = true;
+            self.tree.invalidation.full_style_walk = true;
         } else {
-            self.tree.style_roots.push(html_id);
+            self.tree.invalidation.style_roots.push(html_id);
         }
-        self.tree.styles_dirty = true;
+        self.tree.invalidation.styles_dirty = true;
         true
     }
 }

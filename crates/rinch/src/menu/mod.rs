@@ -408,7 +408,7 @@ impl Default for Menu {
 }
 
 /// Decomposed menu entry for consumption by platform backends (e.g., ksni on Linux).
-#[cfg(feature = "system-tray")]
+#[cfg(all(feature = "system-tray", target_os = "linux"))]
 pub(crate) enum MenuEntryKind {
     Item {
         label: String,
@@ -429,7 +429,7 @@ pub(crate) enum MenuEntryKind {
     },
 }
 
-#[cfg(feature = "system-tray")]
+#[cfg(all(feature = "system-tray", target_os = "linux"))]
 impl Menu {
     /// Consume the menu and return its entries for platform-specific conversion.
     pub(crate) fn take_entries(self) -> Vec<MenuEntryKind> {
@@ -2720,7 +2720,7 @@ mod tests {
         assert_eq!(shortcut_count(), shortcuts);
     }
 
-    /// The ksni shape, which is the worst case: `tray.rs` mints a fresh
+    /// The ksni shape, which is the worst case: the tray mints a fresh
     /// `ksni-{N}` id from a monotonic counter for every item on every build, so
     /// a rebuilt tray never reuses a key and cannot overwrite its own previous
     /// entries. Only releasing the previous build's token bounds it.
@@ -2918,7 +2918,7 @@ mod tests {
     /// nothing to replace its build, so its token has to take the chords back
     /// down — otherwise a removed widget goes on running its callback and goes
     /// on calling `preventDefault` on its host page for the rest of the session
-    /// (measured in Chrome 153; `rinch-web/tests/menu_bar_shortcuts.rs` is the
+    /// (measured in Chrome 153; `rinch-web/tests/it/components/menu_bar_shortcuts.rs` is the
     /// browser half of this pair).
     #[test]
     fn dropping_the_token_disarms_the_chords_it_armed() {

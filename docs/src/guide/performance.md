@@ -222,6 +222,9 @@ assert_eq!(frame.get(Counter::TaffyRootComputes), 0, "a colour change must not l
 | Text | `shape_measure_ifc` / `shape_measure_text` | Parley layouts built inside the Taffy measure function |
 | | `ifc_rebreak_at_width` | Parley layouts an IFC root's measure built a second time, at the width it answered: a box sized by its content wider than the room it was offered has the lines of its own width (#2425). None when the room's lines have no soft wrap and no atomic inline: they are already those lines (#2540) |
 | | `shape_ifc_build` | Parley layouts built by `build_ifc_layouts` (the layouts paint uses) |
+| | `text_layouts_evicted` | IFC roots whose shaped lines were dropped because paint stopped drawing them, or never drew them (`rinch_dom::text_residency`) |
+| | `text_layouts_restored` | Evicted IFC roots shaped again: drawn by paint again (scrolled back into view), or read by a hit test or a query. Not counted in `shape_ifc_build` |
+| | `text_restore_mismatches` | Restored roots whose lines were not the dropped ones, laid out again. A finding whenever it is not 0 |
 | | `relative_span_refreshes` | IFC roots whose kept lines had their relative inline offsets moved without a rebuild (an inset change, a containing block's new height) |
 | | `shape_atomic_inline` | Parley layouts built while sizing an `inline-block`/`-flex`/`-grid` box |
 | | `ellipsis_builds` | `text-overflow: ellipsis` cuts found, one per laid-out root with an overflowing line (the cut is drawn at paint, #1100) |
@@ -234,11 +237,12 @@ assert_eq!(frame.get(Counter::TaffyRootComputes), 0, "a colour change must not l
 | | `ifc_signature_changes` | Roots a structural pass found new or changed, and so re-measures; every other root keeps its cached measures and paint layout |
 | | `ifc_hang_passes` / `ifc_hang_lines` | Parley layouts broken a second time to commit lines again where CSS ends them: a soft wrap next to an inline element's padding (#1426), at a `white-space` seam around atomic inlines or `pre` spaces (#1238, #1243), after an inline box parley placed by its emergency branch (#1081), or in overflowing `break-spaces` spaces (#1043) — at most one per layout, however many lines it fixes — and the lines those passes re-broke. Until parley 0.12 they also hung preserved spaces, moved breaks off hung NBSPs and fixed trailing white space and justification (#1018, #1218, #1042, #1056); parley does those itself now |
 | | `ifc_unglue_rebreaks` | Breaks of one line made to move a line break parley put after an overflowing no-break space (#1218): a handful per such line, logarithmic in the length of an NBSP-glued chain (a galloping search). parley 0.11.1 hung such an NBSP; 0.12 does not, and no shape in the suite reaches it now |
-| | `ifc_phantom_rebreaks` | Parley layouts broken once more to drop the empty line parley commits after an inline box too wide for its line (#1050), or after a forced break — a `<br>`, a preserved newline — that ends the text (#1172; CSS makes a line after the last forced break only when something follows it). A min-content measure of a paragraph that ends in an atomic inline pays one, since at width 0 every box is too wide, and so does every layout of a paragraph or text leaf that ends in a forced break |
+| | `ifc_phantom_rebreaks` | Parley layouts broken once more to drop the empty line parley commits after a forced break — a `<br>`, a preserved newline — that ends the text (#1172; CSS makes a line after the last forced break only when something follows it). Every layout of a paragraph or text leaf that ends in a forced break pays one. (A paragraph ending in an inline box too wide for its line paid one too, and its min-content measure always did, until parley stopped leaving an empty line after the box, #1050 / #2944.) |
 | Layout | `layout_resolves`, `layout_skipped_paint_only`, `layout_skipped_text_only` | `resolve_layout` calls, and how many of them took each early return |
 | | `ifc_setup_passes` | IFC structural setup passes, scoped or whole-document |
 | | `ifc_scoped_passes`, `ifc_scope_containers`, `ifc_scope_nodes` | Passes scoped to the formatting containers a structural change reached, and how many containers and nodes they set up again. Everything else keeps its splices, boxes, marks and Taffy cache |
-| | `ifc_full_passes`, `ifc_full_{initial,theme,unattributed}` | Passes over the whole document, and why: the first layout, a whole-document restyle, or `NodeTree::ifc_dirty` written directly with no reason |
+| | `text_leaves_made`, `text_leaves_freed` | Taffy leaves a structural pass made for text that may be laid out by Taffy (a flex or grid item's text), and the ones the marking pass freed because an inline formatting context claimed the text. Text inside an IFC has no Taffy node; a steady `freed` beside `made` is text given a leaf only to lose it in the same pass |
+| | `ifc_full_passes`, `ifc_full_{initial,theme,unattributed}` | Passes over the whole document, and why: the first layout, a whole-document restyle, or `IfcState::ifc_dirty` written directly with no reason |
 | | `taffy_root_computes` | Root Taffy computes (the same count as `NodeTree::taffy_computes`) |
 | | `taffy_measure_calls` | Calls to the measure function during root computes |
 | | `inline_block_computes` | Standalone Taffy computes that size an atomic inline |
@@ -271,6 +275,7 @@ assert_eq!(frame.get(Counter::TaffyRootComputes), 0, "a colour change must not l
 | | `filter_cache_hits` | Filtered elements drawn from the image kept from an earlier paint: nothing inside them changed, so no raster and no filter, one image draw (#2719) |
 | | `text_lines_culled` | Lines of text paint skipped without drawing a glyph, because their ink — each glyph's face bounding box where it is drawn, faux bold, a relative inline element's offset, the straight decorations — cannot reach the window, the clips the painter has open or a partial repaint's damage (#2314). Counted per pass (a shadow's pass and the text's each count). The paint cull is per node and a long paragraph is one node: before, every line was drawn, a glyph-atlas lookup per glyph |
 | | `image_draws` | Images painted, on either painter (#2769): one per `<img>` whose decoded image was drawn and one per `background-image` `url()` layer drawn on an element — once per element and layer, however many tiles it repeats into or draw calls it takes. Counted after the cull, so an image outside the window, the open clips or a partial repaint's damage (a background's tiles, not just its box) counts nothing, nor does an `<img>` still showing its placeholder. SVG files count like raster images. Gradients, `mask-image`, `border-image` and live frame sources (`RenderSurface`, video, `GameViewport`) do not count, and a filtered element drawn from its kept raster (`filter_cache_hits`) does not redraw the images inside it. The first frame carrying it is the first that showed a picture |
+| | `image_cache_sweeps` / `image_cache_evictions` | Sweeps of the document's image cache for pictures no node uses any more, and the entries they dropped. A sweep walks the node slab once and runs only at a layout after the cache grew past twice what the last sweep kept and past its floor (64 entries or 32 MiB of decoded pixels), so a frame that loads no new picture never sweeps. A source used again after its entry was dropped loads again |
 | Present | `soft_presents` / `soft_presents_skipped` | Software frames copied into the window's surface, and software redraws that presented nothing because the surface already showed that frame (a Wayland surface keeps its last buffer; a configure at the same size changed no pixel, #2698) |
 | Glyphs (both painters) | `glyph_atlas_hits` / `glyph_atlas_misses` | Glyphs drawn from the glyph-mask atlas, and glyphs rasterised (then kept). A mask is per font, device size and quarter-pixel x position, so a glyph moved by a fraction of a pixel can miss. A steady frame has no misses |
 | | `glyph_atlas_uploads` | GPU only: masks a Vello scene drew for the first time (each becomes the image Vello uploads once and keeps while it is drawn). Vello's own re-uploads, after a renderer is made again or its atlas ran short, are not counted |
@@ -388,12 +393,12 @@ and `layer_px`), and on a redraw of a cached scene, which encodes nothing. When 
 frame is painted twice (something over a split surface reads its backdrop, or
 the split memory cap refused a surface) only the pass that is rendered counts.
 
-`crates/rinch-dom/tests/window_tiles_tests.rs` pins the fixtures, with exact
+`crates/rinch-dom/tests/it/clip_damage_and_culling/window_tiles_tests.rs` pins the fixtures, with exact
 numbers through a real `VelloPainter`.
 
 ## The committed baselines
 
-`crates/rinch-dom/tests/perf_counter_baselines.rs` runs the paths that matter
+`crates/rinch-dom/tests/it/perf_counter_baselines.rs` runs the paths that matter
 for responsiveness on a 40-row list and asserts today's counter values:
 
 - idle
@@ -436,7 +441,7 @@ a toggle on 500 and 2000 rows, with and without a `display: contents` wrapper
 per row. Run them in release:
 
 ```text
-cargo test --release -p rinch-dom --test perf_counter_baselines -- --ignored --nocapture
+cargo test --release -p rinch-dom --test it -- perf_counter_baselines:: --ignored --nocapture
 ```
 
 ## The regression scenarios
@@ -445,7 +450,7 @@ Three more files hold scenarios under the same exact-count contract. They are
 new files rather than new rows in the two above so that parallel performance
 PRs do not collide in one file.
 
-- `crates/rinch-dom/tests/perf_regression_scenarios.rs` has one scenario per
+- `crates/rinch-dom/tests/it/perf_regression_scenarios.rs` has one scenario per
   **increment site** of every counter that has more than one site. `shape_paint`
   has three (a `<select>` label, an `<input>` value, and text with no cached
   layout — a constructed state since #904, when an `inline-flex` label stopped
@@ -547,16 +552,16 @@ Actual frame:
 `--test-threads=1` so the frames do not interleave:
 
 ```text
-PERF_BASELINE_PRINT=1 cargo test -p rinch-dom --test perf_regression_scenarios -- --nocapture --test-threads=1
+PERF_BASELINE_PRINT=1 cargo test -p rinch-dom --test it -- perf_regression_scenarios:: --nocapture --test-threads=1
 PERF_BASELINE_PRINT=1 cargo test -p rinch --lib perf_regression -- --nocapture --test-threads=1
-PERF_BASELINE_PRINT=1 cargo test -p rinch-dom --test perf_counter_baselines -- --nocapture
+PERF_BASELINE_PRINT=1 cargo test -p rinch-dom --test it -- perf_counter_baselines:: --nocapture
 ```
 
 Run the shell scenarios with CI's feature set as well. The theme-toggle and
 `gpu` scenarios compile only with `theme` and with `gpu-renderer` (which `gpu` implies) or `embed`:
 
 ```text
-cargo test -p rinch --features desktop,embed,theme,clipboard,debug --lib perf_regression
+cargo test -p rinch --no-default-features --features desktop,embed,theme,clipboard,debug --lib perf_regression
 ```
 
 ### Reading a frame
@@ -598,20 +603,22 @@ workflow (`.github/workflows/perf.yml`) covers cost. It counts the
 **instructions** each hot path executes on a commit and on that commit's first
 parent, and fails when one count grew by more than a threshold. It runs:
 
-- on every **push to `main`**. Reviewed pull requests are merged into a batch
-  branch and land on `main` together (see `docs/internals/ci.md`), so the
-  pushed commit is a batch's merge commit and its first parent is the `main` it
-  landed on: each batch's cost is measured once, after it lands. A failure
-  there is a red `main`, fixed forward or reverted; no label excuses it.
-- on a **batch** pull request (head branch `batch/…`) only when it carries the
-  **`perf`** label, to see the cost before merging. It then counts the merge
-  commit GitHub builds for the PR against that commit's first parent, the tip
-  of `main` it was merged onto. Every run re-bases on `main` as it is at that
-  moment, so the Δ says what merging the PR would do now. Changes other PRs
-  landed on `main` are not counted against it.
+- on every **push to `main`**. Reviewed pull requests land on `develop`, and
+  `main` is promoted to a tested `develop` commit (see `docs/internals/ci.md`),
+  so a push to `main` is compared against the commit `main` was on before it
+  (`github.event.before`): each promotion's range is measured once. A failure
+  there is a red release check, fixed on `develop` or reverted; no label
+  excuses it.
+- on a pull request into `develop` only when it carries the **`perf`** label,
+  to see the cost before merging. It then counts the merge commit GitHub builds
+  for the PR against that commit's first parent, the tip of `develop` it was
+  merged onto. Every run re-bases on `develop` as it is at that moment, so the
+  Δ says what merging the PR would do now. Changes other PRs landed on
+  `develop` are not counted against it.
+- by hand (`workflow_dispatch`): a commit against its first parent, or against
+  the `base` input.
 
-Every other pull request, a batch without the label included, reports the job
-as skipped.
+Every other pull request reports the job as skipped.
 
 It counts instructions and not time because a hosted runner's timings move with
 whatever else shares the machine, while an instruction count moves only when
@@ -727,13 +734,14 @@ percent.
 
 A PR that makes a path more expensive on purpose can carry the
 **`perf-regression-accepted`** label. The label is read only by a run on a
-pull request, so it goes on the batch PR, together with `perf` so that the job
+pull request, so it goes on the PR, together with `perf` so that the job
 runs there before the merge. With the label, the regression is still
 reported, as a warning, and the job passes. Adding or removing either label
-runs the job again. A push to `main` has no such hatch. So does changing the PR's base branch to `main`: that run
+runs the job again. A push to `main` has no such hatch. A run started by changing the PR's base branch to `develop` reads them too: that run
 comes from `.github/workflows/base-changed.yml`, which calls `perf.yml`, and
-its check is named `perf / instruction-counts`. A docs-only batch PR with the
-`perf` label, which the `Perf` workflow otherwise skips, gets one run there. Say in the PR which benchmark moved and why, in the pull request
+its check is named `perf / instruction-counts`. A PR that changes only
+`docs/**` and `*.md` files is skipped there too, label or not, as it is on its
+own runs: its `instruction-counts` check reports as skipped, which passes. Say in the PR which benchmark moved and why, in the pull request
 template's *Performance* section, the same way a counter-baseline update does
 (see [The baselines are the contract](#the-baselines-are-the-contract)). The
 two checks complement each other. The baselines are exact and say *which* work
@@ -745,12 +753,12 @@ The comment is posted by a separate `comment` job, which is the only job with
 that carries the `<!-- rinch-perf-bench -->` marker **and** is authored by
 `github-actions[bot]`, so a human comment that quotes the marker is left alone.
 A pull request from a fork gets a read-only token and cannot comment. For those
-PRs the report is on the job's summary page only. A batch PR or a push to
+PRs the report is on the job's summary page only. A labelled PR or a push to
 `main` that changes only `docs/**` or Markdown files does not run the job.
 
 The cargo cache holds only dependency artifacts. A fresh checkout makes every
 workspace crate look stale to cargo, so those rebuild on every run anyway. Only
-a push to `main` writes the cache, and only when its key misses. The key hashes
+a push (to `develop` or `main`) writes the cache, and only when its key misses. The key hashes
 every `Cargo.lock` and `Cargo.toml`, the toolchain and the compiler environment.
 Pull requests only read it.
 

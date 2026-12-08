@@ -1,6 +1,6 @@
 //! #1543 at the shell: the scroll writers keep the offset on the device pixel
 //! grid, so scrolled content moves by whole device pixels (the pixel half is
-//! `rinch-dom/tests/scroll_device_snap_1543_tests.rs`).
+//! `rinch-dom/tests/it/scroll_and_transforms/scroll_device_snap_1543_tests.rs`).
 //!
 //! - The wheel keeps what a delta leaves below the grid, so a run of sub-pixel
 //!   deltas (a slow touchpad, which Wayland reports in fractions) still moves
@@ -35,7 +35,7 @@ fn mount() -> (RinchApp, u64, u64) {
         d.tree
             .nodes
             .iter()
-            .find(|(_, n)| n.attributes.get("class").is_some_and(|c| c == class))
+            .find(|(_, n)| n.attributes().get("class").is_some_and(|c| c == class))
             .map(|(id, _)| id)
             .expect("the node is in the document")
     };
@@ -113,7 +113,7 @@ fn scrolling_a_box_into_view_from_above_rounds_up_to_the_grid() {
     {
         let doc = app.doc.as_ref().expect("mounted").clone();
         let mut d = doc.borrow_mut();
-        d.tree.scroll_into_view_requests.push(t);
+        d.tree.scroll.scroll_into_view_requests.push(t);
         // A style write, so the frame runs the layout pass the scroll is
         // applied after.
         d.set_style(rinch_core::dom::NodeId(t), "outline", "1px solid red");
@@ -147,7 +147,7 @@ fn sub_pixel_horizontal_wheel_deltas_add_up() {
         d.tree
             .nodes
             .iter()
-            .find(|(_, n)| n.attributes.get("class").is_some_and(|c| c == "scroller"))
+            .find(|(_, n)| n.attributes().get("class").is_some_and(|c| c == "scroller"))
             .map(|(id, _)| id)
             .expect("the scroller")
     };
@@ -231,14 +231,14 @@ fn review_reveal_round_up_stays_in_range() {
         d.tree
             .nodes
             .iter()
-            .find(|(_, n)| n.attributes.get("class").is_some_and(|c| c == class))
+            .find(|(_, n)| n.attributes().get("class").is_some_and(|c| c == class))
             .map(|(id, _)| id)
             .unwrap()
     };
     let (s, t) = (find("scroller"), find("target"));
     {
         let mut d = doc.borrow_mut();
-        d.tree.scroll_into_view_requests.push(t);
+        d.tree.scroll.scroll_into_view_requests.push(t);
         d.set_style(rinch_core::dom::NodeId(t), "outline", "1px solid red");
     }
     app.resolve_and_repaint(VIEWPORT.0, VIEWPORT.1);
@@ -313,7 +313,7 @@ fn review_scrolling_up_to_reveal_keeps_the_top_visible() {
     {
         let doc = app.doc.as_ref().unwrap().clone();
         let mut d = doc.borrow_mut();
-        d.tree.scroll_into_view_requests.push(t);
+        d.tree.scroll.scroll_into_view_requests.push(t);
         d.set_style(rinch_core::dom::NodeId(t), "outline", "1px solid red");
     }
     app.resolve_and_repaint(VIEWPORT.0, VIEWPORT.1);
@@ -366,7 +366,7 @@ fn a_track_press_that_snaps_to_where_it_is_fires_nothing() {
         .tree
         .nodes
         .iter()
-        .find(|(_, n)| n.attributes.get("id").map(String::as_str) == Some("scroller"))
+        .find(|(_, n)| n.attributes().get("id") == Some("scroller"))
         .map(|(id, _)| id)
         .expect("the scroller");
     doc.borrow_mut()

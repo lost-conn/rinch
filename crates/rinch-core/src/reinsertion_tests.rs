@@ -14,8 +14,8 @@
 //! The rule, in one sentence: **`remove` detaches, `discard` retires**, and a
 //! reactive helper picks whichever matches what it knows about the subtree's
 //! future. The browser half is pinned in real Chrome by
-//! `crates/rinch-web/tests/reinsertion.rs`; the desktop half against the real
-//! `RinchDocument` by `crates/rinch-dom/tests/reinsertion_handle_tests.rs`.
+//! `crates/rinch-web/tests/it/document/reinsertion.rs`; the desktop half against the real
+//! `RinchDocument` by `crates/rinch-dom/tests/it/dom_lifecycle/reinsertion_handle_tests.rs`.
 //!
 //! # Each fixture is a pair
 //!
@@ -41,7 +41,7 @@
 //! gave signals and effects, applied to nodes.
 
 use crate::dom::mock::MockDomDocument;
-use crate::dom::{DomDocument, NodeHandle, NodeId, RenderScope};
+use crate::dom::{DomContent, DomDocument, DomTree, NodeHandle, NodeId, RenderScope};
 use crate::reactive::Signal;
 use crate::{for_each_dom_typed, match_dom, show_dom};
 use std::cell::RefCell;
@@ -142,7 +142,7 @@ fn a_removed_node_can_still_be_written_to() {
 /// write aimed at somebody else, since no backend re-issues an id it retired.
 ///
 /// Every backend retires since #723 (`rinch-dom` frees the node; its desktop
-/// twin is `rinch-dom/tests/reinsertion_handle_tests.rs`). Before it,
+/// twin is `rinch-dom/tests/it/dom_lifecycle/reinsertion_handle_tests.rs`). Before it,
 /// `rinch-dom`'s discard was a plain detach, and this fixture on the mock was
 /// what made re-attaching a discarded handle fail on the host instead of only
 /// in Chrome.

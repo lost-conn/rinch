@@ -216,6 +216,7 @@ The rich-text `Editor`'s props (`editor`, `content`, `read_only`, `spellcheck`) 
 | `onsubmit` | `Option<Callback>` | `None` | Fires on Enter key |
 | `spellcheck` | `Option<bool>` | `None` | Spellchecking for the field (#2862): `false` turns it off, `true` turns it on inside a subtree that turned it off, `None` inherits the nearest ancestor's `spellcheck` (on by default). See [Spellcheck](./spellcheck.md) |
 | `autocomplete` | `String` | `""` | The field's HTML `autocomplete` attribute (#3028), e.g. `username`, `email`, `current-password`, `new-password`, `one-time-code`, which password managers and the browser's autofill read. Empty writes no attribute (the browser's default). Accepts `{|| expr}`. On desktop it is kept on the element; there is no autofill there |
+| `inputmode` | `String` | `""` | The field's HTML `inputmode` attribute (#3048): which on-screen keyboard a touch device shows, one of `none`, `text`, `decimal`, `numeric`, `tel`, `search`, `email`, `url` (`numeric` gives a one-time-code field a digit pad). Empty writes no attribute (the browser's default). Accepts `{|| expr}`. On desktop it is kept on the element and changes nothing |
 
 ### Textarea
 
@@ -238,6 +239,7 @@ The rich-text `Editor`'s props (`editor`, `content`, `read_only`, `spellcheck`) 
 | `onchange` | `Option<InputCallback>` | `None` | Commit boundary (#226): fires once with the final value when the gesture ends (blur after a modification); only if the value changed since focus |
 | `spellcheck` | `Option<bool>` | `None` | Spellchecking for the field (#2862): `false` turns it off, `true` turns it on inside a subtree that turned it off, `None` inherits the nearest ancestor's `spellcheck` (on by default). See [Spellcheck](./spellcheck.md) |
 | `autocomplete` | `String` | `""` | The field's HTML `autocomplete` attribute (#3028), e.g. `username`, `email`, `current-password`, `new-password`, `one-time-code`, which password managers and the browser's autofill read. Empty writes no attribute (the browser's default). Accepts `{|| expr}`. On desktop it is kept on the element; there is no autofill there |
+| `inputmode` | `String` | `""` | The field's HTML `inputmode` attribute (#3048): which on-screen keyboard a touch device shows, one of `none`, `text`, `decimal`, `numeric`, `tel`, `search`, `email`, `url` (`numeric` gives a one-time-code field a digit pad). Empty writes no attribute (the browser's default). Accepts `{|| expr}`. On desktop it is kept on the element and changes nothing |
 
 ### PasswordInput
 
@@ -263,7 +265,9 @@ Custom Default: `toggle_visibility` defaults to `true`.
 | `ontoggle` | `Option<Callback>` | `None` | Fires when visibility toggled |
 | `oninput` | `Option<InputCallback>` | `None` | Receives `String` |
 | `onchange` | `Option<InputCallback>` | `None` | Commit boundary (#226): fires once with the final value when the gesture ends (blur after a modification, or Enter); only if the value changed since focus |
+| `onsubmit` | `Option<Callback>` | `None` | Fires on Enter key, as `TextInput`'s (#3048): the `onchange` commit runs first, then this |
 | `autocomplete` | `String` | `""` | The field's HTML `autocomplete` attribute (#3028), e.g. `username`, `email`, `current-password`, `new-password`, `one-time-code`, which password managers and the browser's autofill read. Empty writes no attribute (the browser's default), so a password manager may fill the field; before #3028 it was always `off`. Accepts `{|| expr}`. On desktop it is kept on the element; there is no autofill there |
+| `inputmode` | `String` | `""` | The field's HTML `inputmode` attribute (#3048): which on-screen keyboard a touch device shows, one of `none`, `text`, `decimal`, `numeric`, `tel`, `search`, `email`, `url` (`numeric` gives a one-time-code field a digit pad). Empty writes no attribute (the browser's default). Accepts `{|| expr}`. On desktop it is kept on the element and changes nothing |
 
 ### NumberInput
 
@@ -293,6 +297,7 @@ Custom Default: `toggle_visibility` defaults to `true`.
 | `oninput` | `Option<InputCallback>` | `None` | Receives `String` from direct text entry, and — uncontrolled — each stepper-written value |
 | `onchange` | `Option<InputCallback>` | `None` | Commit boundary (#226): fires once with the final value when the gesture ends (blur after a modification, or Enter); only if the value changed since focus |
 | `autocomplete` | `String` | `""` | The field's HTML `autocomplete` attribute (#3028), e.g. `username`, `email`, `current-password`, `new-password`, `one-time-code`, which password managers and the browser's autofill read. Empty writes no attribute (the browser's default). Accepts `{|| expr}`. On desktop it is kept on the element; there is no autofill there |
+| `inputmode` | `String` | `""` | The field's HTML `inputmode` attribute (#3048): which on-screen keyboard a touch device shows, one of `none`, `text`, `decimal`, `numeric`, `tel`, `search`, `email`, `url` (`numeric` gives a one-time-code field a digit pad). Empty writes no attribute (the browser's default). Accepts `{|| expr}`. On desktop it is kept on the element and changes nothing |
 
 ### Checkbox
 
@@ -550,6 +555,7 @@ Text input with inline color preview and dropdown ColorPicker.
 | `z_index` | `Option<i32>` | `None` | Stacking level of the open picker's panel; its click-catching backdrop stays one below and the field one above (defaults 100 / 99 / 101, #801) |
 | `spellcheck` | `Option<bool>` | `None` | Spellchecking for the colour text field (#2862), as `TextInput`'s. A code with a digit is never checked (the default skip rules) |
 | `autocomplete` | `String` | **`"off"`** | The colour text field's HTML `autocomplete` attribute (#3028). Off by default: the picker opens below the field, where the browser would list remembered entries, and a native `<input type="color">` has no autofill. Empty writes no attribute; any other value is written as given |
+| `inputmode` | `String` | `""` | The field's HTML `inputmode` attribute (#3048): which on-screen keyboard a touch device shows, one of `none`, `text`, `decimal`, `numeric`, `tel`, `search`, `email`, `url` (`numeric` gives a one-time-code field a digit pad). Empty writes no attribute (the browser's default). Accepts `{|| expr}`. On desktop it is kept on the element and changes nothing |
 
 `size` and `radius` were declared but unread until #263. **`size` always
 resolves to a step, `radius` does not**: an unrecognised `size` falls back to
@@ -1695,7 +1701,7 @@ Custom Default: `level_offset` defaults to `"md"`, `expand_on_click` defaults to
 | `expand_on_click` | `bool` | **`true`** | Click expands/collapses |
 | `select_on_click` | `bool` | `false` | Click selects |
 | `render_node` | `Option<RenderTreeNode>` | `None` | Custom node renderer |
-| `onselect` | `Option<ValueCallback<String>>` | `None` | A row was selected: by a plain click or Enter, by Space, or by the cursor in a single-select tree with `keyboard`. Not by a Ctrl-click, a Shift run or Ctrl+A |
+| `onselect` | `Option<ValueCallback<String>>` | `None` | A row was selected: by a plain click or Enter, by Space, or by the cursor in a single-select tree with `keyboard`. Not by a Ctrl-click or a Shift run |
 | `onexpand` | `Option<ValueCallback<String>>` | `None` | |
 | `oncollapse` | `Option<ValueCallback<String>>` | `None` | |
 | `data_source` | `Option<Rc<dyn Fn() -> Vec<TreeNodeData>>>` | `None` | Reactive data source — when provided, root nodes update when this changes |
@@ -1710,12 +1716,15 @@ Custom Default: `level_offset` defaults to `"md"`, `expand_on_click` defaults to
 | `ondragend` | `Option<ValueCallback<()>>` | `None` | The drag ended, dropped anywhere or cancelled; after any drop |
 | `hover_expand_ms` | `u32` | **`600`** | How long a drag rests inside a collapsed row with children before it expands; `0` never expands |
 | `guides` | `bool` | `false` | A faint line down each expanded row's children, at `--tree-guide-offset` |
-| `keyboard` | `bool` | `false` | Keyboard navigation (needs `tree`): a cursor moved by the arrows, Home/End, PageUp/PageDown, Right/Left (expand or step in, collapse or step out), `*` (expand the cursor row's siblings) and type-ahead. The tree is one Tab stop (roving tabindex) |
+| `keyboard` | `bool` | `false` | Keyboard navigation (needs `tree`): a cursor moved by the arrows, Home/End, Right/Left (expand or step in, collapse or step out), `*` (expand the cursor row's siblings) and type-ahead. The tree is one Tab stop (roving tabindex). It takes no Ctrl, Cmd or Alt chord and neither PageUp nor PageDown (#3062): an app that wants Ctrl+A or paging binds it in `handle_key` |
 | `handle_key` | `Option<TreeKeyHandler>` | `None` | Every key a row of the tree gets, before the tree's own; `true` consumes it |
 | `oncursor` | `Option<ValueCallback<String>>` | `None` | The cursor came to rest on a row, `cursor_delay_ms` after the last move |
 | `cursor_delay_ms` | `u32` | **`120`** | How long the cursor rests before `oncursor`; `0` reports every move at once |
 | `label_of` | `Option<LabelOf>` | `None` | The text type-ahead matches for a row (its label when not given) |
 | `onselectionchange` | `Option<ValueCallback<Vec<String>>>` | `None` | The selection, top to bottom, each time a click or a key changes it, in a `multiple` tree only (see [Selecting several rows](components.md#selecting-several-rows)). Not called when nothing changed; a value whose row left the data is not reported |
+| `virtualize` | `bool` | `false` | Draw only the rows near the view (needs `tree`); the tree becomes its own scroll container and needs a bounded height. See [Large trees](components.md#large-trees-virtualize) |
+| `row_height` | `f32` | **`41.7`** | Every row's height in pixels under `virtualize` (a stock row's height); set it when `render_node` or a theme changes the rows' height. Below 1px, or not a number, it is taken as the default |
+| `overscan` | `usize` | **`8`** | How many rows `virtualize` draws beyond the view on either side |
 
 `drag_values`, `judge_drop`, `accepts_children`, `handle_key` and `label_of`
 are `Rc` closures and are not `on*` props, so `rsx!` does not wrap them:
@@ -1749,7 +1758,7 @@ the chevron expands without selecting the row.
 ### SortableList, SortableItem, SortableHandle
 
 Lists whose items drag within and between lists of the same `group`, by
-pointer or keyboard (guide: [Sortable Lists](sortable.md)).
+pointer, or by keyboard in a list with `keyboard` on (guide: [Sortable Lists](sortable.md)).
 
 **SortableList** — a flex row or column of items.
 
@@ -1760,16 +1769,18 @@ pointer or keyboard (guide: [Sortable Lists](sortable.md)).
 | `axis` | `SortAxis` | `Vertical` | `Vertical` or `Horizontal`: which way the items run, and which axis the place is read along |
 | `label` | `String` | `""` | The list's name in keyboard announcements (its `id` when empty) |
 | `disabled` | `bool` | `false` | Read-only: no drag starts from its items, none lands in it, no lift |
-| `lift_keys` | `Vec<String>` | `[]` | The `KeyEventData::key` values that lift and drop; Space and Enter when empty (`vec![" ".into()]` leaves Enter to the app) |
+| `keyboard` | `bool` | `false` | The keyboard drag (#3062): each item is a Tab stop (`tabindex="0"` unless the app set one) described by `aria-description`, the lift keys lift, the arrows move (into any list of the group), the lift key drops, Escape cancels. Off, the list takes no key and its items are Tab stops only if the app gives them a `tabindex` |
+| `lift_keys` | `Vec<String>` | `[]` | In a `keyboard` list, the `KeyEventData::key` values that lift and drop; Space and Enter when empty (`vec![" ".into()]` leaves Enter to the app) |
 | `judge` | `Option<SortJudge>` | `None` | Whether a move into this list may happen, asked live for every place on offer and again at the drop; a refusal's reason is drawn at the caret. Accepted when not given |
 | `ondrop` | `Option<ValueCallback<SortMove>>` | `None` | An accepted drop into this list. The component moves nothing: the app applies it to its data |
 | `ondropchange` | `Option<ValueCallback<Option<(SortMove, SortVerdict)>>>` | `None` | For a drag that started in this list: the move on offer and its verdict each time it changes; `None` when nothing is on offer and when the drag ends |
 | `drag_keys` | `Option<SortKeys>` | `None` | What a drag from an item of this list carries, in order (a selection). The item alone when not given, or when the answer leaves the item out. Not checked against any list; `from_list` names the pressed item's list only |
 | `preview` | `SortPreview` | `Clone` | What follows the pointer in a drag from this list: `Clone` (a translucent copy at the grab offset), `None`, `Snapshot` (the runtime's picture; desktop only), `Custom(SortPreviewFn)` |
 | `indicator` | `SortIndicator` | `Caret` | How a place in this list is shown: `Caret`, `Gap` (the items slide apart), `Both`, `None`. A refused place never opens a gap |
+| `slot` | `bool` | `false` | With a gap (`Gap` or `Both`): a box the size of what is carried where the drop lands, drawn only as `--rinch-sortable-slot-background` / `-border` / `-radius` style it. The list's own `::before` (positioned) or `::after` (in flow at its end), so no item's overflow clips it; off, a drag writes nothing of it and changes no layout. See [Sortable](sortable.md) |
 | `source` | `SortSource` | `Unchanged` | How this list's items look while a pointer drags them: `Unchanged`, `Dim`, `Collapse` (hidden, followers slide over), `Hide` |
 
-**SortableItem** — one item; focusable (`tabindex="0"`).
+**SortableItem** — one item; a Tab stop in a `keyboard` list (`tabindex="0"`), not otherwise.
 
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|

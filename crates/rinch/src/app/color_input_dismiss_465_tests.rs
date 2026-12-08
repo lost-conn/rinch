@@ -137,7 +137,7 @@ fn find_by_class(app: &RinchApp, class: &str) -> u64 {
         .nodes
         .iter()
         .find(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|one| one == class))
         })
@@ -150,7 +150,7 @@ fn has_class(app: &RinchApp, node_id: u64, class: &str) -> bool {
     let d = doc.borrow();
     d.tree
         .get(node_id)
-        .and_then(|n| n.attributes.get("class"))
+        .and_then(|n| n.attributes().get("class"))
         .is_some_and(|c| c.split_whitespace().any(|one| one == class))
 }
 
@@ -703,7 +703,7 @@ impl WithModal {
         while let Some(id) = at {
             let node = d.tree.get(id).expect("a hit node is in the tree");
             if node
-                .attributes
+                .attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|one| one == class))
             {
@@ -1169,7 +1169,7 @@ fn a_focus_move_into_the_panel_keeps_the_dropdown_open_1572() {
         let doc = f.field.app.doc.as_ref().unwrap();
         let mut d = doc.borrow_mut();
         let id = *d.tree.get(grid).unwrap().children.first().unwrap();
-        rinch_core::dom::DomDocument::set_attribute(
+        rinch_core::dom::DomContent::set_attribute(
             &mut *d,
             rinch_core::dom::NodeId(id),
             "tabindex",
@@ -1182,7 +1182,7 @@ fn a_focus_move_into_the_panel_keeps_the_dropdown_open_1572() {
         .resolve_and_repaint(VIEWPORT.0 + 1.0, VIEWPORT.1);
     {
         let doc = f.field.app.doc.as_ref().unwrap();
-        rinch_core::dom::DomDocument::focus_element(
+        rinch_core::dom::DomFocus::focus_element(
             &mut *doc.borrow_mut(),
             rinch_core::dom::NodeId(swatch),
         );

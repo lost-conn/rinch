@@ -8,7 +8,7 @@ Moved verbatim from `CLAUDE.md` on 2026-10-22 (the index there points here). New
 
 There is **one** icon system: the **`TablerIcon` enum** in `rinch-tabler-icons`, which is also what every component's icon prop takes (`Option<TablerIcon>`). There is no `Icon` enum in the workspace — an older curated `rinch-core` `Icon` enum was removed, so treat any doc comment or snippet still showing `Icon::CheckCircle` as stale.
 
-**The chrome glyphs the components draw themselves** (the close X, the chevrons, the check: `icons.rs`'s `close_icon_dom`, `close_icon_lines_dom`, `chevron_*_dom`, `chevrons_*_dom`, `check_dom`) are replaceable app-wide through the `IconSet` context (#2208). Each of those helpers first asks `replaced`, which reads `try_use_context::<IconSet>()` once, at render, and runs the slot's closure under `rinch_core::untracked_handler`; with no set or an empty slot it draws the built-in SVG as before. Where the built-in carried `width`/`height` (`close_icon_dom`) the replacement root is given them, and Accordion's gets the `rinch-accordion__chevron` class its rotation targets. A component's own icon prop is checked before the helper is called, so it still wins. `IconSet::tabler` drops Tabler's inline `1em` size so component CSS sizes the svg. Pinned by `crates/rinch-components/tests/chrome_glyphs_2208.rs`.
+**The chrome glyphs the components draw themselves** (the close X, the chevrons, the check: `icons.rs`'s `close_icon_dom`, `close_icon_lines_dom`, `chevron_*_dom`, `chevrons_*_dom`, `check_dom`) are replaceable app-wide through the `IconSet` context (#2208). Each of those helpers first asks `replaced`, which reads `try_use_context::<IconSet>()` once, at render, and runs the slot's closure under `rinch_core::untracked_handler`; with no set or an empty slot it draws the built-in SVG as before. Where the built-in carried `width`/`height` (`close_icon_dom`) the replacement root is given them, and Accordion's gets the `rinch-accordion__chevron` class its rotation targets. A component's own icon prop is checked before the helper is called, so it still wins. `IconSet::tabler` drops Tabler's inline `1em` size so component CSS sizes the svg. Pinned by `crates/rinch-components/tests/it/chrome_glyphs_2208.rs`.
 
 `TablerIcon` is **not** in the `rinch` prelude — the facade doesn't depend on `rinch-tabler-icons`. Any crate that names an icon variant (including one just passing `icon:` to a component) must depend on it directly.
 
@@ -87,7 +87,7 @@ Every one of these props is `Option<TablerIcon>`. The `rsx!` macro adds the `Som
 | `DropdownMenuItem` | `left_section`, `right_section` | `dropdown_menu.rs:483`, `:485` |
 | `Tab` | `left_section`, `right_section` | `tabs.rs:397`, `:399` |
 
-The `Tree` component takes its icons through data rather than a prop: `TreeNodeData::icon` (`tree.rs:56`), set with the `with_icon(TablerIcon)` builder.
+The `Tree` component takes its icons through data rather than a prop: `TreeNodeData::icon` (`tree/mod.rs`), set with the `with_icon(TablerIcon)` builder.
 
 `List` and `ListItem` also take `icon_node: Option<SectionRenderer>` (#2207), a marker node of the app's own (pass `Some(renderer)`), which wins over `icon` on the same component. Both reach the item through one private `Marker` enum (`list.rs`), so the default-icon patch below treats a list's node exactly as its Tabler default: once per item at render and again for late items, the renderer called once per item, an item's own `icon` or `icon_node` winning, and a defaulted item (`data-list-icon`) taking a new list's marker when it moves.
 
@@ -170,6 +170,37 @@ with no deferred queue and no drain site in any host — which is what the
 alternative would have needed, since `queue_main_callback` takes a `Send`
 closure (a `NodeHandle` is `!Send`) and `rinch-web` drains it nowhere.
 
+**An insertion observer is a cost on every insertion of its thread**, not only
+beneath its root: once `INSERT_COUNT` is above zero, each `NodeHandle`
+insertion walks its parent's ancestors through the registry. So a container
+registers one only for a default it really has to give. `SortableList` (#3062)
+registers one for good only with `keyboard` (a late item becomes a Tab stop,
+`offer_keyboard`). A plain list registers one only while the pending focus
+request names it (`sortable/focus.rs`): a keyboard drop into it, or a lift
+re-rendered over it, asks for the moved item to be focused once it is drawn
+(`request_focus`), which watches every plain list of the request's group (and
+id, when it names one) under a `Scope` of its own, and a plain list drawn
+while a request names it (`watch_if_named`) watches too. The watch is released
+when the request is satisfied (the list sees the item, `see_items`, or the
+timer finds it, `try_pending_focus`; a drop's request only once the list's
+order shows the drop applied, `sortable/landing.rs`), replaced by a newer
+request, dropped at the next drag (`begin`), when the focus leaves the lifted
+item while it is still connected (`leave_entry`), or when its list unmounts
+(`list_gone`). A request
+whose lists have all gone goes on the next turn of the event loop, not at
+once: a list re-rendered as a new node may go before its successor is drawn,
+and the request is for the successor. `rinch_core::dom::insert_observer_count`
+(hidden) is what the tests count (`sortable/focus_tests.rs`,
+`rinch/src/app/sortable_2091_tests/keyboard.rs`).
+
+The `tabindex="-1"` lent to a focused item that has none (`lend_tabindex`) is
+recorded in `LENT_TABINDEX` with the focus-leave entry that takes it back. The
+item's cleanup forgets the record (`forget_lent`); a lend sweeps the records
+of items the document has **retired** (`NodeHandle::is_retired`: discarded,
+or freed by `set_inner_html`, by a route that ran no cleanup), never of items
+that are only detached: one taken out and put back is the same node and still
+holds the lend, which its entry takes back when the focus leaves.
+
 `Breadcrumbs` takes both halves too (#2193): its separators are real
 `aria-hidden` spans appended to every item but the last, so a crumb that arrives
 or leaves changes which item needs one. `settle_separators` is idempotent — it
@@ -203,7 +234,7 @@ observers registered on the freed nodes, whose ids `rinch-dom` re-issues to the
 markup it parses). Each fires once, with the node whose children went, and
 neither fires the insertion half for what arrives. While no removal observer is
 registered on the thread `set_text` pays one `Cell` read; with one, a text node
-(every reactive `{|| text}`) pays a kind check (`DomDocument::is_text_node`,
+(every reactive `{|| text}`) pays a kind check (`DomTree::is_text_node`,
 default `false`; one JS getter on the web) and no child-list read, an element
 one read, two when it had children. `MockDomDocument` orphans / retires the
 children as the backends do. Not notified: a batched `DomUpdate::SetText` over
@@ -211,8 +242,8 @@ an element's children — `apply` holds the document mutably borrowed, and an
 observer edits the tree through `NodeHandle`s that borrow it again — so write
 over an element's children with `NodeHandle::set_text`. Pins:
 `late_child::tests::*_written_over_an_elements_children_*`,
-`rinch-dom/tests/child_list_replaced_1440_tests.rs`,
-`rinch-components/tests/stepper_text_over_children_1440.rs`. The two halves are separate
+`rinch-dom/tests/it/images_and_svg/child_list_replaced_1440_tests.rs`,
+`rinch-components/tests/it/stepper_text_over_children_1440.rs`. The two halves are separate
 registrations: `Stepper` takes both, `List` and `RadioGroup` only the first,
 since neither of their defaults can be changed by a row going away.
 
@@ -300,7 +331,7 @@ The pieces that follow from it:
   decline; a completed block's move out of the steps container happens either
   in `render`, before those observers are registered, or inside one of their
   callbacks, where late-child dispatch is suppressed. An empty step content is `:empty` and hidden
-  in the region too. Pins: `tests/stepper_content_2195.rs`, and the real
+  in the region too. Pins: `tests/it/stepper_content_2195.rs`, and the real
   stylesheet in `rinch/src/app/stepper_window_2195_tests.rs`.
 - **A `StepperCompleted` is not a position, and neither is anything inside it**
   (issue #741). The step walk skips that block: it is what a stepper shows
@@ -333,7 +364,7 @@ The pieces that follow from it:
   class write). Growing or shrinking one step at a time
   is still quadratic in the three reads, and a `for` row edited in place still
   renumbers the steps behind it twice (an insertion, then a removal).
-  `crates/rinch-components/tests/stepper_cost_748.rs` pins the per-step
+  `crates/rinch-components/tests/it/stepper_cost_748.rs` pins the per-step
   figures as differences between a 10-step and a 40-step stepper (three reads
   per settled step, three writes per renumbered one, writes that do not grow
   with the size) and the append and growth totals quoted here; the other
@@ -396,7 +427,7 @@ the `--opened` CSS hooks and scrolling with the page are unchanged.
   places nothing.
 
 Pins: `rinch/src/app/dropdown_viewport_1764_tests.rs` (desktop, the issue's
-measured cases, nested menus), `rinch-web/tests/dropdown_viewport_1764.rs`
+measured cases, nested menus), `rinch-web/tests/it/components/dropdown_viewport_1764.rs`
 (Chrome 155, Firefox 155), `floating::tests`.
 
 ## Field labels and ids
@@ -430,8 +461,8 @@ the `<input>` bubbles to the input group's toggle `data-rid`. A press on
 whose `htmlFor` click reaches its toggle, so it opens there; rinch does not
 match Mantine on this).
 
-Pins: `rinch-components/tests/field_label_for_2034.rs` (markup, uniqueness,
-app id), `rinch-web/tests/field_label_focus_2034.rs` (Chrome and Firefox),
+Pins: `rinch-components/tests/it/field_label_for_2034.rs` (markup, uniqueness,
+app id), `rinch-web/tests/it/focus/field_label_focus_2034.rs` (Chrome and Firefox),
 `rinch/src/app/field_label_2034_tests.rs` (desktop, through #866's label
 activation).
 
@@ -469,8 +500,8 @@ the one-class rule `.rinch-icon--close`, so an app's own rule outranks it; it
 was an inline `width`/`height` before #2199. The fixed English names became
 props with the old string as the empty default: `Loader::aria_label`
 ("Loading"), `CloseButton::aria_label` and `Alert::close_button_label`
-("Close"). Pins: `rinch-components/tests/button_loading_1334.rs`,
-`rinch-components/tests/loader_and_labels_2205.rs`, and the computed-style check
+("Close"). Pins: `rinch-components/tests/it/button_loading_1334.rs`,
+`rinch-components/tests/it/loader_and_labels_2205.rs`, and the computed-style check
 `rinch/src/app/decorative_pseudo_773_tests.rs::a_loading_button_draws_the_shared_loader_in_its_text_colour`.
 
 ## Component colour variables (#2200, #2201, #2204)
@@ -485,7 +516,7 @@ Every variant's rule reads the component's custom properties
   (`.rinch-alert--blue` …, so `info`/`success`/`warning`/`error` still map onto
   them) and Badge's fourteen `[data-color]` rules. The rendered tree for those
   names is unchanged (no inline style), and their shades are the ones the old
-  per-variant rules named: `rinch/tests/component_colors_2200.rs` paints each
+  per-variant rules named: `rinch/tests/it/component_colors_2200.rs` paints each
   against a swatch of the old value, beside #2879's light-scheme test;
 - **any other colour** sets them inline through `style_string()`, from
   `color_utils::color_tokens`: a raw CSS colour (`is_raw_css_color`) is the
@@ -531,4 +562,125 @@ width (it was written once, #2204). The modifier class goes on and off with
 max)`, exactly the value at the default 100) and is `aria-valuemax`. The width
 transition is `var(--rinch-progress-transition, width 200ms ease)`, the one
 Progress always had (Mantine animates width too); `none` makes it jump, as
-`<progress>` does. Pins: `rinch-components/tests/alert_badge_progress_2200.rs`.
+`<progress>` does. Pins: `rinch-components/tests/it/alert_badge_progress_2200.rs`.
+
+## The sortable slot (#3065)
+
+`SortableList::slot` (off by default; Pimble turns it on) puts a box the size
+of what is carried where a gap's drop lands. Off, `reflow` never calls
+`slot_at`, so no class, property or generated box is written and no layout
+changes. On, it is drawn by one `Slot { list, place }` per drag
+(`rinch-components/src/sortable/slot.rs`; the boxes it is placed from,
+`AxisBox`, are in `sortable/axis_box.rs`), always on the **list**, never on
+an item: an item's `overflow: hidden` used to clip a slot hung outside the
+item's box.
+
+- `SlotPlace::At { x, y, w, h }`: the list's `::before`
+  (`.rinch-sortable--slot`), `position: absolute` over the box written as
+  `--rinch-sortable-slot-x/-y/-width/-height`, in the list's padding-box frame.
+  It moves nothing. Used between items, and at the end of the source's own
+  collapsed list (the source still takes its room there).
+- `SlotPlace::End { size }`: the list's in-flow `::after`
+  (`.rinch-sortable--slot-into`), `--rinch-sortable-slot-size` along the axis,
+  so the list grows and a grid or wrapping row puts it where an appended item
+  goes. Used at the end of any other list, an empty one included.
+
+`slot_at` places `At` from the items' **laid-out** boxes, read with
+`NodeHandle::layout_box_in(list)` (`DomLayout::layout_box_in`: the untransformed
+border box in the container's padding-box frame; web sums
+`offsetLeft/Top` up the `offsetParent` chain with each intermediate
+`clientLeft/Top`, and desktop computes the same chain
+(`rinch-dom/src/dom_impl/layout/offset.rs`), each step from Taffy's unrounded
+layout rounded half up on its own as Chrome rounds `offsetLeft`; both `None`
+unless the list is on the item's offsetParent chain, so the list must stay
+positioned or otherwise a containing block for absolutes, the set the trait
+doc lists as measured in Chrome 158 and Firefox 160). `bounding_rect` would
+not do: on the web it includes the shift transforms. The flow direction comes
+from the geometry (`flows_forward`, the first two items on one line), so
+right-to-left and `*-reverse` rows work.
+The rule: the box of the item after the gap, plus its collapse shift, at its
+leading edge; if that falls before every line's start (a gap at a line break
+in the source's own collapsed list, where the items before it slid back a
+line), the item before the gap's shifted trailing edge plus the spacing
+instead. Every shift is written **along the flow** (`reflow` negates it in a
+backward list, `runs_forward`), so in a right-to-left or reversed row the
+items make room toward the flow's end and none is drawn over the slot (#3065
+review: they were shifted toward larger x there, over it); `slot_at` adds the
+translate as written. The pointer's mapping to a place is still forward-only
+(#3084). The spacing a gap opens by (`carried_extent`, `spacing_beside`) is
+measured between the facing edges of the pressed item and a neighbour **on
+its own line**: the next item, else the previous one, else (alone on its
+line) the first two items sharing any line, else 0. Measured against the next
+item in DOM order, a wrap or a grid took the distance across the line break
+(#3065 review), and measured one way only it came out negative in a
+right-to-left row. Pins: `crates/rinch/src/app/sortable_slot_tests.rs`, each placement
+checked as "the slot's painted box is where the dropped card then is" (column,
+wrap, grid, RTL, clipping card, both ends, empty list, off by default), and
+the spacing on the grabbed item's line (wrap, grid, alone on its line).
+
+## The windowed Tree (`virtualize`)
+
+`Tree { virtualize: true }` (with a `tree` state) puts only the rows near the
+view in the document. Pimble's explorer, 1,041 open rows, was 40,654 elements
+and 806 MB. 1,000 open rows in a 400px tree, laid out, go from 4,034
+elements to 79 (`crates/rinch/src/app/tree_virtual_tests.rs`); on the mock
+document, which has no layout and so draws the unmeasured 30-row window,
+from 4,031 to 156 (`crates/rinch-components/tests/it/tree_virtual.rs`).
+
+- **Files.** `tree/window.rs` is the pure arithmetic: `Flat` (the visible rows
+  pre-order, each with its path, depth, `aria-posinset`/`aria-setsize`; the
+  order `Shape::visible` walks, pinned by a test), `span` (rows within
+  `overscan` of the view), `reveal_scroll` (the "nearest" scroll) and
+  `drawn_rows` (the span plus pinned rows). `tree/virtual_render.rs` is the
+  DOM side (`VirtualState`, `render_windowed`, `reveal_row`, `note_data`).
+  `tree/row.rs` is the row's content box, shared with the nested renderer
+  (`render.rs`), so both draw identical rows.
+- **Why its own scroll container.** The window must hear every scroll. A
+  scroll handler on an ancestor would replace the app's (`data-onscroll` is
+  one id per element), and `bounds_signal` refreshes on layout, not on
+  scroll. So the `ul.rinch-tree` is `overflow-y: auto`
+  (`.rinch-tree--virtual`) and owns its `data-onscroll`.
+- **Why flat, absolutely placed rows.** Any subset of rows can then be drawn
+  at the place the full list would give it (`top = index × row_height`
+  inside `li.rinch-tree__window`, which is `rows × row_height` tall), with no
+  spacer arithmetic and no parent `ul` to keep. A row's indent and guides
+  come from its depth alone: every ancestor of a drawn row is expanded, so
+  each ancestor's guide runs through it (one `.rinch-tree__guide` per level
+  inside the row box).
+- **Keyed by value, equal by `same_row` + depth.** A row that only moves up
+  or down keeps its box; an effect per row moves its `top` and rewrites
+  `aria-posinset`/`aria-setsize` when the `Flat` memo changes. A row whose
+  depth changed (dropped into another parent) is drawn again.
+- **Pinned rows.** The keyboard's Tab stop (the cursor row, or row 0) stays
+  drawn wherever it is, so the roving tabindex and DOM focus survive a
+  scroll; the drag source (`VirtualState::source`, set at `dragstart`,
+  cleared in `end_drag`) stays drawn so its `dragend` fires.
+- **Every scroll moves the window.** Any scroll that moves the tree fires its
+  `onscroll`, a programmatic one too: an app's `set_scroll_top`, and the
+  scroll into view Tab focus makes (desktop queues those events and fires
+  them after the frame's layout; `focus-and-keyboard.md`, "Scroll into
+  view"). Before that, Shift+Tab back to a tree wheeled away from its
+  cursor row scrolled the row into view without telling the tree, and the
+  view was blank but for the pinned row (review of #3209; pinned by
+  `tabbing_back_to_a_tree_scrolled_away_from_its_cursor_draws_the_rows_around_it`).
+- **Keyboard reveals** go through `reveal_row`: it computes the nearest
+  scroll, calls `set_scroll_top` *and* sets the scroll signal itself, so the
+  row is drawn before the reveal returns (the scroll's own event comes after
+  the frame's layout), then flushes effects so the row exists before it is
+  focused. From inside an effect the flush is a no-op, so `follow_focus`
+  retries once in a `set_timeout(0)` (pinned by
+  `a_cursor_the_app_moves_off_the_window_takes_the_keyboard_once_drawn`).
+- **Where the rows start** (`VirtualState::origin`): the window's box in the
+  tree's padding-box frame (`NodeHandle::layout_box_in`), which is where
+  scroll offsets start; `.rinch-tree--virtual` is `position: relative` to be
+  the window's offset parent. The window's parent-relative layout y would
+  count the tree's border too.
+- **Drop depth.** `drag.rs::level_px` measures one level's width from two
+  drawn rows at different levels (the first root if drawn, else the
+  lowest-index row at another level), since row 0 may not be drawn.
+- **Limits.** Fixed row height only (`row_height`, default `DEFAULT_ROW_HEIGHT`
+  = 41.7, pinned against a laid-out stock row by
+  `the_stock_row_height_is_the_height_a_stock_row_lays_out_at`). A
+  `row_height` below 1px or not finite is taken as the default
+  (`window::usable_row_height`): rows of no height would all sit at the top
+  and every row would count as in view.

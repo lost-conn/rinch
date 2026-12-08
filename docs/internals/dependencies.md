@@ -9,7 +9,7 @@ Moved verbatim from `CLAUDE.md` on 2026-10-22 (the index there points here). New
 Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, Taffy, Parley, and dual rendering backends (Vello for GPU, tiny-skia for software). The goal is to provide a reactive GUI framework using HTML/CSS for layout.
 
 **Key dependencies:**
-- **rinch-dom** - HTML/CSS DOM implementation (Taffy for layout, Parley for text, Painter trait for rendering). Taffy is pinned at **0.14** in one place, `crates/rinch-dom/Cargo.toml`, and comes from rinch's fork (see **Taffy Fork** below) (its `[dependencies]` and `[dev-dependencies]` lines must agree, **features included**: rinch builds Taffy without the four default features it never reads — `content_size`, `calc`, `flexbox_balance`, `detailed_layout_info`; `float_layout` was the fifth until floats came in — which cost about 4% of a structural edit's instructions whether read or not (#1260), and a dev-dependency left on the defaults would unify them back into every test build; the vendored `crates/stylo-taffy` that used to pin it too was unused and was deleted with the 0.14 bump, #1236). 0.9 could not resolve a percentage `min-height`/`max-height` against a block containing block (its block algorithm hard-coded that basis as indefinite), so `min-height: 100%` silently collapsed to the content height. 0.12 numbered grid lines as `i16` and **panicked** on a grid past 32,767 lines (40,000 auto-placed rows, stacked `span`s, #1210) and on `repeat(auto-fill, 0px)` or `minmax(0px, 1fr)` at any width (#1231); 0.14 clamps each grid axis at **10,000 tracks** instead (css-grid-1 §7.2.4), which is not Chrome's geometry: every item past the 10,000th track lands in the last one and they overlap, so a grid of 10,001–32,767 lines that 0.12 laid out correctly now overlaps too (`crates/rinch-dom/tests/grid_line_overflow_tests.rs`). Both measure closures (`layout_engine.rs`, `ifc.rs`) return a `LayoutOutput` through `taffy::compute_leaf_layout` with the same `0.0` calc resolver 0.12 used, and set its first baseline (`ifc::with_first_baseline`, #1013): an IFC root's or text leaf's first Parley line's baseline plus the box's top padding and border, since Taffy measures from the border-box top. `ifc_measure_cache` keeps the baseline beside each size (`IfcMeasure`), and Taffy's block algorithm hands a block item its first in-flow child's, so flex/grid `align-items: baseline` lines items up by their first lines (`tests/flex_baseline_tests.rs`). It used to synthesize every item's from its bottom border edge. A **form control** still reports none and is aligned by its bottom edge (an `<input>` beside a 32px line sits 6px higher than Chrome's, #1273), and so is an image, which is right. An item whose first line holds an atomic inline (an `inline-block`, a `Button`) is aligned by that box's baseline since parley 0.12 (#663): beside a 32px line Chrome 156 puts the `A` at 0 and the item at 1, as rinch does (it put the `A` at 18 before, 9 before #1013), pinned by `an_items_first_line_holding_an_inline_block_is_aligned_by_its_baseline_issue_663`. `min_size`/`max_size` are `LengthPercentageAuto` in 0.14 (`DimensionValue::to_taffy_lpa`), and `size`/`flex_basis` carry the intrinsic keywords, which rinch hands over since #691 (see **Common Issues**). The bump itself moved layout in a few shapes, every one to Chrome 153's answer (`crates/rinch-dom/tests/taffy_014_layout_changes_tests.rs`): flex auto margins absorb free space **before** `justify-content` (0.12 justified first and pushed an auto-margin item off the end), a `min-height` parent keeps its last child's bottom margin inside it, and an empty scroll container's margins collapse through it — so a horizontal `Tabs` nested in a vertical `Tabs` now gets an inner panel 44px wide where 0.12 gave 85 (Chrome: 42.9). An editor table of more than 10,000 rows (which #1209 places by auto-placement past 9,999 tracks) now overlaps its rows from the 10,000th on, on desktop.
+- **rinch-dom** - HTML/CSS DOM implementation (Taffy for layout, Parley for text, Painter trait for rendering). Taffy is pinned at **0.14** in one place, `crates/rinch-dom/Cargo.toml`, and comes from rinch's fork (see **Taffy Fork** below) (its `[dependencies]` and `[dev-dependencies]` lines must agree, **features included**: rinch builds Taffy without the four default features it never reads — `content_size`, `calc`, `flexbox_balance`, `detailed_layout_info`; `float_layout` was the fifth until floats came in — which cost about 4% of a structural edit's instructions whether read or not (#1260), and a dev-dependency left on the defaults would unify them back into every test build; the vendored `crates/stylo-taffy` that used to pin it too was unused and was deleted with the 0.14 bump, #1236). 0.9 could not resolve a percentage `min-height`/`max-height` against a block containing block (its block algorithm hard-coded that basis as indefinite), so `min-height: 100%` silently collapsed to the content height. 0.12 numbered grid lines as `i16` and **panicked** on a grid past 32,767 lines (40,000 auto-placed rows, stacked `span`s, #1210) and on `repeat(auto-fill, 0px)` or `minmax(0px, 1fr)` at any width (#1231); 0.14 clamps each grid axis at **10,000 tracks** instead (css-grid-1 §7.2.4), which is not Chrome's geometry: every item past the 10,000th track lands in the last one and they overlap, so a grid of 10,001–32,767 lines that 0.12 laid out correctly now overlaps too (`crates/rinch-dom/tests/it/grid_line_overflow_tests.rs`). Both measure closures (`layout_engine.rs`, `ifc.rs`) return a `LayoutOutput` through `taffy::compute_leaf_layout` with the same `0.0` calc resolver 0.12 used, and set its first baseline (`ifc::with_first_baseline`, #1013): an IFC root's or text leaf's first Parley line's baseline plus the box's top padding and border, since Taffy measures from the border-box top. `ifc_measure_cache` keeps the baseline beside each size (`IfcMeasure`), and Taffy's block algorithm hands a block item its first in-flow child's, so flex/grid `align-items: baseline` lines items up by their first lines (`tests/it/block_flex_and_grid/flex_baseline_tests.rs`). It used to synthesize every item's from its bottom border edge. A **form control** still reports none and is aligned by its bottom edge (an `<input>` beside a 32px line sits 6px higher than Chrome's, #1273), and so is an image, which is right. An item whose first line holds an atomic inline (an `inline-block`, a `Button`) is aligned by that box's baseline since parley 0.12 (#663): beside a 32px line Chrome 156 puts the `A` at 0 and the item at 1, as rinch does (it put the `A` at 18 before, 9 before #1013), pinned by `an_items_first_line_holding_an_inline_block_is_aligned_by_its_baseline_issue_663`. `min_size`/`max_size` are `LengthPercentageAuto` in 0.14 (`DimensionValue::to_taffy_lpa`), and `size`/`flex_basis` carry the intrinsic keywords, which rinch hands over since #691 (see **Common Issues**). The bump itself moved layout in a few shapes, every one to Chrome 153's answer (`crates/rinch-dom/tests/it/block_flex_and_grid/taffy_014_layout_changes_tests.rs`): flex auto margins absorb free space **before** `justify-content` (0.12 justified first and pushed an auto-margin item off the end), a `min-height` parent keeps its last child's bottom margin inside it, and an empty scroll container's margins collapse through it — so a horizontal `Tabs` nested in a vertical `Tabs` now gets an inner panel 44px wide where 0.12 gave 85 (Chrome: 42.9). An editor table of more than 10,000 rows (which #1209 places by auto-placement past 9,999 tracks) now overlaps its rows from the 10,000th on, on desktop.
 - **parley** - Text shaping and line breaking, at **`0.12.0` from rinch's fork** (see **Parley Fork** below; from 0.11.1 by
   the parley 0.12 upgrade, Refs #624; Joe's decision of 2026-10-29). It was a git `rev` on an
   unmerged 22-commit "Floats WIP" branch off `v0.7.0` until #659; upstream landed that work in
@@ -23,7 +23,7 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     the container — plus an `ICU4X data error: No segmentation model for language: th` on stderr
     **twice per layout**. CJK is *not* affected (its breaking comes from Unicode line-break
     classes), so a CJK fixture cannot stand in for a Thai one.
-    `crates/rinch-dom/tests/complex_scripts_tests.rs` is the pin.
+    `crates/rinch-dom/tests/it/complex_scripts_tests.rs` is the pin.
     It is not free: the dictionaries cost about **+3.80 MB of stripped release binary**
     (measured on this host by #659's review, on a one-crate probe differing only in the parley
     dependency line — no `icu_*` crate is *added*, they were already in stylo's graph). It stays
@@ -33,8 +33,8 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
   - **`parley::Glyph::y` is Y-down** since parley #528 (0.8.0). The struct did not change, only the
     sign of what parley puts in it, so a consumer that subtracts it still compiles and still looks
     right in English: `y` is 0 for ordinary Latin shaping and non-zero only for mark positioning.
-    `crates/rinch-dom/src/paint/text.rs` **adds** it, in the main pass and the shadow pass alike;
-    `crates/rinch-dom/tests/glyph_y_ydown_tests.rs` is the pin, one fixture per site.
+    `crates/rinch-dom/src/paint/text/draw.rs` (the main pass) and `paint/text_shadow.rs` (the shadow pass) **add** it alike;
+    `crates/rinch-dom/tests/it/text_and_fonts/glyph_y_ydown_tests.rs` is the pin, one fixture per site.
   - **Break opportunities between printable ASCII characters are Chrome's, not UAX #14's**
     (#2369, #1910). parley's segmenter (ICU4X) follows UAX #14, which breaks after `/` (SY),
     `!` (EX), `|` (BA) and `}` (CL) before a letter: no rule keeps those pairs together, so
@@ -52,7 +52,7 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     parley's private one behind `CHROMIUM_LINE_BREAK_OVERRIDE`), and the seams pass's
     `ifc::TextBreaks` asks the same function, so both agree. Pairs with a space, a tab or a
     non-ASCII character are still UAX #14's, so CJK and Thai break as before.
-    `crates/rinch-dom/tests/url_line_break_2369_tests.rs` pins all 8,836 printable pairs
+    `crates/rinch-dom/tests/it/line_breaking/url_line_break_2369_tests.rs` pins all 8,836 printable pairs
     against Chrome 156, between letters and between digits
     (`tests/url_line_break_2369/chrome156_ascii_pairs.tsv`), and URLs beside CJK, Thai, a float
     and in table cells (a cell's min-content width is now the whole URL's, so a 150px table
@@ -69,14 +69,19 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     breaker and its min-content pass both lag the mode by one atom), and an IFC holding a
     `<wbr>` is broken at its width even when none of its text wraps (`IfcText::has_wbr`).
     Chrome 156: `aaaa<wbr>bbbb cc` in a `nowrap` or `pre` box 1px wide is `aaaa` / `bbbb cc`,
-    and its `min-content` is `bbbb cc`'s width (`tests/url_line_break_2369_tests.rs`). Not
-    Chrome's yet: a leading `<wbr>` in a 1px box gives Chrome an empty first line (rinch makes
-    none: parley takes no opportunity at a line's start), and so do two `<wbr>`s in a row
-    under `nowrap` (not under `normal`). The builders that set the override are the IFC, a flex or grid item's text leaf,
+    and its `min-content` is `bbbb cc`'s width (`tests/it/line_breaking/url_line_break_2369_tests.rs`). A
+    `<wbr>` that starts a line, where what follows does not fit, gives an empty line, as in
+    Chrome 158: `<wbr>aaaa` in a 1px box is an empty line, then `aaaa`, under every
+    `white-space`; two `<wbr>`s in a row give one between `aaaa` and `bbbb` under `nowrap` and
+    `pre`, not under `normal`. Where `aaaa` alone does not wrap, the `<wbr>`s' own
+    `white-space` decides: a `<wbr>` that does not wrap starts the line after `aaaa` (#2944:
+    Parley Fork item 21, each `<wbr>` pushed with its own mode as `StyleProperty::Wbr`, and
+    `ifc::chrome_break` has an opportunity between two ZWSPs, where UAX #14's LB7 has none;
+    `tests/it/line_breaking/wbr_empty_line_2944_tests.rs`, `tests/it/line_breaking/wbr_white_space_2944_differential.rs`). The builders that set the override are the IFC, a flex or grid item's text leaf,
     the paint fallback and `ComputedStyle::build_parley_layout`, so a `<textarea>`'s and an
     `<input>`'s text (`form_control::field_text_layout`, through it since #320) breaks as
     ordinary text does (#2387: a URL in a textarea broke after every `/`;
-    `tests/textarea_line_break_2387_tests.rs`).
+    `tests/it/forms_and_tables/textarea_line_break_2387_tests.rs`).
   - **`word-break` and `line-break`** (#2388) are read from Stylo
     (`ComputedStyle::word_break`, `line_break`) and handed to parley by every builder above: the
     IFC's root style and each span (`inline_style_props`; a `display: contents` element pushes a
@@ -90,7 +95,7 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     Not done: the seams pass's own breaks (`ifc::TextBreaks`, which a paragraph with seams, edge
     boxes or floats re-breaks lines by) are still `normal`'s, so a line it re-breaks inside
     `break-all` or `anywhere` text keeps the pair table's answer.
-    `tests/word_break_line_break_2388_tests.rs` (Chrome 156).
+    `tests/it/line_breaking/word_break_line_break_2388_tests.rs` (Chrome 156).
     **`overflow-wrap` is per span too** (#2625): `inline_style_props` pushes it beside
     `word-break`, where the IFC pushed only the root's, so `<span style="overflow-wrap:
     break-word">` broke nothing. A span's `anywhere` counts in a float's min-content width (parley's
@@ -128,7 +133,7 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     form control's own text (the UA sheet resets it), and a known difference: Chrome's min-content
     width leaves out a `hanging` indent on a line after a soft wrap (`alpha beta` under `17px
     hanging` at min-content is 41.11 there, 50.42 here). `::first-line` takes no `text-indent`
-    (rinch has no `::first-line` at all). `tests/text_indent_overflow_wrap_2628_2625_tests.rs`
+    (rinch has no `::first-line` at all). `tests/it/text_indent_overflow_wrap_2628_2625_tests.rs`
     (Chrome 157).
     A box with no room breaks at every opportunity (#2382): an IFC root's paint layout is
     broken at its content width even when that is 0 (`width: 0`, `max-width: 0`, a zero-width
@@ -143,8 +148,8 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     parley's `calculate_content_widths().min` (`node::unbroken_min_content`), so a float,
     inline-block, flex or grid item or table cell holding a `break-word` word wider than its
     room is the word's width on one line, as in Chrome 157; a box of given width still breaks
-    the word. `tests/break_word_min_content_2363_tests.rs`.
-    `crates/rinch-dom/tests/zero_width_line_break_2382_tests.rs`.
+    the word. `tests/it/line_breaking/break_word_min_content_2363_tests.rs`.
+    `crates/rinch-dom/tests/it/line_breaking/zero_width_line_break_2382_tests.rs`.
 
   What 0.12 changed, and what rinch does about it:
   - **Line boxes are CSS line boxes** (linebender/parley#697, #863, #864). A line holds the root
@@ -152,32 +157,32 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     with its own line height, and an inline box sits by its baseline (`InlineBox::baseline`,
     `None` = its bottom edge) and `vertical_align`. So #577 (a span's larger line height or font
     raises the line it shares) and #624 (a line holding only an atomic inline keeps the block's
-    line height) are parley's now: `tests/line_box_metrics_tests.rs`, ignored until 0.12, is live.
+    line height) are parley's now: `tests/it/line_box_metrics_tests.rs`, ignored until 0.12, is live.
     With the strut, a box lined up by its bottom grows its line by the strut's descent, so rinch
     hands parley each atomic inline's **baseline** (#663): `ifc::atomic_inline_baseline`, read
     when its detached compute is read back (`Node::atomic_baseline`) by walking the box's Taffy
     subtree to its last (an `inline-flex`/`inline-grid`: first) line, whose baseline the compute's
-    IFC and text-leaf measures record by content size (`NodeTree::atomic_line_baselines`); none
+    IFC and text-leaf measures record by content size (`AtomicInlineCaches::atomic_line_baselines`); none
     for a replaced element, a box with no line or `overflow` other than `visible`/`clip`. As
     Chrome 157 does, the last-line walk passes over an IFC with no content (the white space after
     a last block child, `EMPTY_IFC_BOX`: no line box, CSS 2.1 §9.4.2) and over a block
     container's table children at any depth through blocks (not a flex or grid item), so
     `<p>` then `<table>` lines the box up by the `<p>`'s line and a table alone by the box's
-    bottom (#2475, `tests/inline_block_baseline_2475_tests.rs`). A flex container's first line
+    bottom (#2475, `tests/it/inline_formatting/inline_block_baseline_2475_tests.rs`). A flex container's first line
     is its first in-flow item's, and an item with none (empty, or only collapsible white space,
     which `first_line_baseline` skips as the last-line walk does) gives the item's border-box
     bottom (css-flexbox-1 §8.5): the walk does not go on to the next item (#2580,
     only when no item is baseline-aligned, none has a non-zero `order` and the direction is not
     reversed, where the first item in DOM order is the one Chrome picks; otherwise it still takes
     the first item with a line, which matches Chrome 157 in the shapes pinned there,
-    `tests/inline_flex_first_baseline_2580_tests.rs`); an
+    `tests/it/inline_formatting/inline_flex_first_baseline_2580_tests.rs`); an
     `<input>` by its centred text (`form_control::input_baseline`, from the primary font's
     ascent and descent in `CharMetrics`). The baseline is in the IFC content signature, a box that
     became an atomic inline by a restyle is measured before the IFC around it
     (`Node::atomic_baseline_known`), and an atomic inline's `vertical-align` is parley's
     (`ifc::atomic_vertical_align`; a text span's is parley's too since #1357, as a length,
 `ifc::span_vertical_align`).
-    `tests/atomic_inline_baseline_663_tests.rs` pins Chrome 156. Not done: a zero-height atomic
+    `tests/it/inline_formatting/atomic_inline_baseline_663_tests.rs` pins Chrome 156. Not done: a zero-height atomic
     inline alone on a line still makes a 0px line (Chrome: the strut's; parley counts a box with
     no extent as no content), and the **horizontal** margins of an atomic inline take no room on
     its line (#1405). Its top and bottom margins do: the `InlineBox` parley lines up is the box's
@@ -187,7 +192,7 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     `<img>`) sits its bottom margin edge on the baseline, as CSS 2.1 §10.8 says. Before, an
     `<img style="margin: 20px 0 35px">` in a line of its own took 55px less than in Chrome. No
     other reader of a positioned inline box reads its `y` or `height` (they read `x`/`width`,
-    or the node's own layout). A change of those margins is a change of the line: the text-layout staleness predicate compares them for an inline-level box (`ComputedStyle::same_atomic_line_margins`), the IFC content signature hashes them beside the box's size, and a `margin-top`/`margin-bottom` transition frame on an atomic inline re-measures its line (`tick_transitions`), since the box's own size does not move and the re-measure of a dirty atomic inline compares only that. An inline-block whose `height` or `min-height` is declared is never measured at its own width (Taffy needs no measure for a leaf of known size), so its last-line baseline is read from the top of its content box, not counted up from its bottom (`taffy_baseline`): counted from the bottom, a 40px box's one line sat 20px low, which a zero top margin hid. `tests/atomic_inline_vertical_margin_tests.rs` pins Chrome 156, and the restyle and transition cases against fresh layouts.
+    or the node's own layout). A change of those margins is a change of the line: the text-layout staleness predicate compares them for an inline-level box (`ComputedStyle::same_atomic_line_margins`), the IFC content signature hashes them beside the box's size, and a `margin-top`/`margin-bottom` transition frame on an atomic inline re-measures its line (`tick_transitions`), since the box's own size does not move and the re-measure of a dirty atomic inline compares only that. An inline-block whose `height` or `min-height` is declared is never measured at its own width (Taffy needs no measure for a leaf of known size), so its last-line baseline is read from the top of its content box, not counted up from its bottom (`taffy_baseline`): counted from the bottom, a 40px box's one line sat 20px low, which a zero top margin hid. `tests/it/inline_formatting/atomic_inline_vertical_margin_tests.rs` pins Chrome 156, and the restyle and transition cases against fresh layouts.
   - **A layout with no item keeps one line, the strut's**, for a caret. CSS makes such a line box
     zero-height, so an IFC with no text and no inline box is handed one zero-size out-of-flow box
     (`ifc::EMPTY_IFC_BOX`, an edge-box id no node owns): parley then makes the line invisible.
@@ -216,7 +221,9 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     gone (below).
   - **A block's paragraph runs in the block's `direction`** (`TreeBuilder::set_base_direction`,
     `ifc::block_bidi`): `Rtl` or `Ltr`, so an `ltr` paragraph that starts with Hebrew is still left
-    to right (#2594); only `unicode-bidi: plaintext` leaves it on parley's first-strong `Auto`.
+    to right (#2594); only `unicode-bidi: plaintext` leaves it on parley's first-strong `Auto`,
+    which gives each paragraph its own (Parley Fork item 19, #2940), and aligns such a block within
+    its content width as it does an `rtl` one (`aligned_away`).
     `unicode-bidi` on an inline element is the bidi controls CSS injects around its content
     (`ifc::inline_bidi_controls`, #2588: LRE/RLE, LRI/RLI/FSI, LRO/RLO … PDF/PDI), pushed into the
     flat text as `IfcOp::Control`s that own no DOM text, as a `<wbr>`'s character does; a
@@ -231,18 +238,20 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     (`nbsp_glue_line_break_tests`), and a collapsible space then `break-spaces` spaces break
     after the first `break-spaces` space (`pre_space_seams_1243_tests`). Six cases of the same
     corpus moved to Chrome's.
-  - **An inline box too wide for any line leaves an empty line after it** when it is the
-    paragraph's last item (its emergency break returns without marking the breaker done), and
-    with text before the box that line is counted at the box's height. `ifc::phantom_last_line`
-    finds it and `break_lines_hanging_spaces` breaks the paragraph again without it (#1050),
-    counted as `ifc_phantom_rebreaks`;
-    `crates/rinch-dom/tests/atomic_inline_line_box_tests.rs` is the pin. And that branch commits
-    the box's line on the spot, so a `<br>`, a preserved newline or spaces right after the box
-    made a line of their own (`x <ib><br>` was three lines where Chrome 155 makes two):
+  - **An inline box too wide for any line left an empty line after it** when it was the
+    paragraph's last item (its emergency break returned without marking the breaker done), and
+    with text before the box that line was counted at the box's height. rinch broke the
+    paragraph again without it (#1050, counted as `ifc_phantom_rebreaks`) until Parley Fork item
+    19 ended such a box's line only at the next item, one that starts the next line (#2944):
+    nothing follows the last box, and `ifc::phantom_last_line` now finds only the line after a
+    final forced break (below). `crates/rinch-dom/tests/it/inline_formatting/atomic_inline_line_box_tests.rs` is the
+    pin. The box's line still ends before anything after it but a `<wbr>` that stays, so a
+    `<br>`, a preserved newline or spaces right after the box make a line of their own
+    (`x <ib><br>` was three lines where Chrome 155 makes two):
     `ifc::fold_after_overflowing_box`, in the hang pass, commits the box's line again by length
     with the run of hangable spaces after it, or a newline right after it (spaces a newline
     follows keep a line of their own, as in Chrome 155) (#1081);
-    `crates/rinch-dom/tests/overflowing_box_line_end_1081_tests.rs` is the pin. A line holding
+    `crates/rinch-dom/tests/it/line_breaking/overflowing_box_line_end_1081_tests.rs` is the pin. A line holding
     only inline boxes still has an inverted text range (`usize::MAX..0`), which breaks parley's
     byte-to-line binary search for the text after it (#1082).
   - **A text-final newline gets an empty line after it**, and it is counted: a `<br>` is pushed
@@ -250,7 +259,7 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     line after the last forced break exists only when something follows it). `phantom_last_line`
     drops that line too — last line, empty text range, no inline box, after an `Explicit`
     break — for an IFC and for a text leaf (`ifc::shape_text_leaf`, both leaf measure sites)
-    (#1172); `crates/rinch-dom/tests/trailing_forced_break_tests.rs` is the pin. **Not** a
+    (#1172); `crates/rinch-dom/tests/it/line_breaking/trailing_forced_break_tests.rs` is the pin. **Not** a
     `<textarea>`, which is laid out by the form-control path and keeps its empty last line, as
     Chrome does (that is where its caret goes). The rich-text editor needs the line after a
     textblock's trailing hard break **or** a code block's text ending in `"\n"`, so its view renders
@@ -271,14 +280,14 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
     again where Chrome 153 does (#1218), by a galloping search over the line's units. Since 0.12
     no shape in the suite reaches it (an instrumented run over the NBSP, line-separator and #1238
     suites never did); it stays for a line parley could still end there.
-    `crates/rinch-dom/tests/nbsp_glue_line_break_tests.rs` (Chrome 153) and
+    `crates/rinch-dom/tests/it/line_breaking/nbsp_glue_line_break_tests.rs` (Chrome 153) and
     `nbsp_glue_oracle_tests.rs` (a greedy token oracle) are the pins.
   - **Preserved spaces did not hang in 0.11.1**: parley hung the first overflowing one and
     committed the line, so the rest made one more line, and rinch's hang pass put them back
     (#1018). 0.12 hangs them itself. A `break-spaces` space or tab never hangs (#1043; parley's
     `BreakSpaces`); the hang pass still breaks a line parley ended past the box in such spaces
     (`ifc::break_overflowing_spaces`) after the last one that fits, else before the word they
-    follow, else after their first space (Chrome 155, `tests/white_space_break_spaces_1043_tests.rs`).
+    follow, else after their first space (Chrome 155, `tests/it/line_breaking/white_space_break_spaces_1043_tests.rs`).
     The hang pass (`ifc::hang_pass`) is **one** extra break of the paragraph, line by line,
     however many lines it fixes, and runs only for a paragraph with edge boxes at a soft wrap,
     seams, or a box parley placed by its emergency branch; `ifc_hang_passes` counts it.
@@ -288,7 +297,7 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
     line after "text "). Only when the IFC holds preserved text (`pre`, `pre-wrap`, `break-spaces`, a
     contenteditable root): collapsible spaces, `pre-line`'s included, are gone at a line's end
     before parley sees them.
-    `crates/rinch-dom/tests/list_item_trailing_space_tests.rs` is the pin.
+    `crates/rinch-dom/tests/it/block_flex_and_grid/list_item_trailing_space_tests.rs` is the pin.
   - **Trailing white space and justification** were rinch's until 0.12: parley 0.11.1's `align`
     hung every line's trailing white space, NBSP included, so a right-aligned or centred line
     ending in spaces that fit was narrowed by the hang pass (#1042, `align_unhung_trailing`),
@@ -324,7 +333,7 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
     U+000C as nothing (`ifc::laid_out_as`, #1181; the offset map records the length
     change; `letter-spacing`/`word-spacing` on the substitutes still differ from Chrome's).
     The rich-text editor's caret map counts the same bytes for each through
-    `DomDocument::substituted_char_flat_bytes`, answered from the table `laid_out_as` reads
+    `DomLayout::substituted_char_flat_bytes`, answered from the table `laid_out_as` reads
     (`ifc::PRESERVED_SUBSTITUTES`) — as it counts a tab through `tab_flat_bytes` (#1109; 1 since #1122).
     **A flex or grid item's own text (a text leaf) goes through the same functions** (#1279,
     #1672): `ifc::LeafText` collapses it with `IfcText` by its element's `white-space`
@@ -336,13 +345,13 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
     no first baseline (`LeafShape::blank`), under every `white-space`; Chrome makes no item of it at
     all (css-flexbox-1 §4), rinch's is still an item and takes a `gap` (#1760). Offsets into a leaf's layout are offsets into its collapsed text,
     as an IFC root's are into its flat text; the leaf keeps no DOM↔flat map.
-    `crates/rinch-dom/tests/text_leaf_white_space_1279_tests.rs` is the pin.
+    `crates/rinch-dom/tests/it/line_breaking/text_leaf_white_space_1279_tests.rs` is the pin.
     **The flat offsets index that collapsed text** — the caret maps,
     inline backgrounds and decorations, the visibility mask; they used to count the pushed text,
     one byte late per collapsed byte — and `IfcTextRange::offset_map` is each text node's
     DOM↔flat correspondence. `measured_width` keeps a trailing NBSP (`width_keeping_nbsp`),
     which parley 0.11.1 counted as trailing white space; since 0.12 it never hangs.
-    `crates/rinch-dom/tests/inline_edge_space_tests.rs` and `nbsp_line_box_tests.rs` are the pins.
+    `crates/rinch-dom/tests/it/inline_formatting/inline_edge_space_tests.rs` and `nbsp_line_box_tests.rs` are the pins.
   - **Parley has no tab stops; rinch sets them** (#1122). A preserved tab
     (`pre`, `pre-wrap`, `break-spaces`, a contenteditable root) is pushed as
     one space, one flat byte, recorded in `IfcText::tabs`; `IfcText::replay`
@@ -367,7 +376,7 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
     (#1585). A `text-overflow: ellipsis` cut keeps every tab at its stop:
     the cut is made at paint over the lines as laid out (#1100; until then a
     flat rebuild drew a tab one space wide, #1586).
-    `tests/tab_stop_1122_tests.rs` is the pin.
+    `tests/it/line_breaking/tab_stop_1122_tests.rs` is the pin.
   - **parley has no per-span padding; rinch pushes edge boxes** (#1426). A
     `display: inline` element's inline-start margin + border + padding is a
     zero-height in-flow `InlineBox` before its content and its inline-end ones
@@ -395,10 +404,10 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
     side gets its box when any of its margin, border or padding is non-zero,
     at their signed sum (#2406): a negative margin is a negative-width box, so
     what follows is pulled back and the line gets the room back, as in Chrome
-    (`tests/negative_inline_margin_tests.rs`), and a side summing to 0
+    (`tests/it/inline_formatting/negative_inline_margin_tests.rs`), and a side summing to 0
     (`margin-left: -5px; padding-left: 5px`) still makes an empty element's
     line non-empty. A split inline (#513) gets no edge boxes.
-    `tests/inline_edge_room_1426_tests.rs` is the pin.
+    `tests/it/inline_edge_room_1426_tests.rs` is the pin.
 - **skrifa** - read directly by rinch-dom only to size a text control from its font's OS/2 and `head` tables (#1177). Pinned at **0.44**, the version parley 0.12.0 (and 0.11.1 before it) depends on — and Vello 0.11 too (`vello`/`vello_encoding` ^0.44; the Vello 0.7 rinch had before #1955 built a second skrifa, 0.40). parley does not re-export it, so a parley (or Vello) bump that moves skrifa silently builds a second copy unless this pin moves with it. (swash 0.2, the software painter's glyph rasteriser, still brings its own skrifa 0.37.)
 - **stylo** - the CSS engine, at **0.22** (crates.io `stylo`, servo feature), with the family at the
   versions it builds with: `stylo_traits`, `stylo_dom`, `stylo_atoms`, `stylo_static_prefs` 0.22,
@@ -455,12 +464,12 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
 
 **Carried since #2080** (floats). rinch-dom depends on `taffy` from
 https://github.com/joeleaver/taffy-fork, pinned by rev
-(`c1b43f9a8967a12e37982875baf327d675ed133b`, branch `rinch-patch`, with fork PRs joeleaver/taffy-fork#14 (#2541's two, `a319a29e` and `37899060`), #15 (`99d66827`, #2403 #2395 #2328), #16 (`f85df4be`, #2333), #17 (`4a6a6e73` and `20e46064`, #2392, item 29) and #18 (`1a9fe737`, `f1a3c1a1`, `31be5276`, `b76ecd84` and `4fe4d315`, #2596 #2598, item 30), #19 (`d93e6685`, #2377, item 31), #21 (`bab141f8`, `1553ab1c` and `6e4523b9`, #2700 #1280, item 32) and #22 (`6b6efe5d` and `c1b43f9a`, #2717, item 33) merged): fifty-two commits on the taffy `v0.14.0` tag (two of them aspect-ratio's, `77ed3108` and `85244a41`, #1561 #1562 #1570 #1571 #2536)
+(`02d4ac22d65e7d3cdb8a92781b5050fa6ed18fb1`, the head of fork PR joeleaver/taffy-fork#30 (item 36) on branch `rinch-patch`, with fork PRs #29 (item 35), #27 (item 34), joeleaver/taffy-fork#14 (#2541's two, `a319a29e` and `37899060`), #15 (`99d66827`, #2403 #2395 #2328), #16 (`f85df4be`, #2333), #17 (`4a6a6e73` and `20e46064`, #2392, item 29) and #18 (`1a9fe737`, `f1a3c1a1`, `31be5276`, `b76ecd84` and `4fe4d315`, #2596 #2598, item 30), #19 (`d93e6685`, #2377, item 31), #21 (`bab141f8`, `1553ab1c` and `6e4523b9`, #2700 #1280, item 32) and #22 (`6b6efe5d` and `c1b43f9a`, #2717, item 33) merged): fifty-nine commits on the taffy `v0.14.0` tag (two of them aspect-ratio's, `77ed3108` and `85244a41`, #1561 #1562 #1570 #1571 #2536)
 (item 10 is two of them, item 15 three, item 18 four, item 19 three: two and a comment, `5fd0f954`, #2403). It is a dependency, not a
 `[patch.crates-io]` entry, so an app on rinch gets it with nothing to copy, and
 Taffy's types never reach an app (nothing re-exports them). The rev is pinned
 so a push to the fork's branch never changes rinch; moving it is a commit here,
-and a Taffy bump rebases the fifty-two commits onto the new tag. All are upstream
+and a Taffy bump rebases the fifty-nine commits onto the new tag. All are upstream
 candidates.
 
 1. **`TaffyTree::compute_layout_with_block_measure`.** Taffy's block algorithm
@@ -537,7 +546,7 @@ candidates.
    free space among the rows; a `max-height` clamps the grid, not its rows;
    `repeat(auto-fill, …)` rows count from the grid's own height and
    `max-height` (Chrome's numbers for each). Pins:
-   `crates/rinch-dom/tests/grid_contents_and_min_size_2138_2139_tests.rs`.
+   `crates/rinch-dom/tests/it/block_flex_and_grid/grid_contents_and_min_size_2138_2139_tests.rs`.
 8. **`TaffyTree::compute_sizes_with_block_measure`** (#2141). Asks given nodes
    their size the way a parent asks a child for its contribution
    (`RunMode::ComputeSize`, no known dimensions), through the same measure
@@ -563,7 +572,7 @@ candidates.
    line 1435), which measures an item at a known cross size it doesn't clamp by the item's
    min/max. A leaf measured there now sees that size as given. The review of #2268 found no
    case among 36 non-table and 8 aspect-ratio probes where it changes Chrome-matching output. Pins: the fork's `tests/stretch_past_max_width.rs` and
-   `crates/rinch-dom/tests/table_cell_max_width_2264_tests.rs`.
+   `crates/rinch-dom/tests/it/forms_and_tables/table_cell_max_width_2264_tests.rs`.
 10. **`Style::proportional_column_sizing`** (#2280; commits `9a7ae9e1` and `25caf91e` on
    `rinch-patch`). The inline axis shares space between its tracks as CSS tables share it
    between columns. The Maximise Tracks step (`maximise_tracks`) shares the free space in
@@ -585,7 +594,7 @@ candidates.
    width), declared ones `minmax(min-content, Npx)`; a percentage column in a table with no
    width is still an `auto` track (a percentage track alone squeezes the other columns when the
    table should widen, #2284). Pins: the fork's `tests/proportional_column_sizing.rs` and
-   `crates/rinch-dom/tests/table_auto_column_shares_2280_tests.rs`.
+   `crates/rinch-dom/tests/it/forms_and_tables/table_auto_column_shares_2280_tests.rs`.
 
 12. **A table's excess, a spanning cell's minimum and a table's width floor** (#2306, #2281,
    #2266; commits `1566e27e` and `54fac8c0` on `rinch-patch`). With `proportional_column_sizing`:
@@ -604,7 +613,7 @@ candidates.
    `item_is_table` on a table with a width of its own and automatic layout, so Taffy's block
    algorithm hands it no width and it resolves its own. Pins: the fork's
    `tests/proportional_column_sizing.rs` (seven cases) and
-   `crates/rinch-dom/tests/table_width_distribution_2306_tests.rs`.
+   `crates/rinch-dom/tests/it/forms_and_tables/table_width_distribution_2306_tests.rs`.
 
 11. **A float is laid out in its container's run mode** (commit `6e6feeeb`, review of
    #2313/#2319). The block algorithm laid every float out with `perform_child_layout`,
@@ -616,7 +625,7 @@ candidates.
    min-content width (147 of 420) and the table's height left the wrapped cell out, so the
    next block overlapped it. It took a second root compute to show (a sibling table whose
    columns moved). A float is now laid out with the container's run mode, as an in-flow
-   child is. Pins: `crates/rinch-dom/tests/float_size_pass_2313_tests.rs` (Chrome 156's
+   child is. Pins: `crates/rinch-dom/tests/it/block_flex_and_grid/float_size_pass_2313_tests.rs` (Chrome 156's
    sizes; the cell fills its table, the next block is below it).
 
 13. **`Style::fill_max_content`** (#2322, commit `82428ec2`). A grid whose
@@ -633,7 +642,7 @@ candidates.
    (`apply_table_style`; a mixed `calc()` reaches Taffy as a resolved length
    and does not fill, where Chrome fills). Pins: the fork's
    `tests/fill_max_content.rs` and
-   `crates/rinch-dom/tests/float_intrinsic_width_2322_tests.rs`.
+   `crates/rinch-dom/tests/it/block_flex_and_grid/float_intrinsic_width_2322_tests.rs`.
 14. **A content-sized block resolves its children's percentages; a leaf is
    measured beside the floats it places** (#2322, #2326, commit `d82d505f`).
    Two rules of `compute/block.rs`. A block whose width came from its content
@@ -651,7 +660,7 @@ candidates.
    83px of text is 183 wide, where it was the wider of the two and the text
    wrapped below the float. Such a leaf takes the uncached path (item 1), as
    it does in a layout. Pins: the fork's `tests/rinch_intrinsic_widths.rs` and
-   `crates/rinch-dom/tests/float_intrinsic_width_2322_tests.rs`.
+   `crates/rinch-dom/tests/it/block_flex_and_grid/float_intrinsic_width_2322_tests.rs`.
 15. **`Style::table_rows`** (#2312, commits `4be20203`, `627ea72d` and `f1d5882c`). Sizes a
    grid's rows as Blink sizes a table's (`compute/grid/table_rows.rs`, in place
    of the block-axis track sizing algorithm, from LayoutNG's
@@ -678,7 +687,7 @@ candidates.
    heights. (Row baselines: item 30.) `Style` is 32 bytes bigger. rinch sets it on
    every table, `sized` off for a block standing for an anonymous table
    (`apply_table_style`). Pins: the fork's `tests/table_rows.rs` and
-   `crates/rinch-dom/tests/table_row_heights_2312_tests.rs`.
+   `crates/rinch-dom/tests/it/forms_and_tables/table_row_heights_2312_tests.rs`.
 
 16. **A float that reaches below every segment keeps its tail** (#2362, commit `31f83118`).
    `FloatContext::place_floated_box` wrote a float's inset only into the segments that existed
@@ -687,7 +696,7 @@ candidates.
    and the lines beside it saw the full width there (a line at 40 went to x 0 in the 100px gap,
    Chrome 156 x 200; a third float 120x10 went to (0, 30), overlapping the second). That part is
    now a segment of its own. Pins: the fork's `tests/hand_written/floats.rs` (two shapes) and
-   `crates/rinch-dom/tests/float_room_round3_tests.rs`.
+   `crates/rinch-dom/tests/it/block_flex_and_grid/float_room_round3_tests.rs`.
 17. **A child's horizontal margins come out of its room once** (#2361, commit `5e353dc0`). The
    width a parent hands a child is the room for the child's border box: the block algorithm
    takes the child's horizontal margins out of it (a float, a sizing-keyword width, an
@@ -702,7 +711,7 @@ candidates.
    algorithms measure an absolutely positioned child in the area less its margins (rinch's
    `out_of_flow::absolute_leaf_inputs`, which put them back for an absolute leaf, is gone).
    Pins: the fork's `tests/leaf_margins.rs` (eleven shapes) and
-   `crates/rinch-dom/tests/float_room_round3_tests.rs`.
+   `crates/rinch-dom/tests/it/block_flex_and_grid/float_room_round3_tests.rs`.
 18. **A row flex container sized to fit its content wraps in its room** (#2370, commits
    `f7079d5a`, `8fdef733`, `7eac0940` and `cac51813`). A row flex container whose width is fit-content (a float, an
    absolutely positioned box, `width: fit-content`, a grid item aligned to its start, a row in a
@@ -723,7 +732,7 @@ candidates.
    column's main size is its height, its max-content size, and is unchanged; its width, the
    cross size, was already fit to its items. `inline-flex` was already right: rinch sizes an
    atomic inline itself. Pins: the fork's `tests/fit_content_flex.rs` (27 shapes) and
-   `crates/rinch-dom/tests/fit_content_flex_tests.rs` (Chrome's numbers).
+   `crates/rinch-dom/tests/it/block_flex_and_grid/fit_content_flex_tests.rs` (Chrome's numbers).
 19. **A table's captions and imposed heights** (#2350 and #2358, commits `68e87bfc` and
    `4d5e0b8c`). `size_table_rows` empties the gutters on either side of a caption row: a caption
    is outside the table box, with no `border-spacing` between it and the rows or another caption
@@ -736,7 +745,7 @@ candidates.
    over two 30px rows: 60), a grid item stretched to a 40px track (60, overflowing the track) and
    an absolutely positioned table (60). An in-flow flex item already took the size its layout
    returns. Pins: the fork's `tests/table_rows.rs` and
-   `crates/rinch-dom/tests/table_caption_spacing_and_imposed_height_tests.rs`.
+   `crates/rinch-dom/tests/it/forms_and_tables/table_caption_spacing_and_imposed_height_tests.rs`.
 20. **A self-sized formatting-context root fits beside floats by its own width** (#2397, commit
    `bcb98683`, fork PR joeleaver/taffy-fork#8). A box whose border box must not overlap floats
    (CSS 2.2 §9.5: a formatting-context root, a table, a block-level replaced element) goes in the
@@ -756,7 +765,7 @@ candidates.
    the float, its borders and padding count. A `display: flow-root` box is a
    formatting-context root too (#2351, by `contain: paint` on its Taffy style), so it stays beside
    the float, as in Chrome. Pins: the fork's `tests/hand_written/floats.rs` (three tests) and
-   `crates/rinch-dom/tests/table_beside_float_2397_tests.rs` (25 shapes, Chrome's numbers).
+   `crates/rinch-dom/tests/it/forms_and_tables/table_beside_float_2397_tests.rs` (25 shapes, Chrome's numbers).
 21. **A compressible replaced child gives no length width at min-content** (commit
    `8104ec2e`, fork PR joeleaver/taffy-fork#10). A replaced child (`item_is_replaced`) whose `width` or `max-width` is a
    percentage is compressible (css-sizing-3 §5.2.2), but the block algorithm's intrinsic width
@@ -766,7 +775,7 @@ candidates.
    (`BlockItem::is_compressible`) now has no known width and is asked; rinch's leaf answers with
    its percentages resolved against zero (`replaced::min_content_style`). Postrinch mail 033 drew
    a `max-width: 640px` card 872 wide and 1,120px taller than Chrome. Pins:
-   `crates/rinch-dom/tests/compressible_replaced_min_content_tests.rs`.
+   `crates/rinch-dom/tests/it/forms_and_tables/compressible_replaced_min_content_tests.rs`.
 22. **A compressible replaced item's intrinsic contributions in flex, grid and definite room**
    (commit `8dcab296`, #2424, #2431). Three more places took such an item's length `width` as
    what it contributes. The block algorithm's content-based width now asks a compressible child
@@ -779,7 +788,7 @@ candidates.
    min-content and minimum contributions in the inline axis
    (`GridItem::compressed_min_content_contribution`) are now its length `min-width` or nothing,
    floored by its padding and border: a `width: min-content` flex or grid container around one
-   was 800 wide (Chrome 0). Pins: `crates/rinch-dom/tests/compressible_shrink_to_fit_tests.rs`.
+   was 800 wide (Chrome 0). Pins: `crates/rinch-dom/tests/it/forms_and_tables/compressible_shrink_to_fit_tests.rs`.
 23. **`round_layout` rounds a location as an absolute edge** (#2437, commit `c3f95c2d`, fork PR
    joeleaver/taffy-fork#11). Taffy rounded a box's size, border and padding from its cumulative
    position but its location on its own (`round(x)`), so the error in a box's absolute position grew
@@ -793,7 +802,7 @@ candidates.
    answer, where each child stays inside its parent. Layout stays whole-pixel; Chrome's 1/64px layout
    units with paint-time snapping is the larger design on #2437. A scroller's exact range reads a
    child as Taffy-placed by the same rule (`paint::scrollbar::rounded_location`). Pins:
-   `crates/rinch-dom/tests/nested_fractional_insets_2437_tests.rs`, the fork's `tests/round_location.rs`.
+   `crates/rinch-dom/tests/it/positioning/nested_fractional_insets_2437_tests.rs`, the fork's `tests/round_location.rs`.
 24. **`aspect-ratio` as css-sizing-4 has it** (#1561, #1562, #1570, #1571, commits `77ed3108` and
    `85244a41`, fork PR joeleaver/taffy-fork#12). Taffy derived ratio sizes only from a declared size, moved
    constraints into the wrong axis, and pinned what it derived as definite. Now:
@@ -813,7 +822,7 @@ candidates.
    box sized by its content takes its height from it (30x10 around a 30x10 child, Chrome 30x30). A flex
    item's hypothetical cross size with no size of its own comes from its main size after flexing
    (`flex: 1; aspect-ratio: 4` in 400px: 400x0, Chrome 400x100). Pins:
-   `crates/rinch-dom/tests/aspect_ratio_1286_tests.rs`.
+   `crates/rinch-dom/tests/it/block_flex_and_grid/aspect_ratio_1286_tests.rs`.
 25. **Block layout places a block-level box by `justify-self` / `justify-items`** (#1985, commit
    `70e9c84b`, fork branch `rinch-justify-self-block`). css-align-3 §6.1: Taffy's block layout read
    neither, so a block child always started. `BlockContainerStyle::justify_items` and
@@ -827,7 +836,7 @@ candidates.
    margin takes the space first, so `margin: 0 auto` still centres. An in-flow box's float context
    is shifted with it, so a float inside it avoids the outer floats where it is. The legacy
    `text_align` alignment is skipped for an aligned box. Pins:
-   `crates/rinch-dom/tests/justify_direction_1995_tests.rs` (Chrome 157).
+   `crates/rinch-dom/tests/it/bidi_caret_and_selection/justify_direction_1995_tests.rs` (Chrome 157).
 26. **`justify-self` aligns an absolute box's static position in a block container** (#2541,
    commits `a319a29e` and `37899060` (its test, `tests/abs_justify_static.rs`), fork branch `rinch-abs-justify-self`, fork PR joeleaver/taffy-fork#14). An
    absolutely positioned child with both inline insets `auto` took the content box's start edge
@@ -855,7 +864,7 @@ candidates.
    `proportional_column_sizing` grid by `(width - gutters) / width` before the inline track sizing
    with a known width, or before its re-run once the width is known, so every place that resolves
    it against the content width gets the table's basis. A fixed-layout table is unchanged. Pins:
-   `crates/rinch-dom/tests/table_percent_columns_2333_tests.rs`.
+   `crates/rinch-dom/tests/it/forms_and_tables/table_percent_columns_2333_tests.rs`.
 28. **A table's outer size in other boxes** (#2403, #2395, #2328; commit `99d66827`, fork PR #15,
    branch `table-outer-size`). An automatic-layout table (`Style::is_auto_layout_table`:
    `proportional_column_sizing` and sized `table_rows`) is never narrower than its columns'
@@ -878,7 +887,7 @@ candidates.
    inline-block, float or absolute box (all 100 before); an auto-width table is 800 as a column
    flex item or grid item in 800px (it was its content's width); two 30px rows between `top: 10px`
    and `bottom: 10px` of a 300px box are 60 tall (280). Pins: the fork's
-   `tests/table_outer_size.rs` and `crates/rinch-dom/tests/table_outer_size_tests.rs`.
+   `tests/table_outer_size.rs` and `crates/rinch-dom/tests/it/forms_and_tables/table_outer_size_tests.rs`.
 29. **A fit-content flex container's items resolve their percentages against its width** (#2392,
    commits `4a6a6e73` and `20e46064`, fork PR joeleaver/taffy-fork#17). A flex container whose width comes from its
    content and is not handed to it (a float, a grid item aligned to its start) sized itself with its
@@ -899,7 +908,7 @@ candidates.
    width). An absolutely positioned box, `inline-flex` and `width: fit-content` were already
    right: their width is computed before they are laid out. Pins: the fork's
    `tests/fit_content_flex.rs` (three shapes) and the `_2392` tests of
-   `crates/rinch-dom/tests/fit_content_flex_tests.rs` (Chrome's numbers).
+   `crates/rinch-dom/tests/it/block_flex_and_grid/fit_content_flex_tests.rs` (Chrome's numbers).
 30. **A table's handed height holds its captions; rows grow for baseline-aligned cells** (#2596,
    #2598; commits `1a9fe737`, `f1a3c1a1`, `31be5276`, `b76ecd84` and `4fe4d315`, fork PR joeleaver/taffy-fork#18, branch
    `table-caption-baseline-2596-2598` on `rinch-patch` `20e46064`). A height a parent imposes on a
@@ -945,8 +954,8 @@ candidates.
    block-container cell with a `height` above its content and no line takes its baseline at the
    bottom of that height (Taffy's block layout clamps to `min_size` in either sizing mode;
    Chrome uses the content's bottom). Pins: the fork's `tests/table_captions_and_baselines.rs`,
-   `crates/rinch-dom/tests/table_caption_outer_height_2596_tests.rs` and
-   `crates/rinch-dom/tests/table_row_baseline_growth_2598_tests.rs`.
+   `crates/rinch-dom/tests/it/forms_and_tables/table_caption_outer_height_2596_tests.rs` and
+   `crates/rinch-dom/tests/it/forms_and_tables/table_row_baseline_growth_2598_tests.rs`.
 31. **A grid's absolute child is sized in its area less its insets** (#2377; commit `d93e6685`,
    fork PR joeleaver/taffy-fork#19, branch `abs-grid-insets-2377`). An absolutely positioned
    child of a grid container has its grid area as its containing block (css-grid-1 §9.1), so its
@@ -959,7 +968,7 @@ candidates.
    used to bake `fit-content(<px>)` from the whole grid's padding box, which only Taffy can
    narrow to the area). Chrome 153: `grid-column: 2; left: 5px; margin: 0 17px 0 23px` in a 308px
    area is 263 wide (268 before). Pins: the fork's `tests/abs_grid_area_room.rs`
-   and `crates/rinch-dom/tests/abs_grid_area_2377_tests.rs`.
+   and `crates/rinch-dom/tests/it/positioning/abs_grid_area_2377_tests.rs`.
 32. **Replaced items: a grid's `normal` is `start`; a row measures them with its width** (#2700,
    #1280; commits `bab141f8`, `1553ab1c` and `6e4523b9`, fork PR joeleaver/taffy-fork#21, branch `fix-2700-replaced-items-v2`).
    New `Style::normal_aligns_as_start` (`GridItemStyle::normal_aligns_as_start`): a grid item whose
@@ -985,7 +994,7 @@ candidates.
    padding: 7%` in a row 361.375 wide (317 before), stretched to 153px tall 261.625 (306), in a
    grid 361.375 (317), `width: 203px` in a 153px grid 101.5 tall (153). Any other flex item keeps
    an unset main axis, as upstream. Pins: the fork's `tests/replaced_items.rs` and
-   `crates/rinch-dom/tests/replaced_items_flex_grid_abs_2700_tests.rs`.
+   `crates/rinch-dom/tests/it/images_and_svg/replaced_items_flex_grid_abs_2700_tests.rs`.
 33. **Named grid lines resolve as css-grid-2 §8.3 counts them** (#2717; commits `6b6efe5d` and `c1b43f9a`,
    fork PR joeleaver/taffy-fork#22, branch `fix-2717-named-lines`). In `compute/grid/types/named.rs`:
    a negative index past the named lines (`a -3` with two `a` lines, or `nosuch -N`) counts on
@@ -1002,21 +1011,110 @@ candidates.
    there and the item takes the first free row (it was moved down one). Chrome 153: `span m / e` with `[s] 97px [m] 213px [m] 71px [e]` is the third
    column (it was the second and third); `grid-row: bar -1` with no `bar` is an implicit row
    before the grid (it was row 2). Pins: the fork's `named.rs` unit tests and
-   `tests/named_lines_before_grid.rs`, and `crates/rinch-dom/tests/grid_named_lines_2704_tests.rs` (`c07`, `c09`, `c25`, `k01`–`k11`).
+   `tests/named_lines_before_grid.rs`, and `crates/rinch-dom/tests/it/block_flex_and_grid/grid_named_lines_2704_tests.rs` (`c07`, `c09`, `c25`, `k01`–`k11`).
+
+34. **A node costs 296 bytes in the tree, not 1,432** (fork PR #27; commits `65b434e9` and
+   `0ff38d82`). Taffy's node slotmap was 12.0 MiB of the text page's 134 MiB heap and 24.0 MiB
+   of the 4000-block editor's 111.5 (`examples/mem-probe`, dhat): every node's slot held a
+   592-byte `Style` and a 648-byte `Cache` inline, and the slotmap grows by doubling (the editor's
+   10,407 nodes sit in 16,384 slots). Two changes, neither moving a layout nor a public type:
+   - **The measure cache's sixteen entries grow as they are filled.** They were a
+     `[Option<CacheEntry<Size<f32>>>; 16]`, 512 bytes in every node; they are a `Vec` now (an
+     `ArrayVec` without an allocator), and `CacheKey` is 4-byte aligned (20 bytes, was 24).
+     Entries are filled only at the clock cursor, which walks the slots in order from the first,
+     and only `clear()` empties one, so until all sixteen are full the filled ones are exactly the
+     first `len`: a push fills the slot the array did, and every hit, miss and eviction is the
+     array's (item 6's eviction is unchanged; `measure_entries_answer_as_the_fixed_array_did`
+     runs both through 20,000 random measures, lookups and clears, slot for slot). `clear()` keeps
+     the allocation. Measured, almost nothing is kept: 34 KB of entries at the end of the editor
+     scene, because rinch's blocks and IFC roots are laid out, not measured by size. `Cache` is
+     144 bytes (was 648).
+   - **A node holds its style boxed, and the default style not at all** (`StoredStyle`,
+     `src/tree/stored_style.rs`). `None` is `Style::DEFAULT`, read from the tree's one copy (a
+     `static` cannot hold a `Style`: it is not `Sync`, as a length can point at a calc value);
+     otherwise a `Box`, which `set_style` overwrites in place, so a restyle does not allocate.
+     rinch gave every **text node** a Taffy leaf with the default style, detached from Taffy's
+     tree when it is an IFC member (as they all are on the text page and in the editor): 3,000 of
+     the text page's 6,004 Taffy nodes and 5,121 of the editor's 10,407, which then held 8 bytes
+     of style each. (Since 2026-12-03 text inside an IFC has no Taffy node at all:
+     `memory.md`, "Text inside an IFC has no Taffy node".) Elements pay a box (608 bytes with its header) beside the slot, outside the
+     slotmap's doubling.
+
+   `size_of::<NodeData>()` is 344 with the fork's default features (pinned by its
+   `a_node_is_small_until_it_holds_a_style_or_measurements`, and `Cache`'s 144 by
+   `the_cache_holds_its_measure_entries_out_of_line`); rinch builds without
+   `content_size`, so in rinch's build a `Layout` is 76 bytes, the `Cache` 128 and
+   `NodeData` 296, a 304-byte slot (dhat on `mem-probe --nodes 5000`: 69,632 slots in
+   21,168,128 bytes; `memory.md`, "What Taffy holds per node"). Measured with the probe (release,
+   software renderer, end of the scene): text heap 133.6 → 126.2 MiB, Taffy's share 12.0 →
+   4.7 (slotmaps 3.0, boxed styles 1.7); editor heap 110.3 → 95.3 MiB, Taffy's share 24.0 → 9.0
+   (slotmaps 6.0, boxed styles 3.0). Left: the two `Layout`s (92 bytes each) in every slot, the
+   slotmap's doubling, and the node contexts (`NodeContext` is 144 bytes in Taffy's
+   `SparseSecondaryMap`: dhat puts 1.3 MiB on the text page and 2.5 in the editor at its main
+   insertion site, `ifc.rs`'s `setup_inline_formatting_contexts`; a text node's `TextMeasure`
+   (`build_text`) also kept a copy of its text). Since then the context is 16 bytes and names
+   its DOM node (`memory.md`, fix table, "Taffy's node contexts").
+   Rinch's own way out of most of the rest would be no Taffy node at all for an IFC member,
+   which nothing lays out; that has since landed (#3165, `text_leaf.rs`).
+
+35. **Nodes of equal style share one allocation** (fork PR #29, commits `b1cd8c1d`, `8bd376ea` and `5a8b656a`). After item
+   34 every element still held its own boxed `Style` (608 bytes with its header), and a list or
+   tree repeats a handful of styles over thousands of nodes. The tree now keeps a `StyleTable`
+   (`src/tree/stored_style.rs`): every style a node holds, once, behind an `Rc`, found by a hash
+   of the fields that most often differ (display, position, box sizing, float and clear, sizes,
+   insets, margins, padding, border; no `f32` field, as `0.0 == -0.0` with other bits) and
+   matched by `==`. A node given a style equal to one held takes another reference; a style
+   leaves the table when its last node lets go (`remove`, `set_style`, `clear`), removed by
+   pointer so a style unequal to itself (a NaN) is released too. A style only one node holds is
+   rewritten in place and goes back into its bucket (one style inline; with `std` the map is a
+   `HashMap`, which rehashes in place; with `alloc` only a `BTreeMap`), so a restyle still does not allocate (`tests/style_sharing_allocations.rs`,
+   a counting allocator: 0 allocations in 4,000 restyles). `TaffyTree::clone` re-interns into
+   a table of its own, and a cloned `StoredStyle` is a copy outside any table (a style shared
+   between two trees would be counted by neither).
+   `NodeData` keeps its size (296 bytes in rinch's build). No layout moves: `style(node)` is a style equal to the one set.
+   Measured in `memory.md`, "Taffy shares equal styles".
+36. **The rounded layout is computed when it is read** (fork PR #30, commits `3079ce65` and
+   `02d4ac22`). A node kept two `Layout`s (76 bytes each in rinch's build): the unrounded one
+   and the rounded one `round_layout` wrote after each compute. The rounded one depends only on
+   the unrounded one and the parent's rounding origin (its unrounded location summed from the
+   compute's root; item 23's location is `round(cumulative) - round(parent's)`), so `NodeData`
+   now keeps that origin (`parent_rounding_origin`, a `Point<f32>`), written by a walk at the end
+   of `compute_layout_with_measure` / `compute_layout_with_block_measure` when rounding is on,
+   and `TaffyTree::layout` returns the rounded layout computed from the two, **by value**
+   (`TaffyResult<Layout>`, was `&Layout`; rinch's three readers dropped a `*` or `.copied()`).
+   The arithmetic is the old `round_layout`'s, now the public `rounded_layout` and
+   `rounding_origin` that `round_layout` itself calls. A detached node keeps serving its last
+   layout, as neither input changes. Two reads differ, neither reached by rinch: a tree
+   computed with rounding off and read after `enable_rounding()` with no compute between used
+   to read the rounded layout stored by the last rounded compute (or an empty one) and now
+   rounds the new unrounded layout from the origins of that last rounded compute (zero if none
+   ran); and `compute_sizes_with_block_measure`, which does not record origins, used to leave
+   the last rounded layout readable where it now reads the sizes pass's (a `display: none`
+   node's, zeroed). Rinch never toggles rounding and never calls that method.
+   `NodeData` is 224 bytes in rinch's build (was 296), 264 with the fork's defaults (was 352);
+   the size pin now runs (its old gate, `not(detailed_layout_info)`, was never met in the test
+   build, as the test helpers turn the defaults on). Measured in `memory.md`, "The rounded
+   layout is computed when read".
 
 The fork's own tests (`tests/block_measure.rs`) cover 1–5; `tree::cache` tests cover 6; rinch's
 fixtures named in 7 and 8 cover those; Taffy's suite (6,021 generated tests) passes unchanged with 7
 and 9, (6,286 tests) with 10, (6,021 generated tests, 6,293 in all) with 12, (6,298 in all)
 with 13 and 14, (6,021 generated, plus `tests/table_rows.rs`) with 15, (6,021 generated, plus
-`tests/fit_content_flex.rs`) with 18, (6,345 in all) with 19, (6,348 in all) with 20, with 21 and with 22, and with 23 (eight generated expectations updated, item 23; 6,349 in all), with 24 (6,021 generated), with 26 (6,021 generated), with 28 (6,021 generated, 6,357 in all), with 29 (6,021 generated, 31 in `tests/fit_content_flex.rs`), with 30 (6,363 in all), with 31 (6,021 generated, 6,369 in all), and with 32 (6,373 in all on `6e4523b9`), and with 33 (6,021 generated, 6,380 in all on `c1b43f9a`).
+`tests/fit_content_flex.rs`) with 18, (6,345 in all) with 19, (6,348 in all) with 20, with 21 and with 22, and with 23 (eight generated expectations updated, item 23; 6,349 in all), with 24 (6,021 generated), with 26 (6,021 generated), with 28 (6,021 generated, 6,357 in all), with 29 (6,021 generated, 31 in `tests/fit_content_flex.rs`), with 30 (6,363 in all), with 31 (6,021 generated, 6,369 in all), and with 32 (6,373 in all on `6e4523b9`), and with 33 (6,021 generated, 6,380 in all on `c1b43f9a`), and with 34 (6,021 generated, with rinch's features and with the defaults; `tree::cache` and `tree::stored_style` unit tests pin 34), and with 35 (6,396 in all on
+`5a8b656a`; `tree::stored_style` unit tests and `tests/style_sharing_allocations.rs` pin 35), and with 36 (6,021 generated; `tests/hand_written/rounding_on_read.rs` pins 36 against a
+frozen copy of the old rounding arithmetic).
 
 
 ## Parley Fork
 
 **Carried since the parley 0.12 upgrade.** The workspace depends on `parley` from
 https://github.com/joeleaver/parley-fork, pinned by rev
-(`a95d78063bc05502327e384d9fdac927016d877a`, branch `rinch-patch` with fork PRs joeleaver/parley-fork#6 and #8
-(items 7 and 8), #7 (item 9), #9 (item 10), #10 (items 11 and 12), #12 (`BreakLines::line_indent`, #2628), #13 (items 14 and 15), #14 (items 16 and 17) and #15 (item 18)): commits on parley's
+(`3f0748fb598fc40ed09a7447f960c22f992e41f9`, on `rinch-patch`, whose merge of fork PR
+joeleaver/parley-fork#19, item 23, keeps that commit).
+`rinch-patch` has fork PRs joeleaver/parley-fork#6 and #8 (items 7 and 8), #7 (item 9), #9 (item
+10), #10 (items 11 and 12), #12 (`BreakLines::line_indent`, #2628), #13 (items 14 and 15), #14
+(items 16 and 17), #15 (item 18), #16 (items 19 and 20, rinch #2940 and #2950), #17 (item 22,
+rinch #2962) and #18 (item 21, rinch #2944) merged. All of them are commits on parley's
 `v0.12.0` tag. Like the Taffy and Vello forks it is a dependency, not a `[patch]` entry. The git
 dependency brings the fork's whole workspace (`parley_engine`, `parley_data`, `parley_emoji`,
 `fontique`, `parlance`), so `rinch`'s own `parlance` line names the same repository and rev:
@@ -1060,7 +1158,7 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
    of `FcFontMatch`'s font. rinch judges it (`rinch_dom::fonts::system_substitute`); other
    backends return `None`. Pinned by fontique's own tests (the weight tables measured in Chrome
    156), `crates/rinch-dom/tests/fontconfig_metric_aliases_2336.rs` and
-   `crates/rinch-dom/tests/faux_bold_threshold_2343.rs`.
+   `crates/rinch-dom/tests/it/text_and_fonts/faux_bold_threshold_2343.rs`.
 
 4. **An in-flow inline box is content whatever its size** (`f081073e`,
    `parley/src/layout/line_break.rs`; #624, #1258; fork PR joeleaver/parley-fork#3). Upstream made
@@ -1079,7 +1177,7 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
    (`EMPTY_IFC_BOX`) has infinitely negative extents and is not content. An empty `<span>`
    with a **negative** inline margin is non-empty too: its edge box is pushed whenever a
    margin, border or padding of that side is non-zero, whatever their sum (#2406). Pinned by the fork's `test_style_metrics.rs` (three tests) and
-   `crates/rinch-dom/tests/empty_line_strut_tests.rs` (Chrome's numbers, and the lines that must
+   `crates/rinch-dom/tests/it/inline_formatting/empty_line_strut_tests.rs` (Chrome's numbers, and the lines that must
    stay empty).
 
 5. **An inline box puts its span's box on the line** (`5ba48da5`,
@@ -1095,7 +1193,7 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
    the line already. Since item 17 that box is a `Strut` box, which does not cut shaping either
    (#2470). Pinned by the
    fork's `a_span_holding_only_an_inline_box_puts_its_box_on_the_line` and
-   `crates/rinch-dom/tests/inline_strut_1463_tests.rs`.
+   `crates/rinch-dom/tests/it/inline_formatting/inline_strut_1463_tests.rs`.
 
 6. **`Collection::system_font_paths`: what the system scan read** (`603dd17d`, merged as
    `070603bb`; `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs`; #2537;
@@ -1130,7 +1228,7 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
    for reordering. `PositionedInlineBox::bidi_level` (and `is_rtl()`) exposes the level, which
    `text_query::inline_box_caret`, `inline_box_at_point` and `caret_on_line` read, so the caret
    beside a box and the box as drawn agree. Pinned by the fork's `tests/test_inline_box_bidi.rs`,
-   the `r_inline_block*` rows of `crates/rinch-dom/tests/justify_direction_1995_tests.rs`,
+   the `r_inline_block*` rows of `crates/rinch-dom/tests/it/bidi_caret_and_selection/justify_direction_1995_tests.rs`,
    `inline_box_bidi_2542_tests.rs` (visual order against Chrome) and
    `caret_beside_boxes_tests::carets_and_hits_beside_a_box_at_an_rtl_paragraphs_edges_issue_2542`,
    and for the embeddings by the fork's `boxes_take_the_embedding_controls_around_them`, the
@@ -1162,7 +1260,7 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
    configuration in its context the override steps aside there (`ifc::chrome_override`).
    `LineBreakContext` is `#[non_exhaustive]`, so no caller breaks. Pinned by the fork's
    `test_line_break_override_sees_word_break_and_line_break` and
-   `crates/rinch-dom/tests/word_break_line_break_2388_tests.rs`.
+   `crates/rinch-dom/tests/it/line_breaking/word_break_line_break_2388_tests.rs`.
 
 10. **`BreakLines::prior_line_text_range`: the text the last committed line holds** (`7fca1472`,
     `parley/src/layout/line_break.rs`; #2604; fork PR joeleaver/parley-fork#9). `None` before the
@@ -1177,7 +1275,7 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
     hyphen there has an opportunity on each side, and Chrome 157 ends the line after it when the
     line fits and at the space when it overflows (the hyphen then has a line of its own). Pinned by
     the fork's `the_prior_lines_text_range_holds_a_soft_hyphen_it_ends_with` and
-    `crates/rinch-dom/tests/soft_hyphen_seams_2604_tests.rs`. Since item 11 such a line's
+    `crates/rinch-dom/tests/it/line_breaking/soft_hyphen_seams_2604_tests.rs`. Since item 11 such a line's
     advance includes its hyphen, which `line_end`'s callers take off first
     (`BreakLines::prior_line_hyphen`).
 
@@ -1222,8 +1320,8 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
     copy does. Known difference: parley does not shape a line's end again where it breaks, so a
     kern across the soft hyphen stays (Inter kerns `x`/`t` 0.32px apart: rinch's `123 Ex-` is
     55.05, Chrome's 54.73). Pinned by the fork's `parley/src/tests/test_soft_hyphen.rs`,
-    `crates/rinch-dom/tests/soft_hyphen_2614_tests.rs` and the GPU twin
-    `crates/rinch/tests/gpu_soft_hyphen_2614.rs`.
+    `crates/rinch-dom/tests/it/line_breaking/soft_hyphen_2614_tests.rs` and the GPU twin
+    `crates/rinch/tests/it/gpu_soft_hyphen_2614.rs`.
 
 12. **CSS `hyphens`** (`9025193e`, `cc4e92f3`; `parley/src/style/mod.rs`,
     `parley_engine/src/analysis.rs`; #2621; fork PR joeleaver/parley-fork#10). `Hyphens`
@@ -1276,7 +1374,7 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
     `break-spaces` space, which never hangs, keeps no hyphen, as in Chrome. `hyphens: none` does not matter there: the break is the space's,
     and Chrome draws the hyphen under it too. rinch's own breaks agree
     (`ifc::LineUnit::keeps_hyphen`, read by `ifc::ending_hyphen`). Pinned by the fork's
-    `test_soft_hyphen.rs` and `crates/rinch-dom/tests/soft_hyphen_2654_tests.rs`.
+    `test_soft_hyphen.rs` and `crates/rinch-dom/tests/it/line_breaking/soft_hyphen_2654_tests.rs`.
 
 16. **A line breaks inside a ligature, and both sides are shaped again** (`882c4dac`, `be4ba3e0`,
     `parley_engine/src/shape/shaped_text.rs`, `parley_engine/src/shape/shaper.rs`,
@@ -1318,7 +1416,7 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
     and Chrome breaks Inter's three-character `-->` after its first
     hyphen in 10px and 16px as `a--` / `>b`, rinch as `a-` / `-` / `>b` (both agree at every
     other width probed). Pinned by the fork's `parley/src/tests/test_ligature_break.rs` (Roboto's
-    `fi` under `break-all`), `crates/rinch-dom/tests/ligature_break_2381_tests.rs` (Chrome
+    `fi` under `break-all`), `crates/rinch-dom/tests/it/line_breaking/ligature_break_2381_tests.rs` (Chrome
     157's lines, widths and glyphs, beside markup, the seams, right to left) and
     `url_line_break_2369_tests::every_printable_ascii_pair_breaks_as_in_chrome`, which no longer
     lists `->` as an exception.
@@ -1363,6 +1461,167 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
     private `FONTCONFIG_FILE` whose `target="font"` rule tests the matched family) and
     `the_config_default_substitution_is_found_where_fontconfig_has_it`.
 
+19. **Each paragraph its own base direction under `BaseDirection::Auto`** (`90e833e1`,
+    `parley_engine/src/bidi.rs`, `parley_engine/src/analysis.rs`, `parley/src/layout/line_break.rs`,
+    `parley/src/layout/alignment.rs`; #2940; fork PR joeleaver/parley-fork#16). UAX #9 P1–P3: under
+    `Auto` the text is split into paragraphs at each paragraph separator (class B, which a
+    preserved newline and rinch's `<br>` are; CR LF is one), each resolved on its own with the
+    base level of its own first strong character, left to right with none (and for the empty
+    paragraph after a separator at the end), as CSS `unicode-bidi: plaintext` asks and Blink does.
+    Before, the first strong character of all the text set every paragraph's direction:
+    `<pre dir=auto>א⏎abc</pre>` put `abc` at the right. `Analysis::paragraphs` lists the
+    paragraphs after the first by byte index; each line records the level of the paragraph it
+    starts in (`Line::base_level`, `Line::is_rtl`), which alignment, hanging whitespace and the L1
+    reset of item 8 read. `Layout::is_rtl` is the first paragraph's. rinch's IFC aligns a
+    `plaintext` block within its content width (`aligned_away`), as an `rtl` one, and the "…" of
+    `text-overflow` goes by the line's direction. Every other builder sets a direction, since `Auto` is parley's
+    default: `ComputedStyle::base_direction` (the element's `direction`, `Auto` only under
+    `plaintext`) in `build_parley_layout` (a `<textarea>`, select labels, image placeholders), a
+    flex or grid text leaf (`TextMeasure::base_direction`) and the paint fallback; a tooltip takes
+    its first strong character's (review of #2969: an `ltr` textarea's Hebrew-led second line had
+    gone right to left). An explicit direction's paragraphs are split too since item 22.
+    Pinned by
+    the fork's `test_plaintext_paragraphs.rs` and `auto_resolves_each_paragraph_on_its_own`, and
+    `crates/rinch-dom/tests/it/bidi_caret_and_selection/plaintext_paragraphs_2940_tests.rs` (Chrome 158).
+
+20. **A caret at a line's logical edge beside text of another direction is at the line's edge**
+    (`1a248dc4`, `3930dffd`, `parley/src/editing/cursor.rs`; #2950; fork PR
+    joeleaver/parley-fork#16). `Cursor::geometry` draws a caret at a line's logical start
+    (downstream, or after a hard break) or end (upstream, or before a hard break or the text's
+    end), beside a cluster whose bidi level (`Run::bidi_level`, its level on the line) is not the
+    paragraph's, at the line's visual start or end edge in the paragraph's direction
+    (`line_edge_caret`), as Blink does: Chrome 158 draws `abc`'s offset 0 in an rtl paragraph at
+    the line's right and offset 3 at its left, where parley used the run's own edges (the `a`'s
+    left, the `c`'s right). `Cursor::from_point`, and rinch's own hit test by line
+    (`text_query::caret_on_line`) through the public `line_edge_hit`, map a point on the outer
+    half of the cluster at either visual end of a line, or past it, beside such a cluster to that
+    position (Chrome 158's `caretRangeFromPoint` left of that `abc` is 3, on the `c`'s right half
+    0). Where the levels agree nothing changes. Mid-line bidi boundaries are as they were. Pinned
+    by the fork's `test_line_edge_caret.rs` and
+    `crates/rinch-dom/tests/it/bidi_caret_and_selection/line_edge_caret_2950_tests.rs` (Chrome 158).
+
+21. **A line holding only zero-advance atoms ends at a soft wrap opportunity, and a `<wbr>`
+    after an overflow stays on the line or starts the next by its own `white-space`**
+    (`27603cfd`, `c109b113`, `13ed23fd`, `a8f903b7` and `8e871f08`, `parley/src/layout/line_break.rs`,
+    `parley/src/tests/test_wbr.rs`; #2944). The breaker took no opportunity while the line's
+    advance was 0 (the guard against an overflowing atom making consecutive empty lines), so a
+    line holding only a ZERO WIDTH SPACE (a `<wbr>`, `ifc::WBR_TEXT`) never ended at its
+    opportunity: `<wbr>aaaa` in 1px was one line, where Chrome 158 gives an empty line, then
+    `aaaa`. `LineState::holds_atoms` (any atom appended, of any advance) now allows it; such a
+    line holds an atom, so it is never empty and lays out no atom twice.
+
+    Where a line that overflows ends among `<wbr>`s, Chrome 158 decides by the `<wbr>`'s own
+    `white-space` and by whether Blink has *noticed* the overflow. rinch pushes each `<wbr>`'s
+    ZWSP in a span that wraps (#2261) carrying the element's own mode,
+    `StyleProperty::Wbr(Some(mode))` (`TextStyle::wbr`, `ifc::IfcText::push_wbr`). The line's
+    `Overflow` is `None`, `Unnoticed` (text that does not wrap, or an inline box, overflowed) or
+    `Noticed` (text that wraps overflowed, or text that wraps came after the overflow; spaces
+    that hang do not count). If the overflow is unnoticed, a `<wbr>` that wraps stays on the
+    line that ends at the opportunity before it. One that does not starts the next line, which
+    then ends after it (Blink's `RewindOverflow`). If the overflow is noticed, every `<wbr>`
+    stays (the `kTrailing` state). In 1px:
+    - `aaaa<wbr><wbr>bbbb` is `aaaa` / an empty line / `bbbb` under `nowrap`, and two lines
+      under `normal`.
+    - With `aaaa` alone `nowrap`, it is two lines when the second `<wbr>` is `normal`.
+    - `overflow-wrap` adds no opportunity before a `<wbr>`: text that does not wrap has none
+      (`aaaa<wbr>bbbb` is two lines under `nowrap` and `overflow-wrap: anywhere`).
+    - An inline box that overflows at a line's start no longer ends the line at once, so the
+      `<wbr>`s that stay go on its line. Nothing else joins it: a space that would hang starts
+      the next line, as in Chrome 125 (`LineState::ends_after_box`;
+      `tests/it/line_breaking/overflowing_box_line_end_1081_tests.rs`).
+    - The opportunity after an inline box that starts the paragraph is the root's to give (or
+      the box's parent's): the lagged wrap mode started every layout as `Wrap`, so
+      `<div style="white-space:nowrap"><inline-block>bbbb</div>` was two lines in 1px, where
+      Chrome 158 makes one (`8e871f08`).
+
+    The empty line needs an opportunity between two ZWSPs, which rinch's `ifc::chrome_break`
+    adds. `27603cfd` first let a zero-advance atom past an overflow hang in wrapping text. That
+    kept a typed ZWSP after a space on the overflowing line, where the Chrome 153 pin breaks
+    before it (`aaaa~bbbbbb` / ZWSP `cc`). `c109b113` replaced it with a rule keyed on the next
+    text's wrap mode, which a 970-box Chrome grid showed wrong in 323 boxes. `13ed23fd`
+    replaced that rule. It also gave an emergency opportunity before every `<wbr>` that does not
+    wrap, under `overflow-wrap`, which was right only where an element's end stood there (see
+    "Not done") and broke `tests/it/line_breaking/url_line_break_2369_tests.rs`'s `nowrap` pin; `8e871f08`
+    dropped it.
+
+    Pinned by:
+    - rinch's `tests/it/line_breaking/wbr_empty_line_2944_tests.rs` (17 boxes).
+    - `tests/it/line_breaking/wbr_white_space_2944_differential.rs` (the 1007 boxes of `wbr_2944/chrome158.tsv`,
+      Chrome 158's heights).
+
+    Not done: parley cannot see DOM text nodes, and Blink notices an overflow at the text node
+    after the one that overflowed. So text that does not wrap, split over two elements, still
+    differs. Nor can it see an element's end, where Blink breaks a line that overflows with no
+    opportunity under `overflow-wrap: anywhere | break-word` when the element's parent wraps
+    (`<nowrap>aaaa</nowrap><nowrap>bbbb</nowrap>` is two lines in 1px, with or without a
+    `<wbr>` between). These rows, and the other base-level differences, are pinned in that
+    test's `KNOWN` (#2996).
+
+22. **An explicit direction's paragraphs are resolved on their own, and an element's bidi
+    controls are reopened after a separator** (`80462346`, `a1c8b70b`, `b99a085d`, `909eb3bf`,
+    `parley_engine/src/bidi/paragraphs.rs`; #2962; fork PR joeleaver/parley-fork#17). UAX #9 P1
+    and X8 apply whatever the base direction. Each paragraph is resolved at the block's level, so
+    a neutral that starts one takes the block's direction, not that of the strong text before
+    the break. Chrome 158 puts the image in `<div dir=rtl>abc<br><img>abc` at the right; rinch
+    had it left of the second `abc`. Before, item 19 split paragraphs only under `Auto`, and an
+    explicit direction made the block one paragraph.
+
+    X8 ends every explicit control at a separator. Blink reopens an element's own bidi context
+    after a forced break, so an element's `unicode-bidi` (and a block's override) still runs
+    across a `<br>`, while a control the author typed into the text ends there. rinch writes
+    `unicode-bidi` as control characters in the text (`ifc::inline_bidi_controls`), so it tells
+    parley which ones are its own: `TreeBuilder::set_reopened_bidi_controls` takes
+    `InlineLayout::bidi_control_ranges`. Only those still open at a separator (nested by X6a and
+    X7) are reopened at the next paragraph's start, under `Auto` too. Under `Auto` a line
+    after a forced break takes its direction (its alignment, the side its spaces hang on) from
+    the paragraph's first strong character inside an isolate too, while its levels are still
+    resolved at P2's, which skips isolates. Blink does this with `ubidi_getBaseDirection` after
+    a forced break: Chrome 158 lays out `x<br><span dir=ltr>abc</span> <img> א` as a
+    left-to-right line holding `א <img> abc`, and an element's isolate carried across a `<br>`
+    counts the same way. The resolver streams each
+    paragraph into its resolution, so text with no separator is resolved in one pass, with no
+    copy. Pinned by the fork's `test_plaintext_paragraphs.rs`
+    (`an_explicit_directions_paragraphs_are_resolved_on_their_own`,
+    `an_elements_embedding_runs_across_a_separator`, `the_texts_own_controls_end_at_a_separator`)
+    and `crates/rinch-dom/tests/it/bidi_caret_and_selection/explicit_direction_paragraphs_2962_tests.rs` (Chrome 158: the
+    reopened embedding, isolate and override, three paragraphs, an element closed between two
+    breaks, an isolate in a `plaintext` block, and the text's own controls).
+
+23. **A layout keeps about half the bytes a character** (`3f0748fb`, `parley_engine/src/shape/`,
+    `parley/src/layout/`; fork PR joeleaver/parley-fork#19). Every IFC keeps its whole
+    `parley::Layout` so that a width change breaks its lines again without shaping, so what a
+    layout holds per character is held for every character on the page. The mem-probe's text
+    page (`examples/mem-probe`, 3000 paragraphs, ~1.3 million characters) measured it at
+    ~58 bytes a character, Parley holding 72.0 MiB of a 133.6 MiB heap (dhat, at the end);
+    with these changes it holds 36.0 MiB of 97.4 MiB, ~29 bytes a character. Who reads what: paint reads clusters,
+    glyphs, runs and styles; hit testing, carets and selection read clusters and the
+    `Character`s' byte offsets and grapheme starts; re-breaking reads clusters (their cached
+    first-character flags), and characters only for a cluster of several; nothing reads the
+    glyph array for a cluster that holds its glyph inline, which is nearly every cluster of
+    Latin text. So the per-character records all stay, made smaller, and the slack goes:
+    - **The glyph array was capacity.** `ShapedText::reserve` reserved a glyph per *byte* of
+      text (19.8 MiB of `Glyph` on the page, nearly all unused). It now reserves characters and
+      clusters by the character count and no glyphs, and the builder shrinks a layout's shaping
+      results to fit once built (`LayoutData::shrink_shaped_to_fit`).
+    - **`Character` is 8 bytes** (12): its whitespace class and grapheme start are bits of
+      `CharacterFlags`, now a `u16` (`Character::whitespace()`, `is_grapheme_start()`).
+    - **`ShapedCluster` is 16 bytes** (20): it stores where its characters start
+      (`chars_start()`). Clusters tile the characters in logical order, so a cluster's end is
+      the next one's start; `ShapedText::cluster_chars` / `ShapedSlice::cluster_chars` answer
+      the range.
+    - **A style's underline and strikethrough are boxed**: each held a whole brush, so a
+      `Style<peniko::Brush>` was three brushes big; rinch draws its own decorations and hands
+      parley none.
+    `Layout::heap_bytes` counts what a layout holds, capacity included. Pinned by the fork's
+    `per_character_records_are_compact` (the two sizes) and
+    `crates/rinch-dom/tests/it/text_and_fonts/parley_retained_bytes_tests.rs` (a paragraph's bytes a
+    character, and that it breaks the same after a narrower layout). What is left per
+    character is the two records, 24 bytes; going lower (a browser keeps about 10–16) means
+    taking `text_byte_start` and `style_index` out of `Character` (byte offsets from a
+    checkpoint every few dozen characters plus `len_utf8`, styles as runs) and a cluster's
+    `style_index` with them, which touches every reader in `atom.rs` and the line breaker: a
+    change of its own.
+
 **Hebrew and hyphens** (#2622): the UAX #14 data and rules ICU4X carries allow no break after a
 hyphen or a soft hyphen between Hebrew letters (the old LB21a, `HL (HY | BA) ×`); Unicode 15.1 has
 `HL (HY | BA) × [^HL]`, and Chrome 157 breaks `שלום&shy;עולם` and `שלום-עולם` there.
@@ -1389,7 +1648,7 @@ own opportunity since #2261 (`IfcText::push_wbr`). The seams and edge-box passes
 (`ifc::UnhungSpaces::space_breaks`), and a paragraph with such a space is broken at its width
 even when none of its text wraps.
 
-Three more such breaks, all Chrome 156's (`tests/nowrap_seam_breaks_tests.rs`):
+Three more such breaks, all Chrome 156's (`tests/it/line_breaking/nowrap_seam_breaks_tests.rs`):
 - **The end of text that does not wrap, right before wrapping text** (#2390). The opportunity
   between a `nowrap` or `pre` element's last character and the next text belongs to the element
   both are in, which wraps, so the pair decides it: `Say <span pre>abc-</span>123` breaks after

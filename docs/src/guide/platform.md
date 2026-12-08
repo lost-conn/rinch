@@ -701,6 +701,20 @@ What a loader must know:
   answer from memory (see "Images in a context" in the game-engine guide).
 - **Its answer is cached by source string, a failure included.** A source that
   failed is not asked for again on its own.
+- **The cache holds what the window uses, not everything it ever showed.** Once
+  no element names a source any more (none in the document, attached or taken
+  out with `remove` and kept), the window lets go of its picture or failure
+  after its cache has twice taken in another 64 entries or 32 MiB of pixels
+  (or twice what is in use, if more) with that source unused, and the pixels
+  are freed when no other window shows them. So a view toggled away and back
+  soon after finds its pictures still there. An element that names a dropped
+  source again asks the loader again, as for a first use. So a viewer paging
+  through pictures holds a few pages of them, not every page. A picture you
+  put in the cache yourself (`insert_decoded`, `insert_shared`) is never
+  dropped, since no loader may know its source: it stays for the window's
+  life. Those pictures count as in use, so a window holding many of its own
+  (hundreds of MiB) also lets about twice that of other pictures gather
+  between sweeps.
 - **On desktop, a panic is a failed load.** It is caught on the load's thread and
   cached as a failure carrying the panic's message, so `reload_image` can ask
   again. In the browser (and on a native build with `panic = "abort"`) a
@@ -979,6 +993,11 @@ message dialogs without it)
 Native file dialogs for opening, saving, and folder selection, and message
 dialogs (alert, confirm). In the browser only the message dialogs exist — see
 [Message Dialogs](#message-dialogs).
+
+On Linux the dialogs go through the XDG desktop portal over D-Bus (zbus), and
+each one runs inside a tokio runtime that rinch keeps for them, so they work
+whatever else in your app uses zbus or tokio (#1526). The feature builds tokio
+natively for that.
 
 ### Opening Files
 
@@ -1388,6 +1407,28 @@ panel only Paste and Select all reach a rinch field — measured.) The
 rich-text `Editor` is not part of an Android build today (it is
 `windowing`-only), so the toolbar covers `<input>` and `<textarea>`.
 
+### Android: Back, volume and the other system keys
+
+Since #3062 the Android shell hands the keys the app does not use back to the
+system, so they do what they do in any app:
+
+- **Back** reaches the app as Escape. A popup, modal, open `<select>`, dismiss
+  entry or key handler that takes Escape keeps it, and the top one closes, as
+  Chrome on Android closes a popup before it goes back. When nothing used it
+  (`RinchApp::key_down_unused`), the system goes back: the Activity finishes,
+  or on Android 12 and later a root Activity moves to the background. A focused
+  `RenderSurface` uses Escape only by claiming it with `set_key_handler`
+  (see the game-engine guide's Surface Events).
+- **Volume, media and the other keys rinch has no `KeyCode` for** never reach
+  the app, so the volume changes and the media session gets its keys.
+- **Every other key the app receives stays the app's**, used or not, Escape
+  from a hardware keyboard included (Android would otherwise turn an unused
+  Escape into Back). Enter in a text field and D-pad focus moves stay in the
+  app.
+
+Before #3062 the shell kept every key, so Back did nothing in a rinch app and
+the volume keys were dead while it had the focus.
+
 ---
 
 ## System Tray
@@ -1776,7 +1817,7 @@ The portal files shortcuts under an **app id**, and it accepts only an app id th
 
 In an X11 session (no `WAYLAND_DISPLAY`) rinch uses X11. `RINCH_HOTKEY_BACKEND=x11` or `=portal` overrides the choice; X11 in a Wayland session sees only keys typed into XWayland windows.
 
-The feature adds no crate to `Cargo.lock`. On Windows and macOS it adds tokio to the build (two crates; only the Linux portal uses it). On Linux it builds the D-Bus stack (zbus) and tokio, which the portal thread runs in; with `file-dialogs` already on, that is two more crates (tokio and its macros).
+The feature adds no crate to `Cargo.lock`. On Windows and macOS it adds tokio to the build (two crates; only the Linux portal uses it). On Linux it builds the D-Bus stack (zbus) and tokio, which the portal thread runs in; with `file-dialogs` already on it adds no more, since that feature builds tokio too (#1526).
 
 ---
 
@@ -1886,15 +1927,19 @@ its `tracing` output, and `log` records keep going to the app's logger; if a
 ## DevTools
 
 On the desktop, **F12** opens and closes the DevTools window (the element
-tree, computed styles, frame timing) and **Alt+I** turns inspect mode on and
-off, which outlines the element under the pointer. **They are on in debug builds
-and off in release builds** unless the app says otherwise
+tree, computed styles, frame timing). Its **Inspect** button turns inspect
+mode on and off, which outlines the element under the pointer; clicking an
+element selects it in the tree and ends inspect mode. **F12 is on in debug
+builds and off in release builds** unless the app says otherwise
 (`rinch::app::DEVTOOLS_DEFAULT`, `cfg!(debug_assertions)`), so a shipped app
-has no DevTools window by accident. Both keys are a fallback: a menu shortcut, a focused widget's
-`on_key`, an element's key handler and an app-wide `on_app_key` listener all
-see the key first, and any of them that takes it keeps it from DevTools.
+has no DevTools window by accident. It is the only app-level shortcut rinch claims for
+itself, and it is a fallback: a menu shortcut, a focused widget's `on_key`, an
+element's key handler and an app-wide `on_app_key` listener all see the key
+first, and any of them that takes it keeps it from DevTools. (Alt+I used to
+toggle inspect mode too. Since #3062 it is an ordinary key, and types its
+character into a focused field.)
 
-`App::devtools` sets them for the app in either kind of build:
+`App::devtools` sets it for the app in either kind of build:
 
 ```rust
 App::new(app)
@@ -1903,25 +1948,24 @@ App::new(app)
     .run();
 ```
 
-Off, the keys are not consumed: F12 and Alt+I go on to the rest of rinch's key
-handling like any other key (an Alt+I that typed a character goes into a
-focused text field), so the app can use them for itself. A DevTools window
-already open is not closed by turning the keys off. Change the setting while
-the app runs with `RinchApp::set_devtools`; an embedded `RinchContext` has
+Off, F12 is not consumed: it goes on to the rest of rinch's key handling like
+any other key, so the app can use it for itself. A DevTools window already
+open is not closed by turning the key off. Change the setting while the app
+runs with `RinchApp::set_devtools`; an embedded `RinchContext` has
 `set_devtools` too, and a host with no DevTools window of its own should turn
-it off, since the keys otherwise end as `AppAction::ToggleDevTools` and
-`AppAction::ToggleInspectMode` in what `update` returns.
+it off, since F12 otherwise ends as `AppAction::ToggleDevTools` in what
+`update` returns (with the `windowing` feature).
 
 **`RINCH_DEVTOOLS` overrides the app's choice**, both ways, so a developer can
 debug an app that ships with DevTools off without rebuilding it:
 
 ```bash
-RINCH_DEVTOOLS=on ./my-app    # F12 and Alt+I work, whatever the app chose
-RINCH_DEVTOOLS=off ./my-app   # neither works, whatever the app chose
+RINCH_DEVTOOLS=on ./my-app    # F12 works, whatever the app chose
+RINCH_DEVTOOLS=off ./my-app   # it does not, whatever the app chose
 ```
 
-`on`, `1`, `true` and `yes` turn them on, `off`, `0`, `false` and `no` turn
-them off (in any case); an empty variable leaves the app's choice, and any
+`on`, `1`, `true` and `yes` turn it on, `off`, `0`, `false` and `no` turn
+it off (in any case); an empty variable leaves the app's choice, and any
 other value is ignored with a warning in the log.
 
 ## Enabling Features

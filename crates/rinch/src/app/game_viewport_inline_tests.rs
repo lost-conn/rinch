@@ -8,8 +8,9 @@
 //! pixel buffer *after* `build_pixels`, which overwrote every HUD, modal and
 //! dropdown above the viewport and named no damage (`mark_scene_dirty`).
 //!
-//! Gated on `software_shell`: run under `cargo test -p rinch --features
-//! embed,theme,clipboard`, not `--workspace` (which unifies `gpu` on).
+//! Gated on `software_shell`, which every `windowing` build sets, with the GPU
+//! renderer or without it (`build.rs`), so these run under `cargo test
+//! --workspace` and in CI's software-only `feature-gated` lines alike.
 
 use super::*;
 use crate::render_surface::{
@@ -112,6 +113,7 @@ fn dirty(app: &mut RinchApp, label: u64) {
         .unwrap()
         .borrow_mut()
         .tree
+        .damage
         .paint_dirty_nodes
         .push(label);
     app.request_repaint();
@@ -144,6 +146,7 @@ fn a_hud_above_a_game_viewport_keeps_its_pixels_through_game_frames() {
         .unwrap()
         .borrow_mut()
         .tree
+        .damage
         .paint_dirty_nodes
         .push(label);
     submit(&game, CYAN);

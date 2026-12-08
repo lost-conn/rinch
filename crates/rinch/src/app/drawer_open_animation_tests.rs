@@ -71,7 +71,7 @@ fn node_with_class(app: &RinchApp, class: &str) -> u64 {
         .nodes
         .iter()
         .filter(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|one| one == class))
         })
@@ -90,6 +90,7 @@ fn running(app: &RinchApp, node: u64) -> usize {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
     d.tree
+        .animations
         .active_transitions
         .get(&node)
         .map(|m| m.len())
@@ -128,7 +129,7 @@ fn transform_of(app: &RinchApp, node: u64) -> ([f64; 6], [f64; 2], [f64; 2]) {
 fn transition_specs(app: &RinchApp, node: u64) -> usize {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
-    d.tree.get(node).unwrap().transition_specs.len()
+    d.tree.get(node).unwrap().transition_specs().len()
 }
 
 /// A closed `Drawer` under the real component stylesheet, with the signal that
@@ -239,7 +240,7 @@ fn opening_the_drawer_runs_its_300ms_slide() {
     let start_ms = {
         let doc = app.doc.as_ref().unwrap();
         let d = doc.borrow();
-        d.tree.active_transitions[&panel][&TransitionProperty::Transform].start_time_ms
+        d.tree.animations.active_transitions[&panel][&TransitionProperty::Transform].start_time_ms
     };
     {
         let doc = app.doc.as_ref().unwrap();
@@ -259,7 +260,7 @@ fn opening_the_drawer_runs_its_300ms_slide() {
 /// Its root is `position: fixed` over the whole viewport with an overlay at 75%
 /// black inside it, so this is the assertion that `visibility: hidden` really
 /// replaces what `display: none` was doing. `hit_test` skips a hidden subtree
-/// (`hit_testing.rs`); the point of the fixture is that the Drawer's own closed
+/// (`hit_testing/walk.rs`); the point of the fixture is that the Drawer's own closed
 /// state reaches that skip.
 #[test]
 fn the_closed_drawer_takes_no_clicks() {
@@ -366,7 +367,7 @@ fn a_closed_drawer_traps_no_focus() {
         d.tree
             .get(root)
             .unwrap()
-            .attributes
+            .attributes()
             .contains_key("data-trap-focus")
     };
 
@@ -492,7 +493,8 @@ fn closing_the_drawer_slides_out_and_then_puts_it_back_out_of_the_way() {
     {
         let doc = app.doc.as_ref().unwrap();
         let mut d = doc.borrow_mut();
-        let start = d.tree.active_transitions[&panel][&TransitionProperty::Transform].start_time_ms;
+        let start = d.tree.animations.active_transitions[&panel][&TransitionProperty::Transform]
+            .start_time_ms;
         rinch_dom::transition::tick_transitions(&mut d.tree, start + 400.0);
     }
     assert_eq!(
@@ -521,8 +523,10 @@ fn closing_the_drawer_slides_out_and_then_puts_it_back_out_of_the_way() {
         let doc = app.doc.as_ref().unwrap();
         let d = doc.borrow();
         (
-            d.tree.active_transitions[&root][&TransitionProperty::Visibility].start_time_ms,
-            d.tree.active_transitions[&panel][&TransitionProperty::Transform].start_time_ms,
+            d.tree.animations.active_transitions[&root][&TransitionProperty::Visibility]
+                .start_time_ms,
+            d.tree.animations.active_transitions[&panel][&TransitionProperty::Transform]
+                .start_time_ms,
         )
     };
     {
@@ -556,7 +560,7 @@ fn closing_the_drawer_slides_out_and_then_puts_it_back_out_of_the_way() {
             .tree
             .get(root)
             .unwrap()
-            .attributes
+            .attributes()
             .contains_key("data-trap-focus"),
         "but the focus trap is released at the close, not at the end of the slide"
     );
@@ -615,7 +619,7 @@ fn closing_the_drawer_slides_out_and_then_puts_it_back_out_of_the_way() {
             .tree
             .get(root)
             .unwrap()
-            .attributes
+            .attributes()
             .contains_key("data-trap-focus"),
         "and it traps no focus again"
     );
@@ -648,7 +652,7 @@ fn reopening_during_the_slide_out_keeps_the_drawer_open() {
     let vis_start = {
         let doc = app.doc.as_ref().unwrap();
         let d = doc.borrow();
-        d.tree.active_transitions[&root][&TransitionProperty::Visibility].start_time_ms
+        d.tree.animations.active_transitions[&root][&TransitionProperty::Visibility].start_time_ms
     };
 
     opened.set(true);
@@ -721,6 +725,7 @@ fn a_checkbox_in_a_closing_drawer_slides_out_with_it() {
         let mut d = doc.borrow_mut();
         let latest = d
             .tree
+            .animations
             .active_transitions
             .values()
             .flat_map(|m| m.values())
@@ -739,7 +744,7 @@ fn a_checkbox_in_a_closing_drawer_slides_out_with_it() {
     let start = {
         let doc = app.doc.as_ref().unwrap();
         let d = doc.borrow();
-        d.tree.active_transitions[&root][&TransitionProperty::Visibility].start_time_ms
+        d.tree.animations.active_transitions[&root][&TransitionProperty::Visibility].start_time_ms
     };
     {
         let doc = app.doc.as_ref().unwrap();

@@ -13,6 +13,10 @@ use rinch_editor_core::serialize::{mark_dom_tag, node_dom_tag};
 use rinch_editor_core::transform::Mapping;
 use rinch_editor_core::{EditorState, EditorView, Mark, Node, Pos, Selection, ViewRequest};
 
+mod node_decos;
+
+use node_decos::{HostClasses, NodeDeco, node_decos, sync_node_decos};
+
 /// A weak handle to the host document. The view upgrades + borrows it briefly to
 /// create/patch nodes; holding only a `Weak` lets the document drop normally.
 type DocRef = Weak<RefCell<dyn DomDocument>>;
@@ -497,6 +501,12 @@ pub(crate) struct ViewDesc {
     /// decoration, so a per-keystroke pass costs one range test per top-level
     /// block rather than a walk of the whole document.
     has_deco: bool,
+    /// The classes node decorations have put on [`Self::dom`] (empty for a
+    /// text run). A host built anew starts empty.
+    host_classes: HostClasses,
+    /// Whether any descendant or this node carries a node-decoration class:
+    /// [`Self::has_deco`] for [`sync_node_decos`].
+    has_node_deco: bool,
     /// The trailing-break placeholder — a `<br>` after a textblock's last
     /// child when that child is a hard break or text ending in a newline —
     /// while shown
@@ -858,6 +868,8 @@ impl ViewDesc {
             decos: Vec::new(),
             segments: Vec::new(),
             has_deco: false,
+            host_classes: HostClasses::default(),
+            has_node_deco: false,
             trailing_break: None,
             grid_placement: None,
         })
@@ -1330,6 +1342,11 @@ impl ViewDesc {
         if new_end - start > common {
             // New children go in before the unchanged suffix (or at the end).
             regroup = true;
+            let anchor = if inline {
+                None
+            } else {
+                self.block_end_anchor(old_end)
+            };
             let mut built = Vec::with_capacity(new_end - at);
             for i in at..new_end {
                 if let Some(new_desc) = ViewDesc::build(new.child(i), cx) {
@@ -1337,14 +1354,10 @@ impl ViewDesc {
                         built.push(new_desc);
                         continue;
                     }
-                    // At the end, still before the trailing-break placeholder,
-                    // which stays last until `sync_trailing_break` drops it.
-                    match self
-                        .children
-                        .get(old_end)
-                        .map(|c| &c.dom)
-                        .or(self.trailing_break.as_ref())
-                    {
+                    // Before the unchanged suffix, or right after the last
+                    // block: never after the overlays the view keeps in the
+                    // root (`Self::block_end_anchor`).
+                    match &anchor {
                         Some(next) => self.dom.insert_before(&new_desc.dom, next),
                         None => self.dom.append_child(&new_desc.dom),
                     }
@@ -1394,6 +1407,14 @@ impl ViewDesc {
             .iter()
             .map(|o| o.has_view && twice_set.contains(&node_key(&o.node)))
             .collect();
+        // Where the placed children go: before the unchanged suffix, or right
+        // after the stretch. Asked before anything in the stretch is retired or
+        // moved, so it names a node that stays where it is.
+        let anchor = if self.node.is_textblock() {
+            None
+        } else {
+            self.block_end_anchor(old_end)
+        };
         let mut old: Vec<Option<ViewDesc>> =
             self.children.drain(start..old_end).map(Some).collect();
         // An old descriptor some new child is the same node as is that child's,
@@ -1468,13 +1489,8 @@ impl ViewDesc {
                 retire(desc, cx, None);
             }
         }
-        // Place them in order before the unchanged suffix (or the trailing-break
-        // placeholder, or at the end); a kept host is moved, not rebuilt.
-        let anchor = self
-            .children
-            .get(start)
-            .map(|c| c.dom.clone())
-            .or(self.trailing_break.clone());
+        // Place them in order before `anchor`; a kept host is moved, not
+        // rebuilt.
         // A textblock places its inline children by `regroup_inline`, which
         // the caller runs.
         let placed_here = if self.node.is_textblock() {
@@ -1491,6 +1507,38 @@ impl ViewDesc {
         self.children.splice(start..start, placed);
     }
 
+    /// The host node a block child that is to follow `children[..end]` is
+    /// inserted before: the first child of the unchanged suffix, else the
+    /// trailing-break placeholder, else whatever host node follows
+    /// `children[end - 1]` (with no children, the host's first node after the
+    /// empty-editor placeholder, which leads the root and stays before the
+    /// first block it overlays).
+    ///
+    /// The root also holds nodes that are not blocks: the caret, the selection
+    /// rectangles, the node-selection outline, the drop caret, the IME preedit,
+    /// all appended after the blocks. A block appended at the very end goes in
+    /// before them, so the host's children start with the blocks, in the
+    /// model's order, and sibling selectors over the blocks (`p + p`,
+    /// `:last-child`) read the document rather than wherever the caret is.
+    /// `None` means the blocks end the host and the new one is appended.
+    fn block_end_anchor(&self, end: usize) -> Option<NodeHandle> {
+        if let Some(next) = self.children.get(end) {
+            return Some(next.dom.clone());
+        }
+        if let Some(br) = &self.trailing_break {
+            return Some(br.clone());
+        }
+        match end.checked_sub(1).and_then(|i| self.children.get(i)) {
+            Some(last) => last.dom.next_sibling(),
+            None => match self.dom.children().into_iter().next() {
+                Some(first) if first.get_attribute(PLACEHOLDER_ATTR).is_some() => {
+                    first.next_sibling()
+                }
+                first => first,
+            },
+        }
+    }
+
     /// The placed host node of the first block child, if any (the placeholder is
     /// inserted before it so it overlays the empty editor).
     fn first_child_dom(&self) -> Option<&NodeHandle> {
@@ -1501,6 +1549,10 @@ impl ViewDesc {
 /// The attribute marking a textblock's trailing-break placeholder
 /// ([`ViewDesc::sync_trailing_break`], #1172).
 pub(crate) const TRAILING_BREAK_ATTR: &str = "data-pm-trailing-break";
+
+/// The attribute marking the empty-editor placeholder overlay, the root's
+/// first host node while shown.
+pub(crate) const PLACEHOLDER_ATTR: &str = "data-pm-placeholder";
 
 /// The desktop editor view: projects [`EditorState`] onto rinch-dom and keeps the
 /// host in sync as transactions are applied (design §6). Implements the
@@ -1578,6 +1630,8 @@ pub struct RinchDomEditorView {
     /// The inline decorations of [`Self::decorations`], flattened once per
     /// change of the set rather than once per transaction (#848).
     inline: Vec<InlineDeco>,
+    /// The node decorations of [`Self::decorations`], flattened likewise.
+    node_decos: Vec<NodeDeco>,
     /// Set whenever the post-layout pass writes an overlay's geometry (caret,
     /// selection rect, or node outline). The runtime reads it via
     /// [`Self::take_overlay_dirty`] to re-resolve layout and schedule a repaint,
@@ -1717,6 +1771,8 @@ impl RinchDomEditorView {
             decos: Vec::new(),
             segments: Vec::new(),
             has_deco: false,
+            host_classes: HostClasses::default(),
+            has_node_deco: false,
             trailing_break: None,
             grid_placement: None,
         };
@@ -1750,6 +1806,7 @@ impl RinchDomEditorView {
             last_preedit: None,
             decorations: DecorationSet::empty(),
             inline: Vec::new(),
+            node_decos: Vec::new(),
             overlay_dirty: false,
             host_paints_text: false,
             reveal_probes: Vec::new(),
@@ -1771,8 +1828,8 @@ impl RinchDomEditorView {
 
     /// Diff `state`'s decorations against the projected set and patch what they
     /// render to — independent of the document diff (design A4): the placeholder
-    /// overlay for widgets, and the wrapper spans over decorated text runs for
-    /// inline decorations.
+    /// overlay for widgets, the wrapper spans over decorated text runs for
+    /// inline decorations, and the classes on node hosts for node decorations.
     /// Whether the decoration set changed.
     fn sync_decorations(&mut self, state: &EditorState) -> bool {
         let next = state.decorations();
@@ -1780,6 +1837,7 @@ impl RinchDomEditorView {
         if changed {
             self.sync_widget_decorations(&next);
             self.inline = inline_decos(&next);
+            self.node_decos = node_decos(&next);
             self.decorations = next;
         }
         // Inline decorations are re-applied whenever any are present *or* any were
@@ -1791,6 +1849,20 @@ impl RinchDomEditorView {
         // decoration it reaches (#848), and an unchanged run writes nothing.
         if !self.inline.is_empty() || self.root.has_deco {
             self.root.has_deco = sync_inline_decos(&mut self.root, &self.inline, 0, &self.doc);
+        }
+        // Node decorations likewise: the diff may have built, retagged or
+        // re-used a host since they were last put on.
+        if !self.node_decos.is_empty() || self.root.has_node_deco {
+            let mut wrote = false;
+            self.root.has_node_deco =
+                sync_node_decos(&mut self.root, &self.node_decos, 0, &mut wrote);
+            if wrote {
+                // A class can move any box with no change to the document or
+                // the selection: the highlight is drawn again, and the pass
+                // that places it and the caret is owed.
+                self.last_selection = None;
+                crate::registry::owe_overlay_pass(self.doc_key());
+            }
         }
         changed
     }
@@ -1817,14 +1889,17 @@ impl RinchDomEditorView {
             (Some(text), false) => {
                 self.placeholder_text = text.into();
                 if let Some(node) = create_element(&self.doc, "div") {
-                    node.set_attribute("data-pm-placeholder", "true");
+                    node.set_attribute(PLACEHOLDER_ATTR, "true");
                     node.set_attribute("class", "rinch-editor-placeholder");
                     if let Some(t) = create_text(&self.doc, text) {
                         node.append_child(&t);
                     }
-                    // Overlay the (empty) first block; if none, append to the root.
-                    match self.root.first_child_dom() {
-                        Some(first) => self.root.dom.insert_before(&node, first),
+                    // Before the (empty) first block it overlays; with no
+                    // block, still the root's first node, ahead of the caret
+                    // and the other overlays (`ViewDesc::block_end_anchor`).
+                    let first = self.root.first_child_dom().cloned();
+                    match first.or_else(|| self.root.dom.children().into_iter().next()) {
+                        Some(first) => self.root.dom.insert_before(&node, &first),
                         None => self.root.dom.append_child(&node),
                     }
                     self.placeholder = Some(node);
@@ -2149,6 +2224,7 @@ impl RinchDomEditorView {
         } else {
             apply_element_attrs(&el, &desc.node, None);
         }
+        desc.host_classes.move_to(&el);
         let old = desc.dom.clone();
         // In place: its mark wrappers (`<a>`) stay around it.
         old.replace_with(&el);
@@ -2251,7 +2327,7 @@ impl RinchDomEditorView {
         self.root.dom.node_id().0
     }
 
-    /// The host document's [`doc_key`](rinch_core::dom::DomDocument::doc_key),
+    /// The host document's [`doc_key`](rinch_core::dom::DomTree::doc_key),
     /// or 0 if the document is gone. Scopes the blink target — container ids
     /// collide across documents on one thread (issue #134).
     pub(crate) fn doc_key(&self) -> u64 {
@@ -2303,7 +2379,7 @@ impl RinchDomEditorView {
     }
 
     /// The on-screen caret for `pos` as `(x, y, height)`, in the host's popup
-    /// frame ([`DomDocument::query_caret_rect_with_affinity`]), drawn on
+    /// frame ([`DomLayout::query_caret_rect_with_affinity`](rinch_core::dom::DomLayout::query_caret_rect_with_affinity)), drawn on
     /// `affinity`'s side of a soft wrap. `None` when `pos` is not in a
     /// textblock, the host document is gone or busy, or the block has no box.
     pub(crate) fn caret_rect(
@@ -2643,7 +2719,7 @@ impl RinchDomEditorView {
     }
 
     /// The stretches of textblock `block_id`'s host flat bytes that hold CSS
-    /// generated content ([`DomDocument::generated_flat_ranges`], #891), which
+    /// generated content ([`DomLayout::generated_flat_ranges`](rinch_core::dom::DomLayout::generated_flat_ranges), #891), which
     /// the model's text does not: [`host_flat_byte`] steps over them. None
     /// when the host is gone or busy (a document being written answers no
     /// geometry either).
@@ -2781,7 +2857,7 @@ impl RinchDomEditorView {
     /// Beside text, with `over_glyphs` (the drawn caret and the composition
     /// overlay), it covers that
     /// text's content area, as Chrome draws a caret
-    /// ([`DomDocument::query_caret_box_with_affinity`]): under a tall
+    /// ([`DomLayout::query_caret_box_with_affinity`](rinch_core::dom::DomLayout::query_caret_box_with_affinity)): under a tall
     /// `line-height` shorter than the line and below its top. Without it
     /// (the reveal probes, the drop caret, a line's extent) it is the line's
     /// top, as tall as the glyph bounds there.
@@ -2951,7 +3027,7 @@ impl RinchDomEditorView {
     }
 
     /// Whether the host document has changes its geometry does not show yet
-    /// ([`DomDocument::layout_pending`]); `None` when it is gone or busy.
+    /// ([`DomLayout::layout_pending`](rinch_core::dom::DomLayout::layout_pending)); `None` when it is gone or busy.
     pub(crate) fn layout_pending(&self) -> Option<bool> {
         let host = self.doc.upgrade()?;
         let d = host.try_borrow().ok()?;
@@ -2980,7 +3056,7 @@ impl RinchDomEditorView {
     /// What the margin pass's lines for `positions` are read from, hashed so
     /// a later pass can compare: for every block an anchor is measured on, its
     /// offset in the container, its box, its padding and border, and — where
-    /// the host keeps one ([`DomDocument::text_layout_generation`]) — the
+    /// the host keeps one ([`DomLayout::text_layout_generation`](rinch_core::dom::DomLayout::text_layout_generation)) — the
     /// stamp of its text layout; and the first top-level block's box (the
     /// column edge). Equal keys for the same document mean no anchor's line
     /// can have moved, so the pass measures nothing: a layout of anything
@@ -3029,9 +3105,9 @@ impl RinchDomEditorView {
     ///
     /// A position in a textblock is measured on the line a caret there is
     /// drawn on (its downstream side at a soft wrap): the block's carets go to
-    /// [`DomDocument::query_line_boxes`] together, so a backend reads each
+    /// [`DomLayout::query_line_boxes`](rinch_core::dom::DomLayout::query_line_boxes) together, so a backend reads each
     /// block's lines once per pass; a caret it cannot answer gets the caret's
-    /// rect grown to the block's [`line_box_height`](DomDocument::line_box_height)
+    /// rect grown to the block's [`line_box_height`](rinch_core::dom::DomLayout::line_box_height)
     /// about its middle. A position right before a leaf block (a horizontal
     /// rule, an embed, a node view's host) is that block's box; anywhere else
     /// between blocks, the nearest text position after it. Positions in one
@@ -3211,9 +3287,9 @@ impl RinchDomEditorView {
     }
 
     /// Caret geometry for an *empty* textblock (which has no Parley layout, so
-    /// [`DomDocument::query_caret_position`] returns `None`): the block's content
-    /// origin in container space ([`DomDocument::content_box_inset`]), one
-    /// line ([`DomDocument::line_box_height`]) tall. `None` if the block at `pos` is *not* actually empty (a non-empty
+    /// [`DomLayout::query_caret_position`](rinch_core::dom::DomLayout::query_caret_position) returns `None`): the block's content
+    /// origin in container space ([`DomLayout::content_box_inset`](rinch_core::dom::DomLayout::content_box_inset)), one
+    /// line ([`DomLayout::line_box_height`](rinch_core::dom::DomLayout::line_box_height)) tall. `None` if the block at `pos` is *not* actually empty (a non-empty
     /// block that merely failed to measure — leave the caret hidden rather than
     /// misplace it) or has no host box yet.
     ///
@@ -4132,15 +4208,15 @@ fn apply_run_decos(desc: &mut ViewDesc, next: Vec<RunDeco>, doc: &DocRef) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FlatWidths {
     /// The bytes a hard break's `<br>` occupies
-    /// ([`DomDocument::line_break_flat_bytes`]): `1` on rinch-dom, whose inline
+    /// ([`DomLayout::line_break_flat_bytes`](rinch_core::dom::DomLayout::line_break_flat_bytes)): `1` on rinch-dom, whose inline
     /// layout pushes `"\n"` for it, `0` in the browser.
     line_break: usize,
-    /// The bytes a tab occupies ([`DomDocument::tab_flat_bytes`]): `1` on
+    /// The bytes a tab occupies ([`DomLayout::tab_flat_bytes`](rinch_core::dom::DomLayout::tab_flat_bytes)): `1` on
     /// rinch-dom (a space widened to its tab stop, #1122) and in the browser.
     /// rinch-dom answered `4` while it laid a tab out as four spaces (#1109).
     tab: usize,
     /// The chars the host lays out as something of another length, and its
-    /// flat bytes for each ([`DomDocument::substituted_char_flat_bytes`]):
+    /// flat bytes for each ([`DomLayout::substituted_char_flat_bytes`](rinch_core::dom::DomLayout::substituted_char_flat_bytes)):
     /// rinch-dom's U+2028, U+2029, U+0085 and U+000C (#1181), none in the
     /// browser.
     substituted: &'static [(char, usize)],
@@ -4286,14 +4362,14 @@ fn leaf_flat_bytes(leaf: &Node, flat: FlatWidths) -> usize {
 ///
 /// An inline leaf is one model char. Its flat-byte width is [`leaf_flat_bytes`]:
 /// the host's line-break bytes for a hard break (`<br>`), which is what the host
-/// gives it ([`DomDocument::line_break_flat_bytes`]), and zero for anything else
+/// gives it ([`DomLayout::line_break_flat_bytes`](rinch_core::dom::DomLayout::line_break_flat_bytes)), and zero for anything else
 /// (an image is an inline box with no text). A zero-byte leaf shares its byte
 /// with the position beside it, so a byte offset cannot say which side of it it
 /// means: the caret beside one is drawn from its box instead
 /// ([`RinchDomEditorView::inline_box_beside`], #1104). A tab in the text is the
-/// host's tab bytes ([`DomDocument::tab_flat_bytes`]) rather than its one UTF-8
+/// host's tab bytes ([`DomLayout::tab_flat_bytes`](rinch_core::dom::DomLayout::tab_flat_bytes)) rather than its one UTF-8
 /// byte (#1109), and a char the host substitutes its bytes for that
-/// ([`DomDocument::substituted_char_flat_bytes`], #1181).
+/// ([`DomLayout::substituted_char_flat_bytes`](rinch_core::dom::DomLayout::substituted_char_flat_bytes), #1181).
 fn textblock_flat_byte(block: &Node, char_off: usize, flat: FlatWidths) -> usize {
     let mut chars_seen = 0usize;
     let mut bytes = 0usize;
@@ -7329,6 +7405,14 @@ mod shared_wraps_1833_tests;
 #[cfg(test)]
 #[path = "incremental_fresh_1833_prop_tests.rs"]
 mod incremental_fresh_1833_prop_tests;
+
+#[cfg(test)]
+#[path = "block_order_tests.rs"]
+mod block_order_tests;
+
+#[cfg(test)]
+#[path = "block_order_overlay_tests.rs"]
+mod block_order_overlay_tests;
 
 #[cfg(test)]
 #[path = "inline_doc_1833_tests.rs"]

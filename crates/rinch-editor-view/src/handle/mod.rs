@@ -23,8 +23,8 @@ use rinch_core::reactive::{Owner, current_owner, unowned, untracked_handler};
 use rinch_editor_core::commands::{current_block_type, in_node_type, is_mark_active, marks_at};
 use rinch_editor_core::model::{Fragment, Slice};
 use rinch_editor_core::serialize::{
-    clipboard_slice, slice_from_html, slice_from_pasted_html, slice_from_text, slice_to_html,
-    slice_to_text,
+    PasteEnd, clipboard_slice, slice_from_html, slice_from_pasted_html_ending, slice_from_text,
+    slice_to_html, slice_to_text,
 };
 use rinch_editor_core::transform::Mapping;
 use rinch_editor_core::{
@@ -49,10 +49,12 @@ use super::registry;
 use super::view::RinchDomEditorView;
 
 mod anchors;
+mod app_keymap;
 mod callbacks;
 #[cfg(feature = "collaboration")]
 mod collaboration;
 mod content;
+mod data_attrs;
 mod editor_core;
 mod focus_scroll;
 mod guards;
@@ -68,6 +70,7 @@ mod tests;
 
 use anchors::AnchorMap;
 pub use anchors::SelectionAnchor;
+pub use app_keymap::KeyBindError;
 
 /// An [`EditorHandle::on_link_click`] callback, with its owner (see [`Hook`]).
 type LinkClickHook = Hook<dyn Fn(&LinkClick) -> bool>;
@@ -180,6 +183,9 @@ struct EditorCore {
     placeholder: Option<PlaceholderPlugin>,
     /// What Tab does — see [`EditorHandle::set_tab_behavior`].
     tab_behavior: TabBehavior,
+    /// The app's key bindings over the plugins' keymap — see
+    /// [`EditorHandle::bind_key`] and [`EditorHandle::unbind_key`].
+    app_keys: app_keymap::AppKeymap,
     /// Whether the caret owes a scroll into view — see [`ScrollGate`]. Armed by
     /// a local edit or selection move ([`Self::commit`] with
     /// [`Scroll::IfChanged`]); fulfilled and cleared by
@@ -368,8 +374,8 @@ impl<F: ?Sized> Hook<F> {
     /// **Untracked** (#931): an app effect that moves the selection, runs a
     /// command or offers a key calls these hooks synchronously, and what a hook
     /// reads (a popup's own `open` signal) must not become that effect's
-    /// dependency. The whole observer stack is suspended, not only its top —
-    /// see [`untracked_handler`].
+    /// dependency. No observer subscribes, neither the calling effect nor one
+    /// it runs nested inside — see [`untracked_handler`].
     fn invoke<R>(&self, call: impl FnOnce(&F) -> R) -> Option<R> {
         match &self.owner {
             Some(owner) if !owner.is_alive() => None,

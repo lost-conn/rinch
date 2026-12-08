@@ -5,11 +5,11 @@
 //! it. Chrome 158 paints each shape below the same way (headless, the same
 //! markup); its `elementFromPoint` follows its paint.
 //!
-//! Paint's half is `rinch-dom/tests/absolute_escape_2815_tests.rs`; the
+//! Paint's half is `rinch-dom/tests/it/positioning/absolute_escape_2815_tests.rs`; the
 //! shapes and the probe points are the same.
 
 use super::hit_test;
-use rinch_core::dom::{DomDocument, NodeId};
+use rinch_core::dom::{DomContent, DomTree, NodeId};
 use rinch_dom::RinchDocument;
 
 const CB: &str = "position: relative; width: 300px; height: 300px";

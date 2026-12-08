@@ -7,7 +7,6 @@ use peniko::Brush;
 use crate::RinchDocument;
 use crate::computed_style::VerticalAlignValue;
 use crate::float_wrap::FloatBands;
-use crate::layout;
 use crate::node::RawNodeId;
 use crate::node::{
     DisplayMode, InlineFlowRole, InlineLayout, LayoutResult, Node, NodeContext, NodeKind,
@@ -190,7 +189,7 @@ pub(crate) fn line_descent(m: &parley::LineMetrics) -> f32 {
 /// What one line holds, for the boxes of the inline elements on it: their
 /// edge boxes, the atomic inlines, and the glyph clusters but for the white
 /// space the line hangs at its end (#2607). Read by paint
-/// (`paint::text::inline_background_rects`) and by hit testing
+/// (`paint::text::backgrounds::inline_background_rects`) and by hit testing
 /// ([`crate::text_query::glyph_cluster_in_inline`]), so the box an element
 /// draws and the text a point over it finds agree.
 #[derive(Default)]
@@ -214,7 +213,7 @@ impl LineContent {
     /// element's fragment in Chrome 157 (its box closes against the content
     /// before them, and an end edge box after them is moved back over them),
     /// no text a point finds, and no part of a fragment in `getClientRects`
-    /// (`out_of_flow::measure_span_fragments`, #1779). Their visual end is
+    /// (`out_of_flow::span_fragments::measure_span_fragments`, #1779). Their visual end is
     /// the right of a left-to-right line and the left of a right-to-left one
     /// (or of a left-to-right word set in one); with an atomic inline past
     /// them they are not at the end. An NBSP is no collapsible space, and
@@ -824,8 +823,7 @@ pub struct HangStats {
     /// or to undo a hung NBSP (`unglue`).
     pub lines: u32,
     /// Extra breaks of the whole paragraph to drop parley's empty line after
-    /// an overflowing last inline box (#1050) or a final forced break
-    /// (#1172): 0 or 1.
+    /// a final forced break (#1172): 0 or 1.
     pub phantom_rebreaks: u32,
     /// Breaks of one line `unglue` made to move a break parley put after
     /// a hung NBSP (#1218): a few per such line, logarithmic in the length
@@ -899,9 +897,8 @@ impl HangStats {
 /// ordinary break and a scan of its lines.
 ///
 /// And whatever the white space, a paragraph that ends in the empty line parley
-/// commits after an overflowing inline box or a final forced break
-/// ([`phantom_last_line`], #1050, #1172) is broken once more, the same way,
-/// without it.
+/// commits after a final forced break ([`phantom_last_line`], #1172) is broken
+/// once more, the same way, without it.
 ///
 /// And with `align_width`, a paragraph broken unconstrained (`max_width` is
 /// `None`: none of its text may wrap) is aligned within that width ([`AlignWidth`]) rather
@@ -990,9 +987,8 @@ pub(crate) fn break_lines_hanging_spaces<'p>(
         ),
         None => HangStats::default(),
     };
-    // #1050, #1172: parley's trailing empty line after an overflowing inline
-    // box or a final forced break. Broken again, the same way, up to the line
-    // before it.
+    // #1172: parley's trailing empty line after a final forced break. Broken
+    // again, the same way, up to the line before it.
     if let Some(keep) = phantom_last_line(layout) {
         match fix {
             Some(max) => {
@@ -1160,7 +1156,7 @@ pub(crate) fn percent_width_margins(style: &crate::computed_style::ComputedStyle
 }
 
 /// Whether an atomic inline's min-content width is measured and kept
-/// (`NodeTree::atomic_min_content`): a plain shrink-to-fit box, or one with
+/// (`AtomicInlineCaches::atomic_min_content`): a plain shrink-to-fit box, or one with
 /// a percentage width ([`percent_width_margins`]).
 fn keeps_min_content(style: &crate::computed_style::ComputedStyle) -> bool {
     plain_shrink_to_fit_margins(style).is_some() || percent_width_margins(style).is_some()
@@ -1189,15 +1185,15 @@ pub(crate) struct AtomicContributions<'a> {
     /// The width the measure breaks lines at: `None` for max-content,
     /// `Some(0.0)` for min-content.
     pub wrap_width: Option<f32>,
-    /// `NodeTree::atomic_min_content`.
+    /// `AtomicInlineCaches::atomic_min_content`.
     pub min_content: &'a HashMap<RawNodeId, f32>,
-    /// `NodeTree::keyword_inline_cb_width`: the containing-block width each
+    /// `AtomicInlineCaches::keyword_inline_cb_width`: the containing-block width each
     /// resolved box was last resolved against.
     pub resolved_at: &'a HashMap<RawNodeId, f32>,
-    /// `NodeTree::percent_inline_cb_width`: the same for each box with a
+    /// `AtomicInlineCaches::percent_inline_cb_width`: the same for each box with a
     /// percentage inline size.
     pub percent_resolved_at: &'a HashMap<RawNodeId, f32>,
-    /// `NodeTree::atomic_min_requests`.
+    /// `AtomicInlineCaches::atomic_min_requests`.
     pub requests: &'a std::cell::RefCell<Vec<RawNodeId>>,
     /// Whether this is the content measure of a box sized to fit its
     /// content: the box whose lines these are has no width yet (the measure
@@ -1406,17 +1402,15 @@ pub(crate) fn atomic_inline_baseline(tree: &crate::node::NodeTree, id: RawNodeId
         DisplayValue::InlineFlex | DisplayValue::InlineGrid
     );
     let clips = |o: OverflowValue| !matches!(o, OverflowValue::Visible | OverflowValue::Clip);
-    if let Some(NodeContext::FormControl { .. }) = tree.taffy.get_node_context(taffy_id) {
+    if let Some(NodeContext::FormControl(_)) = tree.taffy.get_node_context(taffy_id) {
         let height = tree.taffy.unrounded_layout(taffy_id).size.height;
         return crate::form_control::input_baseline(node, height);
     }
     // An inline alt placeholder (#2309) is an inline-block of its text, on
     // its last line's baseline, as Chrome's alt container is.
-    if let Some(NodeContext::Image {
-        natural: None,
-        alt: Some(alt),
-        ..
-    }) = tree.taffy.get_node_context(taffy_id)
+    if let Some(NodeContext::Image(image)) = tree.taffy.get_node_context(taffy_id)
+        && image.natural.is_none()
+        && let Some(alt) = &image.alt
         && alt.inline
     {
         let layout = tree.taffy.unrounded_layout(taffy_id);
@@ -1466,7 +1460,7 @@ fn taffy_baseline(
     let top = layout.padding.top + layout.border.top;
     let leaf = match taffy.get_node_context(taffy_id) {
         Some(NodeContext::InlineRoot(root)) => Some(*root),
-        Some(NodeContext::Text(text)) => Some(text.node_id),
+        Some(NodeContext::Text(text)) => Some(*text),
         _ => None,
     };
     if let Some(leaf) = leaf {
@@ -1493,11 +1487,11 @@ fn taffy_baseline(
         };
         let exact = |e: &crate::node::LineBaselines| off(e) <= 0.5;
         // The records since the root's content last changed come first; the
-        // ones from before it (`NodeTree::stale_line_baselines`) answer only
+        // ones from before it (`AtomicInlineCaches::stale_line_baselines`) answer only
         // for the box's exact size, which a later compute that Taffy answered
         // from its cache may not have measured again (#896).
-        let current = nearest(tree.atomic_line_baselines.get(&leaf));
-        let stale = nearest(tree.stale_line_baselines.get(&leaf));
+        let current = nearest(tree.atomic.atomic_line_baselines.get(&leaf));
+        let stale = nearest(tree.atomic.stale_line_baselines.get(&leaf));
         let entry = match (current, stale) {
             (Some(c), _) if exact(&c) => c,
             (_, Some(s)) if exact(&s) => s,
@@ -1532,7 +1526,7 @@ fn taffy_baseline(
         }
         .map(|b| top + b);
     }
-    let count = taffy::TraversePartialTree::child_count(taffy, taffy_id);
+    let count = taffy.child_count(taffy_id);
     let in_flow = |child: taffy::NodeId| {
         let style = taffy.style(child).ok();
         style.is_some_and(|s| {
@@ -1550,9 +1544,8 @@ fn taffy_baseline(
             .style(taffy_id)
             .is_ok_and(|s| s.display == taffy::Display::Block);
     let is_table = |child: taffy::NodeId| {
-        tree.taffy_map
-            .get(&child)
-            .and_then(|&id| tree.nodes.get(id))
+        tree.dom_node_of(child)
+            .and_then(|id| tree.nodes.get(id))
             .is_some_and(|n| n.computed_style.table_part == crate::computed_style::TablePart::Table)
     };
     let at = |i: usize| -> Option<f32> {
@@ -1591,9 +1584,8 @@ fn taffy_baseline(
             })
         };
         let ordered = |child: taffy::NodeId| {
-            tree.taffy_map
-                .get(&child)
-                .and_then(|&id| tree.nodes.get(id))
+            tree.dom_node_of(child)
+                .and_then(|id| tree.nodes.get(id))
                 .is_some_and(|n| n.computed_style.order != 0)
         };
         let reversed = matches!(
@@ -1616,15 +1608,15 @@ fn taffy_baseline(
 }
 
 /// The baseline of the line an empty list item's outside marker stands in
-/// (`Node::marker_line_floor`): an item with no line box of its own is given
+/// (`RareLayout::marker_line_floor`): an item with no line box of its own is given
 /// the marker's line, at the top of its content box, and lines an
 /// `inline-block` list up by it as Chrome 157 does — by the bottom edge, the
 /// line around `<ul style="display: inline-block"><li></li></ul>` stood 25px
 /// tall where Chrome's is 20.
 fn marker_line_baseline(tree: &crate::node::NodeTree, taffy_id: taffy::NodeId) -> Option<f32> {
-    let &dom = tree.taffy_map.get(&taffy_id)?;
+    let dom = tree.dom_node_of(taffy_id)?;
     let node = tree.nodes.get(dom)?;
-    node.marker_line_floor?;
+    node.rare_layout().marker_line_floor?;
     let marker = node.children.iter().copied().find(|&c| {
         tree.nodes
             .get(c)
@@ -1635,7 +1627,7 @@ fn marker_line_baseline(tree: &crate::node::NodeTree, taffy_id: taffy::NodeId) -
     [Some(marker), text]
         .into_iter()
         .flatten()
-        .find_map(|id| tree.atomic_line_baselines.get(&id)?.last()?.2)
+        .find_map(|id| tree.atomic.atomic_line_baselines.get(&id)?.last()?.2)
 }
 
 /// The `white-space-collapse` parley 0.12 is handed for an element's text:
@@ -1805,9 +1797,12 @@ pub(crate) fn shape_text_leaf(
     wrap_width: Option<f32>,
     percent_basis: f32,
 ) -> LeafShape {
-    let leaf = LeafText::of(&text.content, text.white_space);
-    let font_family = crate::fonts::parley_text_family(font_cx, &text.font_family, &leaf.text);
+    let leaf = LeafText::of(text.content, text.white_space);
+    let font_family = crate::fonts::parley_text_family(font_cx, text.font_family, &leaf.text);
     let mut builder = layout_cx.ranged_builder(font_cx, &leaf.text, 1.0, true);
+    // The parent's direction (#2940): parley's default, `Auto`, gives each
+    // paragraph its own.
+    builder.set_base_direction(text.base_direction);
     builder.set_line_break_override(Some(CHROME_LINE_BREAKS));
     use parley::style::StyleProperty as P;
     builder.push_default(P::FontSize(text.font_size));
@@ -1816,7 +1811,7 @@ pub(crate) fn shape_text_leaf(
             text.font_weight,
         )));
     }
-    if let Some(lh) = layout::css_line_height_to_parley(&text.line_height_css) {
+    if let Some(lh) = text.line_height.to_parley() {
         builder.push_default(P::LineHeight(lh));
     }
     font_family.push_to(&mut builder);
@@ -1911,26 +1906,18 @@ impl LeafShape {
     }
 }
 
-/// The line count to keep when `layout` ends in an empty line parley 0.11.1
-/// commits where CSS has no line box: after an inline box it placed by an
-/// **emergency** break (#1050), or after a forced break that ends the text
-/// (#1172).
+/// The line count to keep when `layout` ends in the empty line parley commits
+/// after a forced break that ends the text, where CSS has no line box (#1172).
 ///
-/// **After an overflowing box.** At the start of a line, a box too wide for
-/// any line is consumed and the line committed on the spot
-/// (`BreakReason::Emergency`). When that box was the paragraph's last item the
-/// breaker is not marked done, so its next `break_next` commits one more line
-/// holding nothing. When text came before the box that line still carries an
-/// empty text-run item, so the breaker's own rule that an empty last line adds
-/// no height does not apply, and it is counted at the box's line height: a
-/// 300x80 box wrapped under `"x "` in a 200px paragraph made it 180px tall
-/// where Chrome makes it 105. Parley's `main` still has the same branch
-/// (checked 2026-09-26).
+/// (Parley 0.11.1 also left an empty line after an inline box too wide for any
+/// line that ended the paragraph, committing the box's line on the spot by an
+/// emergency break (#1050). The fork ends such a line only at the next item
+/// that starts the next one (rinch #2944), so nothing follows the last box.)
 ///
-/// **After a final forced break.** A `<br>` is pushed to parley as `"\n"`, and
-/// parley always lays out one more line after a text-final newline, with an
-/// empty text run in it (its "copy metrics from previous line" hack) — so it
-/// is counted too. A line box after the last forced break exists in CSS only
+/// A `<br>` is pushed to parley as `"\n"`, and parley always lays out one more
+/// line after a text-final newline, with an empty text run in it (its "copy
+/// metrics from previous line" hack), so its height is counted. A line box
+/// after the last forced break exists in CSS only
 /// when something comes after the break: `<div>a<br></div>` and `<pre>a\n</pre>`
 /// are one line in Chrome 153 (rinch made two), `<div><br></div>` one,
 /// `<div>a<br><br></div>` two. What "something" is has been settled before
@@ -1938,11 +1925,10 @@ impl LeafShape {
 /// out-of-flow box put nothing into it ([`IfcText`]), while a preserved space,
 /// an NBSP, and any in-flow atomic inline (even a 0x0 one) do.
 ///
-/// Either way it is that line exactly: the last line, ended by the end of the
-/// text (`BreakReason::None`), right after an emergency break with nothing to
-/// paint or hit (no glyph run, no box), or right after a forced break
-/// (`BreakReason::Explicit`) with no text and no box. A line of real content —
-/// even a single space — has a glyph run or text and is kept.
+/// It is that line exactly: the last line, ended by the end of the text
+/// (`BreakReason::None`), right after a forced break (`BreakReason::Explicit`),
+/// with no text and no box. A line of real content — even a single space — has
+/// text and is kept.
 ///
 /// **This is not a `<textarea>`'s rule**, whose value ending in `"\n"` does
 /// show an empty last line in Chrome (where its caret goes). A textarea is laid
@@ -1961,16 +1947,11 @@ fn phantom_last_line(layout: &parley::Layout<Brush>) -> Option<usize> {
     if last.break_reason() != BreakReason::None {
         return None;
     }
-    let phantom = match prev.break_reason() {
-        BreakReason::Emergency => last.items().next().is_none(),
-        BreakReason::Explicit => {
-            last.text_range().is_empty()
-                && !last
-                    .items()
-                    .any(|item| matches!(item, PositionedLayoutItem::InlineBox(_)))
-        }
-        _ => false,
-    };
+    let phantom = prev.break_reason() == BreakReason::Explicit
+        && last.text_range().is_empty()
+        && !last
+            .items()
+            .any(|item| matches!(item, PositionedLayoutItem::InlineBox(_)));
     phantom.then_some(n - 1)
 }
 
@@ -2188,11 +2169,11 @@ fn offset_map_note(map: &mut Vec<(usize, usize)>, flat: usize, dom: usize) {
 ///
 /// Preserved text takes [`PRESERVED_SUBSTITUTES`], which is also what the
 /// rich-text editor's caret map is told
-/// ([`DomDocument::substituted_char_flat_bytes`]), so the two count the same
+/// ([`DomLayout::substituted_char_flat_bytes`]), so the two count the same
 /// flat bytes for each.
 ///
 /// [`InlineLayout::measured_width`]: crate::node::InlineLayout::measured_width
-/// [`DomDocument::substituted_char_flat_bytes`]: rinch_core::dom::DomDocument::substituted_char_flat_bytes
+/// [`DomLayout::substituted_char_flat_bytes`]: rinch_core::dom::DomLayout::substituted_char_flat_bytes
 fn laid_out_as(c: char, preserved: bool) -> Option<&'static str> {
     if !preserved && c == '\u{c}' {
         return None;
@@ -2374,12 +2355,27 @@ impl<'a> IfcText<'a> {
     /// Chrome 156 breaks there: `aaaa<wbr>bbbb cc` in a `nowrap` or `pre`
     /// box 1px wide is `aaaa` / `bbbb cc`, and its `min-content` is `bbbb
     /// cc`'s width.
-    pub(crate) fn push_wbr(&mut self) {
+    ///
+    /// The `<wbr>`'s own wrap mode, `own_wraps` by its `white-space`, goes
+    /// to parley beside it (`StyleProperty::Wbr`, #2944): where a line that
+    /// already overflows ends at the opportunity before a `<wbr>`, Chrome 158
+    /// keeps one that wraps on that line and starts the next with one that
+    /// does not, so `aaaa<wbr><wbr>bbbb` in a 1px `nowrap` box is `aaaa` /
+    /// an empty line / `bbbb`, and two lines when the second `<wbr>` alone
+    /// is `normal`.
+    pub(crate) fn push_wbr(&mut self, own_wraps: bool) {
+        use parley::style::TextWrapMode;
         self.last_wraps = Some(true);
         self.wbr = true;
         self.any_wbr = true;
+        let own = if own_wraps {
+            TextWrapMode::Wrap
+        } else {
+            TextWrapMode::NoWrap
+        };
         self.ops.push(IfcOp::Span(vec![
-            parley::style::StyleProperty::TextWrapMode(parley::style::TextWrapMode::Wrap),
+            parley::style::StyleProperty::TextWrapMode(TextWrapMode::Wrap),
+            parley::style::StyleProperty::Wbr(Some(own)),
         ]));
         self.ops.push(IfcOp::Text(WBR_TEXT.into()));
         self.ops.push(IfcOp::Pop);
@@ -3038,7 +3034,7 @@ impl<'a> IfcText<'a> {
 /// have sat — its static position (CSS 2.1 §10.3.7, §10.6.4; issues #632 and
 /// #634). `text` is the flat text and `scale` what the layout was built at.
 ///
-/// Measured in Chrome 153 (`tests/static_position_tests.rs`):
+/// Measured in Chrome 153 (`tests/it/positioning/static_position_tests.rs`):
 ///
 /// - a box that was **inline-level** sits where the content before it ends
 ///   on its line, at the line box's top — whatever makes that line tall. At
@@ -4928,7 +4924,7 @@ fn after_a_space_run(text: &str, byte: usize) -> bool {
 /// characters, and glues the rest. The same table as parley's own
 /// `CHROMIUM_LINE_BREAK_OVERRIDE` (whose table and `LineBreakContext`
 /// constructor are private, so [`TextBreaks`] could not ask it), and
-/// `tests/url_line_break_2369_tests.rs` pins all 8,836 pairs against
+/// `tests/it/line_breaking/url_line_break_2369_tests.rs` pins all 8,836 pairs against
 /// Chrome 156, between letters and between digits.
 static CHROME_ASCII_PAIRS: parley::AsciiLineBreakTable<5> = {
     use parley::AsciiLineBreakTableBuilder as B;
@@ -4982,8 +4978,17 @@ static CHROME_ASCII_PAIRS: parley::AsciiLineBreakTable<5> = {
 ///   Blink decides before its table (`ShouldBreakAfter`); UAX #14 LB25 has
 ///   none there at all.
 /// - Any other pair of printable ASCII characters: [`CHROME_ASCII_PAIRS`].
+/// - Between two zero width spaces, always (#2944): each is a `<wbr>`
+///   ([`WBR_TEXT`]), and Chrome 158 has an opportunity at every `<wbr>`, so
+///   `aaaa<wbr><wbr>bbbb` in a 1px `nowrap` box is `aaaa` / an empty line /
+///   `bbbb`. UAX #14 has none there (LB7, `× ZW`). Typed ZWSPs get it too;
+///   it changes nothing visible for them where text wraps, and where it
+///   does not, no ZWSP of their own is an opportunity.
 fn chrome_break(before_before: Option<char>, before: char, after: char) -> Option<bool> {
     if space_run_break(before, after) {
+        return Some(true);
+    }
+    if before == '\u{200b}' && after == '\u{200b}' {
         return Some(true);
     }
     if before == '-' && after.is_ascii_digit() {
@@ -5744,8 +5749,8 @@ impl RinchDocument {
     pub(crate) fn build_ifc_layouts(&mut self, paint_layout_cx: &mut parley::LayoutContext<Brush>) {
         // Every kept root with a relative span is refreshed below, so the
         // roots an inset change named (#2412) need no list of their own.
-        self.tree.relative_offset_roots.clear();
-        // Discover all IFC roots. From `NodeTree::ifc_root_registry` rather
+        self.tree.invalidation.relative_offset_roots.clear();
+        // Discover all IFC roots. From `IfcState::ifc_root_registry` rather
         // than the slab (layout audit F12): every node the structural passes
         // made a root is registered, and the test below — the one this walk
         // always applied to every slab node — decides which still are, in the
@@ -5753,7 +5758,7 @@ impl RinchDocument {
         // becomes a root again through a structural pass, which re-registers it.
         let mut ifc_roots: Vec<RawNodeId> = Vec::new();
         let mut stale: Vec<RawNodeId> = Vec::new();
-        for &id in &self.tree.ifc_root_registry {
+        for &id in &self.tree.ifc.ifc_root_registry {
             let Some(node) = self.tree.nodes.get(id) else {
                 stale.push(id);
                 continue;
@@ -5838,7 +5843,7 @@ impl RinchDocument {
             }
         }
         for id in stale {
-            self.tree.ifc_root_registry.remove(&id);
+            self.tree.ifc.ifc_root_registry.remove(&id);
         }
 
         // Only the roots that need it are re-shaped (the expensive part): a
@@ -5875,7 +5880,7 @@ impl RinchDocument {
             // auto-width root and one declared a pixel wider break at the
             // same width and align within different ones). The existing
             // text_layout is still valid.
-            if !self.tree.dirty_ifc_text_roots.contains(&root_id) {
+            if !self.tree.ifc.dirty_ifc_text_roots.contains(&root_id) {
                 if let Some(existing) = &node.text_layout {
                     // `==` first: a root laid out unconstrained stores
                     // `INFINITY`, and `INFINITY - INFINITY` is NaN, which no
@@ -5887,7 +5892,8 @@ impl RinchDocument {
                     let same = |old: f32, new: f32| old == new || (old - new).abs() < 0.01;
                     if same(existing.max_width, max_width)
                         && same(existing.align_width, self.ifc_content_width(root_id))
-                        && existing.float_bands.as_ref() == self.tree.ifc_float_bands.get(&root_id)
+                        && existing.float_bands.as_ref()
+                            == self.tree.blocks.ifc_float_bands.get(&root_id)
                     {
                         // Kept lines, whose relative offsets may still owe a
                         // resolve (#2457, #2412).
@@ -5913,7 +5919,7 @@ impl RinchDocument {
             // (`a_reattached_orphan_ifc_root_lays_out_as_a_fresh_one`).
             if self.depth_if_connected(root_id).is_none() {
                 self.tree.nodes[root_id].text_layout = None;
-                self.tree.ifc_root_registry.remove(&root_id);
+                self.tree.ifc.ifc_root_registry.remove(&root_id);
                 continue;
             }
 
@@ -6003,7 +6009,7 @@ impl RinchDocument {
             &mut self.font_cx,
             paint_layout_cx,
             None,
-            self.tree.ifc_float_bands.get(&root_id),
+            self.tree.blocks.ifc_float_bands.get(&root_id),
             // The floats were placed by the measure; their room is in the
             // bands it recorded.
             None,
@@ -6089,16 +6095,21 @@ impl RinchDocument {
             &inline_layout,
         );
 
+        // Shaped now, after the last painted frame: residency counts the
+        // frames that do not draw it from here.
+        self.tree
+            .text_residency
+            .note_shaped(inline_layout.layout.seen());
         self.tree.nodes[root_id].text_layout = Some(Box::new(inline_layout));
-        self.tree.text_layout_epoch += 1;
-        let stamp = self.tree.text_layout_epoch;
-        self.tree.text_layout_stamps.insert(root_id, stamp);
+        self.tree.ifc.text_layout_epoch += 1;
+        let stamp = self.tree.ifc.text_layout_epoch;
+        self.tree.ifc.text_layout_stamps.insert(root_id, stamp);
         // Each box is told where its note is, last to first: a box noted
         // twice (hoisted out of an inline element in an anonymous box's run)
         // keeps the first, its real place.
         for (index, &id) in marked.iter().enumerate().rev() {
             if let Some(node) = self.tree.nodes.get_mut(id) {
-                node.static_ifc_root = Some((root_id, index));
+                node.set_rare_layout(|r| &mut r.static_ifc_root, Some((root_id, index)));
             }
         }
         for id in marked {
@@ -6108,7 +6119,7 @@ impl RinchDocument {
         // moved: a span that left the line (`display: none`) or changed
         // its text reaches the screen only through this root. Paint-only:
         // the layout that asked for this rebuild has already run.
-        self.tree.paint_dirty_nodes.push(root_id);
+        self.tree.damage.paint_dirty_nodes.push(root_id);
         // New lines can move an outside list marker that sits on them.
         self.tree.note_marker_move(root_id, true);
     }
@@ -6258,9 +6269,9 @@ impl RinchDocument {
                 .unwrap_or(parley::layout::Alignment::Start);
             layout.align(alignment, parley::layout::AlignmentOptions::default());
             self.tree.nodes[id].cached_text_parley = Some(Box::new(layout));
-            self.tree.text_layout_epoch += 1;
-            let stamp = self.tree.text_layout_epoch;
-            self.tree.text_layout_stamps.insert(id, stamp);
+            self.tree.ifc.text_layout_epoch += 1;
+            let stamp = self.tree.ifc.text_layout_epoch;
+            self.tree.ifc.text_layout_stamps.insert(id, stamp);
         }
     }
 
@@ -6400,15 +6411,15 @@ impl RinchDocument {
         self.tree.nodes[root_id].text_layout = Some(inline);
         // The lines are drawn elsewhere: whoever measured them by stamp
         // (the editor's margin pass) looks again.
-        self.tree.text_layout_epoch += 1;
-        let stamp = self.tree.text_layout_epoch;
-        self.tree.text_layout_stamps.insert(root_id, stamp);
+        self.tree.ifc.text_layout_epoch += 1;
+        let stamp = self.tree.ifc.text_layout_epoch;
+        self.tree.ifc.text_layout_stamps.insert(root_id, stamp);
         for id in marked {
             crate::out_of_flow::place_static_after_lines(&mut self.tree, id);
         }
         // Text, backgrounds and decorations read the spans at paint, and the
         // ink past the lines moves with them.
-        self.tree.paint_dirty_nodes.push(root_id);
+        self.tree.damage.paint_dirty_nodes.push(root_id);
         true
     }
 
@@ -6463,10 +6474,10 @@ impl RinchDocument {
                             child.layout.x = x;
                             child.layout.y = y;
                             if moved {
-                                self.tree.paint_dirty_nodes.push(child_id);
+                                self.tree.damage.paint_dirty_nodes.push(child_id);
                                 // An absolute box placed past this one is
                                 // owed a second look (`out_of_flow`).
-                                self.tree.abs_late_moves = true;
+                                self.tree.out_of_flow.abs_late_moves = true;
                             }
                         }
                     }
@@ -6529,7 +6540,7 @@ impl RinchDocument {
         &mut self,
         scope: Option<&crate::ifc_scope::IfcScope>,
     ) -> RetiredAnonBoxes {
-        let all = std::mem::take(&mut self.tree.anonymous_block_boxes);
+        let all = std::mem::take(&mut self.tree.blocks.anonymous_block_boxes);
         let anon_ids = match scope {
             None => all,
             Some(scope) => {
@@ -6545,7 +6556,7 @@ impl RinchDocument {
                                 .get_live(p)
                                 .is_none_or(|pn| !pn.run_boxes.contains(&b))
                     });
-                self.tree.anonymous_block_boxes = keep;
+                self.tree.blocks.anonymous_block_boxes = keep;
                 go
             }
         };
@@ -6588,7 +6599,6 @@ impl RinchDocument {
 
             // Remove anonymous Taffy node (children are detached, not deleted)
             if let Some(anon_taffy) = self.tree.nodes[anon_id].taffy_id.take() {
-                self.tree.taffy_map.remove(&anon_taffy);
                 let _ = self.tree.taffy.remove(anon_taffy);
             }
 
@@ -6600,7 +6610,7 @@ impl RinchDocument {
                 // same id.
                 let node = &mut self.tree.nodes[anon_id];
                 node.parent = None;
-                node.run_out_of_flow.clear();
+                node.set_rare_layout(|r| &mut r.run_out_of_flow, Vec::new());
                 retired.push(RetiredAnonBox {
                     id: anon_id,
                     parent,
@@ -6611,6 +6621,8 @@ impl RinchDocument {
 
             // Remove anonymous DOM node from slab
             self.tree.nodes.remove(anon_id);
+            // Nor may the scroll ranges' kept walks keep its record (#2054).
+            self.tree.out_of_flow.deep_overflow.forget_freed(&[anon_id]);
             // And its measured sizes, for `remove_subtree`'s reason: the slab
             // recycles the id, and the box minted next — very often for the
             // same run, so with the same content signature — would otherwise
@@ -6620,7 +6632,7 @@ impl RinchDocument {
             // move cleared their marks. Found by the scoped pass's random
             // differential; the whole-document pass hid it by re-minting every
             // box in a different id order.)
-            self.tree.ifc_measure_cache.remove(&anon_id);
+            self.tree.ifc.ifc_measure_cache.remove(&anon_id);
         }
 
         // Rebuild each affected parent's Taffy children through the one
@@ -6647,7 +6659,8 @@ impl RinchDocument {
             self.tree.nodes.remove(id);
             // `remove_subtree`'s reason, as for a freed box above: the slab
             // recycles the id.
-            self.tree.ifc_measure_cache.remove(&id);
+            self.tree.ifc.ifc_measure_cache.remove(&id);
+            self.tree.out_of_flow.deep_overflow.forget_freed(&[id]);
         }
     }
 
@@ -6669,8 +6682,9 @@ impl RinchDocument {
 
     /// Remove the previous pass's IFC measure leaves (#466).
     ///
-    /// A measure leaf is a Taffy-only node — no DOM identity, absent from
-    /// `taffy_map` — created by [`Self::setup_inline_formatting_contexts`] for
+    /// A measure leaf is a Taffy-only node — no DOM identity: its context
+    /// names its root, whose own Taffy node it is not
+    /// ([`crate::node::dom_node_of`]) — created by [`Self::setup_inline_formatting_contexts`] for
     /// an IFC root whose out-of-flow children stay attached. Like anonymous
     /// block boxes they are recreated from scratch each `ifc_dirty` pass, so
     /// this runs first and unconditionally. `taffy.remove` detaches the leaf
@@ -6681,20 +6695,21 @@ impl RinchDocument {
     /// left the slab — are removed.
     fn cleanup_ifc_measure_leaves(&mut self, scope: Option<&crate::ifc_scope::IfcScope>) {
         let leaves: Vec<(RawNodeId, taffy::NodeId)> = match scope {
-            None => std::mem::take(&mut self.tree.ifc_measure_leaves)
+            None => std::mem::take(&mut self.tree.ifc.ifc_measure_leaves)
                 .into_iter()
                 .collect(),
             Some(scope) => {
                 let nodes = &self.tree.nodes;
                 let go: Vec<RawNodeId> = self
                     .tree
+                    .ifc
                     .ifc_measure_leaves
                     .keys()
                     .copied()
                     .filter(|r| scope.rootable.contains(r) || !nodes.contains(*r))
                     .collect();
                 go.into_iter()
-                    .filter_map(|r| self.tree.ifc_measure_leaves.remove(&r).map(|l| (r, l)))
+                    .filter_map(|r| self.tree.ifc.ifc_measure_leaves.remove(&r).map(|l| (r, l)))
                     .collect()
             }
         };
@@ -6722,7 +6737,7 @@ impl RinchDocument {
     /// root — propagation is upward — but the sites keep their own root mark:
     /// most roots have no leaf.)
     pub(crate) fn mark_ifc_measure_dirty(&mut self, root_id: RawNodeId) {
-        if let Some(&leaf) = self.tree.ifc_measure_leaves.get(&root_id) {
+        if let Some(&leaf) = self.tree.ifc.ifc_measure_leaves.get(&root_id) {
             let _ = self.tree.taffy.mark_dirty(leaf);
         }
     }
@@ -6809,7 +6824,7 @@ impl RinchDocument {
             // box is not this node's child in the box tree. Its host's walk
             // picks it up below, right after the inline element.
             if child
-                .hoisted_out_of_flow_to
+                .hoisted_out_of_flow_to()
                 .is_some_and(|host| host != owner)
             {
                 continue;
@@ -6867,7 +6882,7 @@ impl RinchDocument {
             let Some(child) = nodes.get_live(child_id) else {
                 continue;
             };
-            if child.hoisted_out_of_flow_to == Some(owner) {
+            if child.hoisted_out_of_flow_to() == Some(owner) {
                 out.push(child_id);
             } else if child.hosts_hoisted_out_of_flow
                 && (child.inline_flow_role() == InlineFlowRole::Contents
@@ -6890,7 +6905,7 @@ impl RinchDocument {
     ) {
         // Phase 1: Detect mixed-content block containers
         // Each run with the out-of-flow boxes standing inside it
-        // (`Node::run_out_of_flow`).
+        // (`RareLayout::run_out_of_flow`).
         type Run = (Vec<RawNodeId>, Vec<(usize, RawNodeId)>);
         let mut containers: Vec<(RawNodeId, Vec<Run>)> = Vec::new();
         // Reused across containers so the per-node walk allocates once.
@@ -7074,6 +7089,13 @@ impl RinchDocument {
         // *is* the fix.
         for (parent_id, runs) in containers {
             let guard = self.tree.guard.clone();
+            // Every box of one container has the same style, so they share
+            // one (`SharedComputedStyle`).
+            let anon_style: crate::computed_style::SharedComputedStyle =
+                crate::computed_style::ComputedStyle::for_anonymous_box(
+                    &self.tree.nodes[parent_id].computed_style,
+                )
+                .into();
 
             for (run, run_out_of_flow) in runs {
                 // The box this run had last pass, retired by
@@ -7130,7 +7152,7 @@ impl RinchDocument {
                 // construction rather than by enumeration.
                 anon_node.parent = Some(parent_id);
                 anon_node.run_members = run.clone();
-                anon_node.run_out_of_flow = run_out_of_flow;
+                anon_node.set_rare_layout(|r| &mut r.run_out_of_flow, run_out_of_flow);
                 // Inherited properties only (CSS 2.1 §9.2.1.1). Cloning the
                 // parent's whole style gave the anonymous box a box model its
                 // Taffy style (below) does not have, and paint double-counted
@@ -7142,9 +7164,7 @@ impl RinchDocument {
                 // has, which on this base is the container: a box that inherits
                 // from the wrong node draws its text in the wrong colour and at
                 // the wrong size, and nothing else in the suite sees it.
-                anon_node.computed_style = crate::computed_style::ComputedStyle::for_anonymous_box(
-                    &self.tree.nodes[parent_id].computed_style,
-                );
+                anon_node.computed_style = anon_style.clone();
 
                 // Create Taffy node for the anonymous box. In a grid container
                 // a run of nothing but white space is not rendered, "just as if
@@ -7173,9 +7193,16 @@ impl RinchDocument {
                         container.webkit_box_vertical,
                     );
                 }
-                let anon_taffy = self.tree.taffy.new_leaf(anon_style).unwrap();
+                let anon_taffy = self
+                    .tree
+                    .taffy
+                    .new_box(
+                        crate::node::LayoutBoxId::node(anon_id),
+                        anon_style,
+                        Some(NodeContext::Element(anon_id)),
+                    )
+                    .unwrap();
                 anon_node.taffy_id = Some(anon_taffy);
-                self.tree.taffy_map.insert(anon_taffy, anon_id);
 
                 match kept {
                     Some(_) => {
@@ -7220,7 +7247,7 @@ impl RinchDocument {
                 self.tree.nodes[parent_id].run_boxes.push(anon_id);
 
                 // Track for cleanup on next layout pass
-                self.tree.anonymous_block_boxes.push(anon_id);
+                self.tree.blocks.anonymous_block_boxes.push(anon_id);
             }
 
             // Rebuild the container's Taffy children — and each new box's own —
@@ -7342,10 +7369,10 @@ impl RinchDocument {
         let mut previous: Vec<(RawNodeId, Option<RawNodeId>)> = Vec::new();
         for (id, node) in self.tree.nodes.iter_mut() {
             node.contributes_in_flow_block = false;
-            if node.hoisted_out_of_flow_to.is_some() {
-                previous.push((id, node.hoisted_out_of_flow_to));
+            if node.hoisted_out_of_flow_to().is_some() {
+                previous.push((id, node.hoisted_out_of_flow_to()));
             }
-            node.hoisted_out_of_flow_to = None;
+            node.set_rare_layout(|r| &mut r.hoisted_out_of_flow_to, None);
             node.hosts_hoisted_out_of_flow = false;
         }
 
@@ -7404,7 +7431,7 @@ impl RinchDocument {
                 };
                 ctx.insert(id, child_ctx);
                 let children: Vec<RawNodeId> = node.children.clone();
-                self.tree.nodes[id].hoisted_out_of_flow_to = hoisted_to;
+                self.tree.nodes[id].set_rare_layout(|r| &mut r.hoisted_out_of_flow_to, hoisted_to);
                 for &child_id in children.iter() {
                     stack.push((child_id, false));
                 }
@@ -7435,7 +7462,7 @@ impl RinchDocument {
             // the lists that must be rebuilt from units.
             let hosts = node.children.iter().any(|&c| {
                 self.tree.nodes.get_live(c).is_some_and(|child| {
-                    child.hoisted_out_of_flow_to.is_some()
+                    child.hoisted_out_of_flow_to().is_some()
                         || (child.hosts_hoisted_out_of_flow
                             && (child.inline_flow_role() == InlineFlowRole::Contents
                                 || (child.is_element()
@@ -7458,14 +7485,14 @@ impl RinchDocument {
                 .tree
                 .nodes
                 .get(id)
-                .and_then(|n| n.hoisted_out_of_flow_to);
+                .and_then(|n| n.hoisted_out_of_flow_to());
             if new != old {
                 changes.push((id, old, new));
             }
         }
         for (id, node) in &self.tree.nodes {
-            if node.hoisted_out_of_flow_to.is_some() && !seen.contains(&id) {
-                changes.push((id, None, node.hoisted_out_of_flow_to));
+            if node.hoisted_out_of_flow_to().is_some() && !seen.contains(&id) {
+                changes.push((id, None, node.hoisted_out_of_flow_to()));
             }
         }
         changes
@@ -7501,7 +7528,7 @@ impl RinchDocument {
         let hosts_of = |nodes: &crate::node_slab::NodeSlab, id: RawNodeId| -> bool {
             nodes[id].children.iter().any(|&c| {
                 nodes.get_live(c).is_some_and(|child| {
-                    child.hoisted_out_of_flow_to.is_some()
+                    child.hoisted_out_of_flow_to().is_some()
                         || (child.hosts_hoisted_out_of_flow
                             && (child.inline_flow_role() == InlineFlowRole::Contents
                                 || (child.is_element()
@@ -7541,21 +7568,22 @@ impl RinchDocument {
                 } else {
                     None
                 };
-                let old = node.hoisted_out_of_flow_to;
+                let old = node.hoisted_out_of_flow_to();
                 if old != hoisted_to {
                     changes.push((id, old, hoisted_to));
                 }
                 if transparent {
                     let child_crossed = crossed || role != InlineFlowRole::Contents;
                     let children = node.children.clone();
-                    self.tree.nodes[id].hoisted_out_of_flow_to = hoisted_to;
+                    self.tree.nodes[id]
+                        .set_rare_layout(|r| &mut r.hoisted_out_of_flow_to, hoisted_to);
                     stack.push((id, true, host, crossed));
                     for c in children {
                         stack.push((c, false, host, child_crossed));
                     }
                 } else {
                     let n = &mut self.tree.nodes[id];
-                    n.hoisted_out_of_flow_to = hoisted_to;
+                    n.set_rare_layout(|r| &mut r.hoisted_out_of_flow_to, hoisted_to);
                     n.contributes_in_flow_block = role == InlineFlowRole::InFlowBlock;
                     if n.children.is_empty() {
                         n.hosts_hoisted_out_of_flow = false;
@@ -7779,10 +7807,10 @@ impl RinchDocument {
         };
         let kept: Vec<RawNodeId> = match scope {
             None => Vec::new(),
-            Some(_) => std::mem::take(&mut self.tree.split_inlines),
+            Some(_) => std::mem::take(&mut self.tree.blocks.split_inlines),
         };
         if split.is_empty() {
-            self.tree.split_inlines = kept;
+            self.tree.blocks.split_inlines = kept;
             return;
         }
 
@@ -7800,7 +7828,7 @@ impl RinchDocument {
 
         let mut all = kept;
         all.extend(split);
-        self.tree.split_inlines = all;
+        self.tree.blocks.split_inlines = all;
     }
 
     /// Whether any ancestor of `id` (not `id` itself) has computed `display:
@@ -7858,16 +7886,16 @@ impl RinchDocument {
         // splits, then recreate all three for the current DOM state.
         self.cleanup_ifc_measure_leaves(scope);
         let was_split = match scope {
-            None => std::mem::take(&mut self.tree.split_inlines),
+            None => std::mem::take(&mut self.tree.blocks.split_inlines),
             Some(scope) => {
                 // Restore the in-scope entries (and any that left the slab);
                 // keep the rest, which `split_inline_boxes` appends to.
                 let nodes = &self.tree.nodes;
                 let (go, keep): (Vec<RawNodeId>, Vec<RawNodeId>) =
-                    std::mem::take(&mut self.tree.split_inlines)
+                    std::mem::take(&mut self.tree.blocks.split_inlines)
                         .into_iter()
                         .partition(|&id| scope.nodes.contains(&id) || !nodes.contains(id));
-                self.tree.split_inlines = keep;
+                self.tree.blocks.split_inlines = keep;
                 go
             }
         };
@@ -7906,8 +7934,8 @@ impl RinchDocument {
                 for (_id, node) in self.tree.nodes.iter_mut() {
                     node.ifc_root = None;
                 }
-                self.tree.ifc_root_registry.clear();
-                self.tree.atomic_inline_registry.clear();
+                self.tree.ifc.ifc_root_registry.clear();
+                self.tree.ifc.atomic_inline_registry.clear();
                 self.tree.nodes.iter().map(|(id, _)| id).collect()
             }
             Some(scope) => {
@@ -7915,14 +7943,14 @@ impl RinchDocument {
                     if let Some(node) = self.tree.nodes.get_mut(id) {
                         node.ifc_root = None;
                     }
-                    self.tree.atomic_inline_registry.remove(&id);
+                    self.tree.ifc.atomic_inline_registry.remove(&id);
                     if !stop {
-                        self.tree.ifc_root_registry.remove(&id);
+                        self.tree.ifc.ifc_root_registry.remove(&id);
                     }
                 }
                 let mut c: Vec<RawNodeId> = Vec::new();
                 for &container in &scope.containers {
-                    self.tree.ifc_root_registry.remove(&container);
+                    self.tree.ifc.ifc_root_registry.remove(&container);
                     c.push(container);
                     c.extend(self.tree.nodes[container].run_boxes.iter().copied());
                 }
@@ -7933,7 +7961,7 @@ impl RinchDocument {
         if let Some(scope) = scope {
             for &id in &scope.nodes {
                 if !self.tree.nodes.contains(id) {
-                    self.tree.ifc_root_registry.remove(&id);
+                    self.tree.ifc.ifc_root_registry.remove(&id);
                 }
             }
         }
@@ -8126,6 +8154,7 @@ impl RinchDocument {
         }
 
         self.tree
+            .ifc
             .ifc_root_registry
             .extend(ifc_roots.iter().copied());
         // Put back every box a past marking pass took out and that is no longer
@@ -8275,20 +8304,20 @@ impl RinchDocument {
                 let (floats, absolute): (Vec<_>, Vec<_>) =
                     out_of_flow_children.iter().partition(|&&t| {
                         self.tree
-                            .taffy_map
-                            .get(&t)
-                            .and_then(|&id| self.tree.nodes.get_live(id))
+                            .dom_node_of(t)
+                            .and_then(|id| self.tree.nodes.get_live(id))
                             .is_some_and(|n| n.computed_style.float.is_floated())
                     });
                 let leaf_index = floats.len();
                 let ordered: Vec<taffy::NodeId> = floats.into_iter().chain(absolute).collect();
                 let _ = self.tree.taffy.set_children(root_taffy, &ordered);
-                let Ok(leaf) = self.tree.taffy.new_leaf_with_context(
+                let Ok(leaf) = self.tree.taffy.new_box(
+                    crate::node::LayoutBoxId::measure_leaf(root_id),
                     taffy::Style {
                         display: taffy::Display::Block,
                         ..Default::default()
                     },
-                    NodeContext::InlineRoot(root_id),
+                    Some(NodeContext::InlineRoot(root_id)),
                 ) else {
                     continue;
                 };
@@ -8296,7 +8325,7 @@ impl RinchDocument {
                     .tree
                     .taffy
                     .insert_child_at_index(root_taffy, leaf_index, leaf);
-                self.tree.ifc_measure_leaves.insert(root_id, leaf);
+                self.tree.ifc.ifc_measure_leaves.insert(root_id, leaf);
 
                 // The context is a **move**, not a copy: the root itself has
                 // children now, so a stale `InlineRoot` left on it from an
@@ -8306,7 +8335,7 @@ impl RinchDocument {
                 if let Some(ctx) = self.tree.taffy.get_node_context_mut(root_taffy)
                     && matches!(ctx, NodeContext::InlineRoot(_))
                 {
-                    *ctx = NodeContext::Element;
+                    *ctx = NodeContext::Element(root_id);
                 }
             } else if crate::replaced::ignores_inner_display(&self.tree.nodes[root_id]) {
                 // A hollow control (#1159): its children are its value, not
@@ -8328,53 +8357,23 @@ impl RinchDocument {
                             &self.tree.perf,
                         )
                     });
-                let have = self.tree.taffy.get_node_context(root_taffy);
-                let same = match (&want, have) {
-                    (
-                        Some(NodeContext::FormControl {
-                            content_width: aw,
-                            content_height: ah,
-                        }),
-                        Some(NodeContext::FormControl {
-                            content_width: bw,
-                            content_height: bh,
-                        }),
-                    ) => aw == bw && ah == bh,
-                    (
-                        Some(NodeContext::Replaced {
-                            width: aw,
-                            height: ah,
-                            ratio: ar,
-                            aspect: aa,
-                        }),
-                        Some(NodeContext::Replaced {
-                            width: bw,
-                            height: bh,
-                            ratio: br,
-                            aspect: ba,
-                        }),
-                    ) => aw == bw && ah == bh && ar == br && aa == ba,
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !same {
-                    let _ = self.tree.taffy.set_node_context(root_taffy, want);
+                // Neither: the plain element's context.
+                let want = want.unwrap_or(NodeContext::Element(root_id));
+                if self.tree.taffy.get_node_context(root_taffy) != Some(&want) {
+                    let _ = self.tree.taffy.set_node_context(root_taffy, Some(want));
                 }
             } else {
                 // Today's path: the root's own (now childless) Taffy node
                 // carries the context so the measure function fires for it.
                 // With an in-flow child still attached this leaves a non-leaf
                 // carrier exactly as before — bug-for-bug; the debug validator
-                // below owns flagging that shape.
-                if let Some(ctx) = self.tree.taffy.get_node_context_mut(root_taffy) {
-                    *ctx = NodeContext::InlineRoot(root_id);
-                } else {
-                    // Element nodes don't have context by default — we need to set one.
-                    // Taffy only calls measure for nodes with context, so we must ensure it has one.
-                    let _ = self
-                        .tree
-                        .taffy
-                        .set_node_context(root_taffy, Some(NodeContext::InlineRoot(root_id)));
+                // below owns flagging that shape. A node becoming a root goes
+                // from its `Element` context to `InlineRoot` through
+                // `set_node_context`, which marks it dirty: its measure is a
+                // different function now. An existing root is left alone.
+                let want = NodeContext::InlineRoot(root_id);
+                if self.tree.taffy.get_node_context(root_taffy) != Some(&want) {
+                    let _ = self.tree.taffy.set_node_context(root_taffy, Some(want));
                 }
             }
         }
@@ -8393,8 +8392,8 @@ impl RinchDocument {
         // an IFC with no members — one empty line, and its cached sizes and
         // baseline from when it had some (#896). A block emptied by
         // `set_inner_html("")`, or whose only text went, kept that line where
-        // a fresh layout of the same tree has a plain empty leaf (no context,
-        // `0x0`, no baseline): the first item of an `inline-flex` lined the
+        // a fresh layout of the same tree has a plain empty leaf (an `Element`
+        // context, which measures nothing: `0x0`, no baseline): the first item of an `inline-flex` lined the
         // chip up by the line it no longer had. Its context goes too, through
         // `set_node_context`, which dirties it: its size changes.
         //
@@ -8428,14 +8427,17 @@ impl RinchDocument {
                 continue;
             }
             if self.tree.taffy.children(taffy_id).map_or(0, |c| c.len()) == 0 {
-                let _ = self.tree.taffy.set_node_context(taffy_id, None);
+                let _ = self
+                    .tree
+                    .taffy
+                    .set_node_context(taffy_id, Some(NodeContext::Element(id)));
                 continue;
             }
             if let Some(ctx) = self.tree.taffy.get_node_context_mut(taffy_id) {
                 // In-place write, not `set_node_context`, which would
                 // `mark_dirty` the node and invalidate Taffy's layout cache —
                 // the sweep must be observationally neutral here.
-                *ctx = NodeContext::Element;
+                *ctx = NodeContext::Element(id);
             }
         }
 
@@ -8506,7 +8508,7 @@ impl RinchDocument {
         // Measure leaves must carry the context (a leaf without it makes its
         // root's measure unreachable just as surely as a non-leaf carrier
         // does) and must themselves be childless.
-        for (&root_id, &leaf) in &self.tree.ifc_measure_leaves {
+        for (&root_id, &leaf) in &self.tree.ifc.ifc_measure_leaves {
             let carries = matches!(
                 self.tree.taffy.get_node_context(leaf),
                 Some(NodeContext::InlineRoot(_))
@@ -8830,6 +8832,9 @@ impl RinchDocument {
         // Nothing in the DOM-tree validator has a known open defect behind it —
         // it has reported 0 workspace-wide since #578 — so every line is fatal.
         fatal.extend(self.dom_tree_violations());
+        // Nor in the agreement of rinch's layout tree with Taffy's
+        // (`docs/design/taffy-own-storage.md` stage 1).
+        fatal.extend(self.tree.layout_tree_violations());
         TreeCheckVerdict { fatal }
     }
 
@@ -8860,6 +8865,14 @@ impl RinchDocument {
     ///   approximation of this and D is the property itself — see below.
     /// - **E** no **ghost box**: a node C and D exempt *because it generates no
     ///   box* carries no box. See below.
+    /// - **F** no **lost text**: a displayed text node no IFC claimed has a
+    ///   Taffy leaf. Text is born without one (`text_leaf.rs`) and gets it
+    ///   before the structural pass only if `text_leaf::may_be_taffy_box`
+    ///   says Taffy may lay it out; a "no" for text the pass then leaves
+    ///   unclaimed would lay it out and paint it nowhere.
+    /// - **G** no **leaf on IFC text**: a text node an IFC claimed has no
+    ///   Taffy node. The marking pass releases the leaf it was given; one left
+    ///   behind is the memory `text_leaf.rs` exists to save.
     ///
     /// # D, and why C is not enough (#589)
     ///
@@ -9039,7 +9052,7 @@ impl RinchDocument {
             .iter()
             .filter_map(|(_, n)| n.taffy_id)
             .collect();
-        parents.extend(self.tree.ifc_measure_leaves.values().copied());
+        parents.extend(self.tree.ifc.ifc_measure_leaves.values().copied());
         parents.sort_by_key(|t| usize::from(*t));
         parents.dedup();
 
@@ -9109,7 +9122,7 @@ impl RinchDocument {
         let mut claimed: Vec<_> = claims.into_iter().collect();
         claimed.sort_by_key(|(c, _)| usize::from(*c));
         for (child, holders) in claimed {
-            let dom = |t: &taffy::NodeId| self.tree.taffy_map.get(t).copied();
+            let dom = |t: &taffy::NodeId| self.tree.dom_node_of(*t);
             if holders.len() > 1 {
                 out.push(format!(
                     "A double-claim: taffy {} (dom={:?}) is in the child list of {:?}",
@@ -9198,7 +9211,11 @@ impl RinchDocument {
             } else if node.ifc_root.is_some() {
                 // Inline content is detached from Taffy on purpose — Parley
                 // lays it out and the IFC root draws it. It carries a real
-                // box, so E has nothing to ask here.
+                // box, so E has nothing to ask here. G: inline text has no
+                // Taffy node at all (`text_leaf.rs`).
+                if node.is_text() && node.taffy_id.is_some() {
+                    out.push(describe("G IFC text holds a leaf"));
+                }
                 false
             } else if let Some(taffy_id) = node.taffy_id {
                 if self.tree.taffy.parent(taffy_id).is_none() {
@@ -9213,6 +9230,10 @@ impl RinchDocument {
                 } else {
                     false
                 }
+            } else if node.is_text() {
+                // F: text no IFC claimed is laid out by Taffy or by nobody.
+                out.push(describe("F text without a box"));
+                true
             } else {
                 false
             };
@@ -9626,14 +9647,16 @@ impl RinchDocument {
         // (#566). Every other node walks its children as before.
         let children: Vec<RawNodeId> = self.tree.nodes[node_id].ifc_children().to_vec();
         for child_id in children {
-            let (role, is_inline_element, child_taffy) = match self.tree.nodes.get_live(child_id) {
-                Some(c) => (
-                    c.inline_flow_role(),
-                    c.is_element() && c.display_mode == DisplayMode::Inline,
-                    c.taffy_id,
-                ),
-                None => continue,
-            };
+            let (role, is_inline_element, is_text, child_taffy) =
+                match self.tree.nodes.get_live(child_id) {
+                    Some(c) => (
+                        c.inline_flow_role(),
+                        c.is_element() && c.display_mode == DisplayMode::Inline,
+                        c.is_text(),
+                        c.taffy_id,
+                    ),
+                    None => continue,
+                };
             match role {
                 InlineFlowRole::Contents => {
                     // Only a wrapper that holds *no block-level box* is part of
@@ -9655,7 +9678,7 @@ impl RinchDocument {
                     if let Some(c) = self.tree.nodes.get_live_mut(child_id) {
                         c.ifc_root = Some(root_id);
                         if c.display_mode.is_atomic_inline() {
-                            self.tree.atomic_inline_registry.insert(child_id);
+                            self.tree.ifc.atomic_inline_registry.insert(child_id);
                         }
                     }
                     self.mark_inline_descendants(root_id, child_id, root_taffy);
@@ -9686,7 +9709,13 @@ impl RinchDocument {
                     // wherever it really is, at any nesting depth, so no
                     // lingering attachment is ever left for a later,
                     // unrelated reachability change to feed a real compute.
-                    if let Some(child_taffy) = child_taffy
+                    //
+                    // A text node is not detached but **released**: IFC
+                    // content has no Taffy node at all (`text_leaf.rs`), so
+                    // a leaf it was given as a possible Taffy box goes.
+                    if is_text {
+                        self.release_text_leaf(child_id);
+                    } else if let Some(child_taffy) = child_taffy
                         && let Some(actual_parent) = self.tree.taffy.parent(child_taffy)
                     {
                         let _ = self.tree.taffy.remove_child(actual_parent, child_taffy);
@@ -9708,7 +9737,7 @@ impl RinchDocument {
                         // inline) the clear is a no-op.
                         c.cached_text_parley = None;
                         if c.display_mode.is_atomic_inline() {
-                            self.tree.atomic_inline_registry.insert(child_id);
+                            self.tree.ifc.atomic_inline_registry.insert(child_id);
                         }
                     }
                     // Everything inside a `display: inline` element belongs to this
@@ -9886,14 +9915,14 @@ impl RinchDocument {
     /// wider than its author believes. This seed set cannot acquire it,
     /// because there is nothing to keep in step: one expression, two readers.
     ///
-    /// It reads `NodeTree::atomic_inline_registry` rather than the slab: every
+    /// It reads `IfcState::atomic_inline_registry` rather than the slab: every
     /// node the marking pass ever gave an `ifc_root` to while it was atomic is
     /// registered, and the predicate below is applied to each entry exactly as
     /// it was applied to each slab node, so the answer is the same set at
     /// O(atomic inlines) instead of O(document).
     pub(crate) fn inline_block_measure_roots(&self) -> Vec<taffy::NodeId> {
         let mut out: Vec<(usize, taffy::NodeId)> = Vec::new();
-        for &id in &self.tree.atomic_inline_registry {
+        for &id in &self.tree.ifc.atomic_inline_registry {
             let Some(node) = self.tree.nodes.get(id) else {
                 continue;
             };
@@ -9983,7 +10012,7 @@ impl RinchDocument {
             targets.iter().map(|&(_, _, t)| (t, None)).collect();
         self.measure_inline_blocks(&measure);
         for &(_, id, _) in &targets {
-            self.tree.dirty_atomic_inlines.remove(&id);
+            self.tree.ifc.dirty_atomic_inlines.remove(&id);
         }
     }
 
@@ -10004,16 +10033,16 @@ impl RinchDocument {
         // (`measure_inline_blocks` reaches none of `mark_atomic_inline_dirty`'s
         // callers), so this is a statement about what the set means rather than
         // a fix.
-        for id in std::mem::take(&mut self.tree.dirty_atomic_inlines) {
+        for id in std::mem::take(&mut self.tree.ifc.dirty_atomic_inlines) {
             if let Some(taffy_id) = self.tree.nodes.get(id).and_then(|n| n.taffy_id) {
                 let _ = self.tree.taffy.mark_dirty(taffy_id);
             }
         }
         // Every box is measured again: none of the min-content sizes stands.
-        self.tree.atomic_min_content.clear();
+        self.tree.atomic.atomic_min_content.clear();
         // And the line around a box that lost one is measured again, as
         // `remeasure_dirty_atomic_inlines` has it for the boxes it measures.
-        for id in std::mem::take(&mut self.tree.atomic_min_dropped) {
+        for id in std::mem::take(&mut self.tree.atomic.atomic_min_dropped) {
             if let Some(root_id) = self.tree.nodes.get(id).and_then(|n| n.ifc_root) {
                 self.invalidate_ifc_of_atomic_inline(root_id);
             }
@@ -10057,8 +10086,8 @@ impl RinchDocument {
     /// O(depth) per call, and called only for the two *kinds* of change that can
     /// dirty a measure without dirtying the IFC structure — a restyle that
     /// changed something, and `set_text_content` — which between them are five
-    /// call sites (`dom_impl/mod.rs` twice, `style_resolution/mod.rs`,
-    /// `dom_document_impl.rs`, `layout_engine.rs`). A *structural* mutation
+    /// call sites (`dom_impl/mod.rs` twice, `style_resolution/taffy_sync/layout_effects.rs`,
+    /// `dom_impl/content.rs`, `layout_engine.rs`). A *structural* mutation
     /// seeds a structural pass instead (`crate::ifc_scope`), which sizes what
     /// it placed and calls this itself for every container it set up (the
     /// atomic inlines around a changed container are outside its scope, and
@@ -10088,7 +10117,7 @@ impl RinchDocument {
         // crossing `none` → rendered shows: the crossing is always an
         // `ifc_dirty` pass. Marking the Taffy node instead of returning is what
         // makes the pass re-measure it.
-        let ifc_dirty = self.tree.ifc_dirty;
+        let ifc_dirty = self.tree.ifc.ifc_dirty;
         let mut cur = Some(node_id);
         while let Some(id) = cur {
             let Some(node) = self.tree.nodes.get(id) else {
@@ -10100,14 +10129,14 @@ impl RinchDocument {
                         let _ = self.tree.taffy.mark_dirty(taffy_id);
                     }
                 } else {
-                    self.tree.dirty_atomic_inlines.insert(id);
+                    self.tree.ifc.dirty_atomic_inlines.insert(id);
                 }
                 // Its min-content size is no longer what was measured (#1476).
                 if sizes
-                    && !self.tree.atomic_min_content.is_empty()
-                    && self.tree.atomic_min_content.remove(&id).is_some()
+                    && !self.tree.atomic.atomic_min_content.is_empty()
+                    && self.tree.atomic.atomic_min_content.remove(&id).is_some()
                 {
-                    self.tree.atomic_min_dropped.insert(id);
+                    self.tree.atomic.atomic_min_dropped.insert(id);
                 }
             }
             cur = node.parent;
@@ -10132,10 +10161,10 @@ impl RinchDocument {
     /// invalidation the caller would otherwise do with it is done here, per
     /// affected root, rather than globally.
     pub(crate) fn remeasure_dirty_atomic_inlines(&mut self) -> bool {
-        if self.tree.dirty_atomic_inlines.is_empty() {
+        if self.tree.ifc.dirty_atomic_inlines.is_empty() {
             return false;
         }
-        let dirty = std::mem::take(&mut self.tree.dirty_atomic_inlines);
+        let dirty = std::mem::take(&mut self.tree.ifc.dirty_atomic_inlines);
 
         // A worklist keyed (depth, id), popped deepest first — an outer atomic
         // inline sizes its `InlineBox` from the inner one's `Node::layout`.
@@ -10214,8 +10243,8 @@ impl RinchDocument {
             // (review 2 of #1488): a text edit that kept the box's size left
             // the flex item around it at its old width for good, Taffy
             // serving the item's min-content answer made from the old text.
-            let dropped = !self.tree.atomic_min_dropped.is_empty()
-                && self.tree.atomic_min_dropped.remove(&id);
+            let dropped = !self.tree.atomic.atomic_min_dropped.is_empty()
+                && self.tree.atomic.atomic_min_dropped.remove(&id);
             let baseline_moved = match (baseline_before, self.tree.nodes[id].atomic_baseline) {
                 (Some(a), Some(b)) => (a - b).abs() > 0.01,
                 (a, b) => a.is_some() != b.is_some(),
@@ -10238,7 +10267,7 @@ impl RinchDocument {
             if let Some(root) = self.tree.nodes.get_mut(root_id) {
                 root.text_layout = None;
             }
-            self.tree.dirty_ifc_text_roots.insert(root_id);
+            self.tree.ifc.dirty_ifc_text_roots.insert(root_id);
             // The root's signature hashes the box's size, which has just moved
             // with no structural pass to sign it.
             self.tree.forget_ifc_measures_and_signature(root_id);
@@ -10288,20 +10317,20 @@ impl RinchDocument {
         let nodes = &tree.nodes;
         let perf = &tree.perf;
         let (min_content, resolved_at, percent_resolved_at, min_requests) = (
-            &tree.atomic_min_content,
-            &tree.keyword_inline_cb_width,
-            &tree.percent_inline_cb_width,
-            &tree.atomic_min_requests,
+            &tree.atomic.atomic_min_content,
+            &tree.atomic.keyword_inline_cb_width,
+            &tree.atomic.percent_inline_cb_width,
+            &tree.atomic.atomic_min_requests,
         );
         // The layouts this compute's text leaves are measured with, kept for
-        // paint (#904) — see `NodeTree::atomic_leaf_layouts`.
+        // paint (#904) — see `AtomicInlineCaches::atomic_leaf_layouts`.
         let mut leaf_layouts: HashMap<(RawNodeId, u32), parley::layout::Layout<Brush>> =
             HashMap::new();
         // Each IFC root's and text leaf's line baselines, by the content
-        // width it was measured at (#663): `NodeTree::atomic_line_baselines`.
+        // width it was measured at (#663): `AtomicInlineCaches::atomic_line_baselines`.
         let mut baselines: Vec<(RawNodeId, crate::node::LineBaselines)> = Vec::new();
         // The bands the box's own IFC roots were laid out beside, as the
-        // root compute keeps them (`NodeTree::ifc_float_bands`): `None` for a
+        // root compute keeps them (`BlockStructure::ifc_float_bands`): `None` for a
         // root laid out with none.
         let mut float_bands: HashMap<RawNodeId, Option<crate::float_wrap::FloatBands>> =
             HashMap::new();
@@ -10339,12 +10368,7 @@ impl RinchDocument {
                 // `align-items: baseline` aligns its own items by it.
                 // Whether its containing block's height is definite, as this
                 // final layout takes it (#2427).
-                crate::ifc::note_containing_block_height(
-                    nodes,
-                    measured_id,
-                    context.as_deref(),
-                    &inputs,
-                );
+                crate::ifc::note_containing_block_height(nodes, measured_id, context, &inputs);
                 let mut first_baseline: Option<f32> = None;
                 // A compressible replaced box asked an intrinsic size, as in
                 // the root compute (`replaced::min_content_style`, #2424).
@@ -10352,7 +10376,7 @@ impl RinchDocument {
                 // being sized to fit them (`AtomicContributions::fits_compressible`).
                 let sizing_to_fit = crate::replaced::sizing_to_fit(&inputs, style);
                 let compressed = match context {
-                    Some(NodeContext::Replaced { .. } | NodeContext::Image { .. }) => {
+                    Some(NodeContext::Replaced(_) | NodeContext::Image(_)) => {
                         crate::replaced::min_content_style(&inputs, style)
                     }
                     _ => None,
@@ -10540,7 +10564,11 @@ impl RinchDocument {
                                 ));
                                 taffy::Size { width, height }
                             }
-                            Some(NodeContext::Text(text)) => {
+                            Some(NodeContext::Text(text_id)) => {
+                                let Some(text) = crate::node::TextMeasure::of(nodes, *text_id)
+                                else {
+                                    return taffy::Size::ZERO;
+                                };
                                 if text.content.is_empty() {
                                     return taffy::Size::ZERO;
                                 }
@@ -10554,7 +10582,7 @@ impl RinchDocument {
                                 let leaf = shape_text_leaf(
                                     font_cx,
                                     layout_cx,
-                                    text,
+                                    &text,
                                     wrap_width,
                                     known_dims.width.unwrap_or(0.0),
                                 );
@@ -10581,38 +10609,25 @@ impl RinchDocument {
                                 leaf_layouts.insert((text.node_id, wrap_bits), layout);
                                 size
                             }
-                            Some(NodeContext::Image {
-                                natural,
-                                aspect,
-                                alt,
-                                ..
-                            }) => crate::replaced::measure_image(
-                                *natural,
-                                *aspect,
-                                alt.as_ref(),
+                            Some(NodeContext::Image(image)) => crate::replaced::measure_image(
+                                image.natural,
+                                image.aspect,
+                                image.alt.as_ref(),
                                 known_dims,
                                 style,
                                 inputs.parent_size,
                                 inputs.sizing_mode == taffy::SizingMode::InherentSize,
                                 inputs.available_space,
                             ),
-                            Some(NodeContext::FormControl {
-                                content_width,
-                                content_height,
-                            }) => crate::form_control::measure(
-                                *content_width,
-                                *content_height,
+                            Some(NodeContext::FormControl(m)) => crate::form_control::measure(
+                                m.content_width,
+                                m.content_height,
                                 known_dims,
                             ),
-                            Some(NodeContext::Replaced {
-                                width,
-                                height,
-                                ratio,
-                                aspect,
-                            }) => crate::replaced::contribution(
+                            Some(NodeContext::Replaced(m)) => crate::replaced::contribution(
                                 crate::replaced::measure(
-                                    (*width, *height),
-                                    aspect.used_ratio(*ratio),
+                                    (m.width, m.height),
+                                    m.aspect.used_ratio(m.ratio),
                                     known_dims,
                                     style,
                                     inputs.parent_size,
@@ -10632,16 +10647,18 @@ impl RinchDocument {
             },
             |leaf, context| crate::float_wrap::is_measure_leaf(nodes, leaf, context),
         );
-        tree.atomic_leaf_layouts.extend(leaf_layouts);
+        tree.atomic.atomic_leaf_layouts.extend(leaf_layouts);
         for (id, record) in baselines {
             let (width, height, ..) = record;
-            let entry = tree.atomic_line_baselines.entry(id).or_default();
+            let entry = tree.atomic.atomic_line_baselines.entry(id).or_default();
             // Measured from content it no longer has: set aside, once, for
             // this compute's records (`NodeTree::forget_line_baselines`).
-            if !tree.line_baselines_superseded.is_empty()
-                && tree.line_baselines_superseded.remove(&id)
+            if !tree.atomic.line_baselines_superseded.is_empty()
+                && tree.atomic.line_baselines_superseded.remove(&id)
             {
-                tree.stale_line_baselines.insert(id, std::mem::take(entry));
+                tree.atomic
+                    .stale_line_baselines
+                    .insert(id, std::mem::take(entry));
             }
             entry.retain(|e| (e.0 - width).abs() > 0.01 || (e.1 - height).abs() > 0.01);
             if entry.len() >= 8 {
@@ -10652,10 +10669,10 @@ impl RinchDocument {
         for (root, bands) in float_bands {
             match bands {
                 Some(bands) => {
-                    tree.ifc_float_bands.insert(root, bands);
+                    tree.blocks.ifc_float_bands.insert(root, bands);
                 }
                 None => {
-                    tree.ifc_float_bands.remove(&root);
+                    tree.blocks.ifc_float_bands.remove(&root);
                 }
             }
         }
@@ -10730,15 +10747,15 @@ impl RinchDocument {
             // Measured as `auto` (no containing-block width): a keyword box's
             // cached size no longer stands (#691).
             if available_width.is_none()
-                && !(self.tree.keyword_inline_cb_width.is_empty()
-                    && self.tree.percent_inline_cb_width.is_empty())
-                && let Some(&nid) = self.tree.taffy_map.get(&taffy_id)
+                && !(self.tree.atomic.keyword_inline_cb_width.is_empty()
+                    && self.tree.atomic.percent_inline_cb_width.is_empty())
+                && let Some(nid) = self.tree.dom_node_of(taffy_id)
             {
-                self.tree.keyword_inline_cb_width.remove(&nid);
+                self.tree.atomic.keyword_inline_cb_width.remove(&nid);
                 // Nor a percentage box's (#2136).
-                self.tree.percent_inline_cb_width.remove(&nid);
-                if !self.tree.atomic_cb_height.is_empty() {
-                    self.tree.atomic_cb_height.remove(&nid);
+                self.tree.atomic.percent_inline_cb_width.remove(&nid);
+                if !self.tree.atomic.atomic_cb_height.is_empty() {
+                    self.tree.atomic.atomic_cb_height.remove(&nid);
                 }
             }
             let definite = |w: f32| taffy::Size {
@@ -10754,12 +10771,12 @@ impl RinchDocument {
                 continue;
             };
             if available_width.is_none()
-                && let Some(&nid) = self.tree.taffy_map.get(&taffy_id)
+                && let Some(nid) = self.tree.dom_node_of(taffy_id)
             {
                 if original.size.width.is_auto() && self.subtree_uses_percentage(taffy_id) {
-                    self.tree.auto_inline_percent_content.insert(nid);
-                } else if !self.tree.auto_inline_percent_content.is_empty() {
-                    self.tree.auto_inline_percent_content.remove(&nid);
+                    self.tree.atomic.auto_inline_percent_content.insert(nid);
+                } else if !self.tree.atomic.auto_inline_percent_content.is_empty() {
+                    self.tree.atomic.auto_inline_percent_content.remove(&nid);
                 }
             }
             // `declared` is what goes back afterwards; `None` while nothing
@@ -10772,7 +10789,7 @@ impl RinchDocument {
             // block's width, or in a pinned pass the box's own), the basis
             // is the containing block's, from the IFC the box is laid out in.
             if available_width.is_some()
-                && let Some(&nid) = self.tree.taffy_map.get(&taffy_id)
+                && let Some(nid) = self.tree.dom_node_of(taffy_id)
                 && self.tree.contains(nid)
                 && Self::pins_containing_block_sizes(&self.tree.nodes[nid].computed_style)
                 && let Some(root_id) = self.tree.nodes[nid].ifc_root
@@ -10888,7 +10905,7 @@ impl RinchDocument {
             // first keeps the order obvious.
             if let Ok(taffy_layout) = self.tree.taffy.layout(taffy_id) {
                 let layout_size = taffy_layout.size;
-                let node_id = self.tree.taffy_map.get(&taffy_id).copied();
+                let node_id = self.tree.dom_node_of(taffy_id);
                 let baseline = node_id.and_then(|nid| atomic_inline_baseline(&self.tree, nid));
                 if let Some(nid) = node_id
                     && let Some(node) = self.tree.nodes.get_mut(nid)
@@ -11001,36 +11018,30 @@ impl RinchDocument {
         // for its content must not wrap it. It rounds to the same pixel.
         //
         // The min-content width of an `auto` box is kept
-        // (`NodeTree::atomic_min_content`, #1476): an inline formatting
+        // (`AtomicInlineCaches::atomic_min_content`, #1476): an inline formatting
         // context that lines the box up needs it too, and it stands until
         // something inside the box changes. Its own min-content compute can
         // meet a box inside it whose min-content size is not known yet; those
         // are measured and the compute run again.
         let this_max = std::cell::Cell::new(f32::INFINITY);
-        // Checked (#723): `taffy_map` keeps an element's entry after the node
-        // is freed (`remove_subtree` leaves it and the Taffy node), so the id
-        // it hands back may name a slot's next occupant. The indexing below
-        // relies on this filter.
-        let node_id = self
-            .tree
-            .taffy_map
-            .get(&taffy_id)
-            .copied()
-            .filter(|&n| self.tree.contains(n));
+        // Checked (#723): `dom_node_of` answers only a live node whose own
+        // Taffy node this is, never a freed slot's next occupant. The
+        // indexing below relies on it.
+        let node_id = self.tree.dom_node_of(taffy_id);
         let fit_content = |this: &mut Self, stretch: f32| -> f32 {
             // From before the max-content compute: a flex item inside the
             // box is asked for its min-content size by that compute too, and
             // Taffy keeps the answer — made with a stand-in — for the
             // min-content compute below, which then asks nothing.
-            let mut asked = this.tree.atomic_min_requests.borrow().len();
+            let mut asked = this.tree.atomic.atomic_min_requests.borrow().len();
             // A box still resolved (it has not been measured as `auto`
             // since, so nothing inside it changed) whose min-content width
             // is known needs neither probe: its max-content width is the
             // one the last resolution measured. This is a capped chip whose
             // container was resized — one compute a pixel, not two.
             let remembered = node_id.filter(|n| {
-                auto && this.tree.keyword_inline_cb_width.contains_key(n)
-                    && this.tree.atomic_min_content.contains_key(n)
+                auto && this.tree.atomic.keyword_inline_cb_width.contains_key(n)
+                    && this.tree.atomic.atomic_min_content.contains_key(n)
             });
             let max = match remembered {
                 Some(n) => this.tree.nodes[n].natural_max_width,
@@ -11048,21 +11059,26 @@ impl RinchDocument {
             }
             let known = node_id
                 .filter(|_| auto)
-                .and_then(|n| this.tree.atomic_min_content.get(&n))
+                .and_then(|n| this.tree.atomic.atomic_min_content.get(&n))
                 .copied();
             let min = known.unwrap_or_else(|| {
                 let mut min = measure(this, taffy::AvailableSpace::MinContent);
                 for _ in 0..8 {
-                    let inner = this.tree.atomic_min_requests.borrow_mut().split_off(asked);
+                    let inner = this
+                        .tree
+                        .atomic
+                        .atomic_min_requests
+                        .borrow_mut()
+                        .split_off(asked);
                     if !inner.iter().any(|&r| this.wants_min_content(r)) {
                         break;
                     }
                     this.measure_atomic_min_contents(inner, false);
-                    asked = this.tree.atomic_min_requests.borrow().len();
+                    asked = this.tree.atomic.atomic_min_requests.borrow().len();
                     min = measure(this, taffy::AvailableSpace::MinContent);
                 }
                 if auto && let Some(n) = node_id {
-                    this.tree.atomic_min_content.insert(n, min);
+                    this.tree.atomic.atomic_min_content.insert(n, min);
                 }
                 min
             });
@@ -11087,9 +11103,8 @@ impl RinchDocument {
                 let max = this_max.get();
                 let percent_content = self
                     .tree
-                    .taffy_map
-                    .get(&taffy_id)
-                    .is_some_and(|n| self.tree.auto_inline_percent_content.contains(n));
+                    .dom_node_of(taffy_id)
+                    .is_some_and(|n| self.tree.atomic.auto_inline_percent_content.contains(&n));
                 // Its own percentage `min-`/`max-width` needs the basis too.
                 let own_percent = [declared.min_size.width, declared.max_size.width]
                     .iter()
@@ -11218,12 +11233,7 @@ impl RinchDocument {
         basis: OwnPercentageBasis,
     ) -> Option<OwnPercentageWidths> {
         use crate::computed_style::DimensionValue as D;
-        let nid = self
-            .tree
-            .taffy_map
-            .get(&taffy_id)
-            .copied()
-            .filter(|&n| self.tree.contains(n))?;
+        let nid = self.tree.dom_node_of(taffy_id)?;
         let style = &self.tree.nodes[nid].computed_style;
         if !Self::has_percentage_inline_size(style) {
             return None;
@@ -11505,12 +11515,12 @@ impl RinchDocument {
     /// test: [`Self::pin_containing_block_sizes`] resolves those against the
     /// IFC's containing block, its height only where the last layout took it
     /// as definite (#1277, #1420, #1480). Its record carries that height
-    /// (`NodeTree::atomic_cb_height`).
+    /// (`AtomicInlineCaches::atomic_cb_height`).
     ///
     /// Last, it measures the min-content size of every `auto` box a measure
-    /// asked for since the last pass (`NodeTree::atomic_min_requests`,
+    /// asked for since the last pass (`AtomicInlineCaches::atomic_min_requests`,
     /// #1476 — see [`AtomicContributions`]) and says so in
-    /// `NodeTree::atomic_contributions_changed`: the caller then runs this
+    /// `AtomicInlineCaches::atomic_contributions_changed`: the caller then runs this
     /// pass once more after the compute, because a container sized from
     /// that box can come out narrower than the box, which is only then too
     /// wide for it.
@@ -11526,7 +11536,7 @@ impl RinchDocument {
         // an `ifc_root` from the marking pass, which registers it again.
         {
             let nodes = &self.tree.nodes;
-            self.tree.atomic_inline_registry.retain(|&id| {
+            self.tree.ifc.atomic_inline_registry.retain(|&id| {
                 nodes
                     .get(id)
                     .is_some_and(|n| n.ifc_root.is_some() && n.display_mode.is_atomic_inline())
@@ -11534,9 +11544,9 @@ impl RinchDocument {
         }
         // Whether any percentage-sized atomic inline is in the registry.
         let mut any_percent = false;
-        let percent_content = !self.tree.auto_inline_percent_content.is_empty();
-        let any_keyword = !self.tree.keyword_inline_cb_width.is_empty();
-        for &id in &self.tree.atomic_inline_registry {
+        let percent_content = !self.tree.atomic.auto_inline_percent_content.is_empty();
+        let any_keyword = !self.tree.atomic.keyword_inline_cb_width.is_empty();
+        for &id in &self.tree.ifc.atomic_inline_registry {
             let Some(node) = self.tree.nodes.get(id) else {
                 continue;
             };
@@ -11571,8 +11581,8 @@ impl RinchDocument {
             if !percent
                 && !pins
                 && matches!(style.width, crate::computed_style::DimensionValue::Auto)
-                && !(any_keyword && self.tree.keyword_inline_cb_width.contains_key(&id))
-                && !(percent_content && self.tree.auto_inline_percent_content.contains(&id))
+                && !(any_keyword && self.tree.atomic.keyword_inline_cb_width.contains_key(&id))
+                && !(percent_content && self.tree.atomic.auto_inline_percent_content.contains(&id))
             {
                 use crate::computed_style::LengthPercentageAutoValue as M;
                 let margin = |m: M| match m {
@@ -11604,9 +11614,9 @@ impl RinchDocument {
             // own record, at the same width, means it was resolved there and
             // nothing inside it or about it has been measured since.
             let resolved_at = if percent {
-                &self.tree.percent_inline_cb_width
+                &self.tree.atomic.percent_inline_cb_width
             } else {
-                &self.tree.keyword_inline_cb_width
+                &self.tree.atomic.keyword_inline_cb_width
             };
             // And, for a block-axis size, at the same containing-block
             // height (or one as indefinite).
@@ -11615,13 +11625,18 @@ impl RinchDocument {
                     .get(&id)
                     .is_some_and(|&w| (w - inner_width).abs() < 0.01)
                 && (!Self::needs_containing_block_height(style)
-                    || self.tree.atomic_cb_height.get(&id).is_some_and(|&h| {
-                        let now = self.containing_block_inner_height(root_id);
-                        match (h, now) {
-                            (Some(a), Some(b)) => (a - b).abs() < 0.01,
-                            (a, b) => a.is_none() && b.is_none(),
-                        }
-                    }))
+                    || self
+                        .tree
+                        .atomic
+                        .atomic_cb_height
+                        .get(&id)
+                        .is_some_and(|&h| {
+                            let now = self.containing_block_inner_height(root_id);
+                            match (h, now) {
+                                (Some(a), Some(b)) => (a - b).abs() < 0.01,
+                                (a, b) => a.is_none() && b.is_none(),
+                            }
+                        }))
             {
                 continue;
             }
@@ -11647,18 +11662,20 @@ impl RinchDocument {
                 std::collections::HashSet::new();
             {
                 let nodes = &self.tree.nodes;
-                let inner = self.tree.keyword_inline_cb_width.keys().copied().chain(
+                let inner =
                     self.tree
-                        .atomic_inline_registry
-                        .iter()
+                        .atomic
+                        .keyword_inline_cb_width
+                        .keys()
                         .copied()
-                        .filter(|&id| {
-                            any_percent
-                                && nodes.get(id).is_some_and(|n| {
-                                    Self::has_percentage_inline_size(&n.computed_style)
-                                })
-                        }),
-                );
+                        .chain(self.tree.ifc.atomic_inline_registry.iter().copied().filter(
+                            |&id| {
+                                any_percent
+                                    && nodes.get(id).is_some_and(|n| {
+                                        Self::has_percentage_inline_size(&n.computed_style)
+                                    })
+                            },
+                        ));
                 for id in inner {
                     let mut cur = nodes.get(id).and_then(|n| n.parent);
                     while let Some(a) = cur {
@@ -11686,7 +11703,7 @@ impl RinchDocument {
                         crate::computed_style::DimensionValue::Auto
                     )
                     || Self::has_percentage_inline_size(&n.computed_style)
-                    || self.tree.keyword_inline_cb_width.contains_key(&id)
+                    || self.tree.atomic.keyword_inline_cb_width.contains_key(&id)
                 {
                     continue;
                 }
@@ -11720,9 +11737,9 @@ impl RinchDocument {
         // served it — the min-content width of a box around the asked one
         // came out as wide as the stand-in — so those answers go first; the
         // measures that replace them ask again, and are answered there.
-        let asked: Vec<RawNodeId> = self.tree.atomic_min_requests.borrow().clone();
+        let asked: Vec<RawNodeId> = self.tree.atomic.atomic_min_requests.borrow().clone();
         for id in asked {
-            if self.tree.atomic_min_content.contains_key(&id) {
+            if self.tree.atomic.atomic_min_content.contains_key(&id) {
                 continue;
             }
             let Some(root_id) = self.tree.nodes.get(id).and_then(|n| n.ifc_root) else {
@@ -11764,22 +11781,28 @@ impl RinchDocument {
             // A percentage box's too: a max-content measure lines it up there
             // (regress-017).
             let resolved = if keyword_only {
-                &self.tree.keyword_inline_cb_width
+                &self.tree.atomic.keyword_inline_cb_width
             } else {
-                &self.tree.percent_inline_cb_width
+                &self.tree.atomic.percent_inline_cb_width
             };
             if !resolved.contains_key(&id) {
                 self.tree.nodes[id].natural_inline_size = before;
             }
             self.measure_inline_blocks(&[(taffy_id, Some(available))]);
             if keyword_only {
-                self.tree.keyword_inline_cb_width.insert(id, available);
+                self.tree
+                    .atomic
+                    .keyword_inline_cb_width
+                    .insert(id, available);
             } else {
-                self.tree.percent_inline_cb_width.insert(id, available);
+                self.tree
+                    .atomic
+                    .percent_inline_cb_width
+                    .insert(id, available);
             }
             if Self::needs_containing_block_height(&self.tree.nodes[id].computed_style) {
                 let height = self.containing_block_inner_height(root_id);
-                self.tree.atomic_cb_height.insert(id, height);
+                self.tree.atomic.atomic_cb_height.insert(id, height);
             }
             if self.atomic_inline_resized(id, root_id, before) {
                 changed = true;
@@ -11814,11 +11837,11 @@ impl RinchDocument {
         // The boxes a measure — in the root compute, or in one of the
         // computes above — lined up at their max-content size for want of a
         // min-content one (#1476). One capped above has it by now.
-        let asked = std::mem::take(&mut *self.tree.atomic_min_requests.borrow_mut());
+        let asked = std::mem::take(&mut *self.tree.atomic.atomic_min_requests.borrow_mut());
         // Asked at all: some measure used a stand-in, whether its box was
         // measured here or by the capping above, so the pass has to look
         // again after the compute that uses the real size.
-        self.tree.atomic_contributions_changed = !asked.is_empty();
+        self.tree.atomic.atomic_contributions_changed = !asked.is_empty();
         let measured = !asked.is_empty() && self.measure_atomic_min_contents(asked, true);
         changed || measured
     }
@@ -11908,7 +11931,7 @@ impl RinchDocument {
         };
         root.text_layout = None;
         let root_taffy = root.taffy_id;
-        self.tree.dirty_ifc_text_roots.insert(root_id);
+        self.tree.ifc.dirty_ifc_text_roots.insert(root_id);
         if let Some(root_taffy) = root_taffy {
             let _ = self.tree.taffy.mark_dirty(root_taffy);
         }
@@ -11926,7 +11949,7 @@ impl RinchDocument {
     /// Measure the min-content size of each `auto`-width atomic inline in
     /// `ids` that an IFC measure asked for and did not find (#1476; see
     /// [`AtomicContributions`]), and record it in
-    /// `NodeTree::atomic_min_content`. Returns whether any IFC has to be
+    /// `AtomicInlineCaches::atomic_min_content`. Returns whether any IFC has to be
     /// measured again — a box whose min-content width is narrower than the
     /// max-content width it was lined up at in its place.
     ///
@@ -11955,7 +11978,7 @@ impl RinchDocument {
             if rounds_left == 0 {
                 break;
             }
-            if self.tree.atomic_min_content.contains_key(&id) {
+            if self.tree.atomic.atomic_min_content.contains_key(&id) {
                 continue;
             }
             let Some(node) = self.tree.nodes.get(id) else {
@@ -11975,7 +11998,7 @@ impl RinchDocument {
             // flex item's min-content size, from any compute of this box),
             // and the compute below would be served them and ask nothing.
             let inside: Vec<RawNodeId> = {
-                let asked = self.tree.atomic_min_requests.borrow();
+                let asked = self.tree.atomic.atomic_min_requests.borrow();
                 let mut inside: Vec<RawNodeId> = stack
                     .iter()
                     .chain(asked.iter())
@@ -12005,7 +12028,7 @@ impl RinchDocument {
                 let n = &self.tree.nodes[id];
                 (n.layout.width, n.layout.height)
             };
-            let asked = self.tree.atomic_min_requests.borrow().len();
+            let asked = self.tree.atomic.atomic_min_requests.borrow().len();
             let _ = self.tree.taffy.mark_dirty(taffy_id);
             Self::compute_atomic_inline_root(
                 &mut self.tree,
@@ -12017,7 +12040,12 @@ impl RinchDocument {
                     height: taffy::AvailableSpace::MaxContent,
                 },
             );
-            let inner = self.tree.atomic_min_requests.borrow_mut().split_off(asked);
+            let inner = self
+                .tree
+                .atomic
+                .atomic_min_requests
+                .borrow_mut()
+                .split_off(asked);
             let min = self.tree.taffy.unrounded_layout(taffy_id).size.width;
             let _ = self.tree.taffy.mark_dirty(taffy_id);
             self.measure_inline_blocks(&[(taffy_id, None)]);
@@ -12033,14 +12061,14 @@ impl RinchDocument {
                 stack.extend(inner);
                 continue;
             }
-            self.tree.atomic_min_content.insert(id, min);
+            self.tree.atomic.atomic_min_content.insert(id, min);
             let natural = self.tree.nodes[id].layout.width;
             let resized = self.atomic_inline_resized(id, root_id, before);
             // The `auto` measure above laid the box's interior out with no
             // containing block, so a percentage inside it lost its basis
             // (#662): the pass has to resolve the box again, whether or not
             // anything else about it changed (review of #1488).
-            if self.tree.auto_inline_percent_content.contains(&id) {
+            if self.tree.atomic.auto_inline_percent_content.contains(&id) {
                 changed = true;
             }
             if !resized && min + 1.0 >= natural {
@@ -12064,7 +12092,7 @@ impl RinchDocument {
     /// and has not measured yet: a connected atomic inline in an IFC whose
     /// width is plain shrink-to-fit.
     fn wants_min_content(&self, id: RawNodeId) -> bool {
-        !self.tree.atomic_min_content.contains_key(&id)
+        !self.tree.atomic.atomic_min_content.contains_key(&id)
             && self.tree.nodes.get(id).is_some_and(|n| {
                 n.ifc_root.is_some()
                     && n.taffy_id.is_some()
@@ -12212,14 +12240,14 @@ impl RinchDocument {
         // CSS pixels with CSS's sign — positive is *away from* the text, i.e.
         // below the baseline for horizontal text — while parley's
         // `underline_offset` is measured **up** from the baseline, which is how
-        // `paint/text.rs` draws it (`gy - offset`). Both spellings replace the
+        // `paint/text/draw.rs` draws it (`gy - offset`). Both spellings replace the
         // font's own metric rather than adding to it, so nothing per-font is
         // needed here and the two agree up to this sign. See
         // [`crate::computed_style::ComputedStyle::text_underline_offset`].
         //
         // Always `None` today — no CSS reaches the field (#580) — so this line
         // and its sign exist only because
-        // `crates/rinch-dom/tests/underline_offset_tests.rs` sets the field
+        // `crates/rinch-dom/tests/it/text_and_fonts/underline_offset_tests.rs` sets the field
         // directly. Without those fixtures both are equivalent mutants.
         if let Some(css_offset) = root_computed.text_underline_offset {
             root_text_style.underline_offset = Some(-css_offset);
@@ -12272,7 +12300,7 @@ impl RinchDocument {
             let mut nid = Some(root_id);
             let mut found = false;
             while let Some(id) = nid {
-                if nodes[id].attributes.contains_key("contenteditable") {
+                if nodes[id].attributes().contains_key("contenteditable") {
                     found = true;
                     break;
                 }
@@ -12524,8 +12552,12 @@ impl RinchDocument {
         // (CSS Text 3 §7.1), so it overflows to the left (Chrome 157; an rtl
         // scroll container scrolls to it, #2546). It overflowed to the
         // right, past the inline start, before.
+        // Under `unicode-bidi: plaintext` each paragraph has its own
+        // direction (#2940), so a right-to-left one in a `ltr` block is
+        // aligned away from the left too.
         let ltr = css_direction_is_ltr(nodes, root_id);
         let aligned_away = !ltr
+            || base_direction == parley::BaseDirection::Auto
             || matches!(
                 alignment,
                 parley::layout::Alignment::Right
@@ -12537,9 +12569,18 @@ impl RinchDocument {
         let mut hang = HangStats::default();
         let mut float_drop: f32;
         let mut builds = 0u32;
+        // The controls rinch wrote for `unicode-bidi` (#2588). parley reopens
+        // those still open at a forced break after it, as Blink reopens an
+        // element's bidi context, where controls typed in the text end there
+        // (UAX #9 X8, #2962).
+        let reopened_controls: Vec<std::ops::Range<usize>> = bidi_control_ranges
+            .iter()
+            .map(|&(start, end, _)| start..end)
+            .collect();
         let (text_layout, text_content) = loop {
             let mut builder = layout_cx.tree_builder(font_cx, scale, true, &root_text_style);
             builder.set_line_break_override(Some(CHROME_LINE_BREAKS));
+            builder.set_reopened_bidi_controls(&reopened_controls);
             // A block's paragraph runs in the block's `direction` whatever
             // its text (parley 0.12 takes a base direction): an rtl one's
             // trailing spaces are at its visual left, inside the box (Chrome
@@ -12601,7 +12642,7 @@ impl RinchDocument {
         let lines_x_reach = InlineLayout::lines_x_reach_of(&text_layout);
         (
             InlineLayout {
-                layout: text_layout,
+                layout: text_layout.into(),
                 text_content,
                 child_positions,
                 text_ranges,
@@ -12623,8 +12664,11 @@ impl RinchDocument {
                 line_clamp: root_computed
                     .line_clamp
                     .map(|n| n as usize)
-                    .or(nodes[root_id].clamp_lines.map(|(n, _)| n)),
-                clamp_continues: nodes[root_id].clamp_lines.is_some_and(|(_, more)| more),
+                    .or(nodes[root_id].rare_layout().clamp_lines.map(|(n, _)| n)),
+                clamp_continues: nodes[root_id]
+                    .rare_layout()
+                    .clamp_lines
+                    .is_some_and(|(_, more)| more),
                 float_bands: floats.filter(|f| !f.is_empty()).cloned(),
                 glyph_overflow,
                 lines_x_reach,
@@ -12864,7 +12908,6 @@ impl RinchDocument {
         glyph.break_all_lines(None);
         let ellipsis_width = glyph.width();
         let glyph_baseline = glyph.lines().next().map_or(0.0, |l| l.metrics().baseline);
-        let rtl = il.layout.is_rtl();
 
         let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
         let mut hidden_boxes = Vec::new();
@@ -12950,7 +12993,9 @@ impl RinchDocument {
             let at_left = if over_left != over_right {
                 over_left
             } else {
-                rtl
+                // The line's own paragraph's direction (#2940: a `plaintext`
+                // block's paragraphs each have theirs).
+                line.is_rtl()
             };
             // Whether an extent `x0..x1` is past the point the "…" fits at.
             let past = |x0: f32, x1: f32| {
@@ -13070,7 +13115,7 @@ impl RinchDocument {
     /// and the `if let Some(..)` arm in [`Self::inline_style_props`] never fires.
     ///
     /// That made a mutant deleting either one look equivalent by construction,
-    /// which it is not: `crates/rinch-dom/tests/underline_offset_tests.rs` sets
+    /// which it is not: `crates/rinch-dom/tests/it/text_and_fonts/underline_offset_tests.rs` sets
     /// the field directly and kills all three — this clause, that arm, and the
     /// `root_text_style` assignment in [`Self::build_inline_layout`]. The
     /// clause's own witness is
@@ -13341,7 +13386,7 @@ impl RinchDocument {
     ///   device-pixel rounding inside Chrome's own layout, not a simpler
     ///   closed form). `SUB_RATIO`/`SUPER_RATIO` below are that *ratio*,
     ///   calibrated once against the one case this issue asks for — Chrome
-    ///   153, the bundled Inter, a 16px parent (`crates/rinch-dom/tests/vertical_align_tests.rs`
+    ///   153, the bundled Inter, a 16px parent (`crates/rinch-dom/tests/it/inline_formatting/vertical_align_tests.rs`
     ///   has the measurement) — and applied linearly to any `parent_font_size`.
     ///   Exact only at that calibration point; elsewhere it is a documented
     ///   approximation, like the five keywords above.
@@ -13649,9 +13694,9 @@ impl RinchDocument {
         // An out-of-flow box that is a child of the container itself joins
         // no run (#406), so an anonymous box's member list does not hold it.
         // The ones standing inside this run are met here, each before the
-        // member it precedes (`Node::run_out_of_flow`, #632).
+        // member it precedes (`RareLayout::run_out_of_flow`, #632).
         let between: &[(usize, RawNodeId)] = if bridging {
-            &nodes[parent_id].run_out_of_flow
+            &nodes[parent_id].rare_layout().run_out_of_flow
         } else {
             &[]
         };
@@ -13883,7 +13928,7 @@ impl RinchDocument {
                     };
                     let wbr = child.tag() == Some("wbr");
                     if wbr {
-                        builder.push_wbr();
+                        builder.push_wbr(wraps(child_computed));
                         *flat_pos += WBR_TEXT.len();
                     } else {
                         builder.open_element(wraps(child_computed));
@@ -14487,7 +14532,7 @@ impl RinchDocument {
         // survives every invalidation until this pass.
         let mut unrooted: Vec<RawNodeId> = Vec::new();
         match scope {
-            None => self.tree.ifc_measure_cache.retain(|root, entry| {
+            None => self.tree.ifc.ifc_measure_cache.retain(|root, entry| {
                 let keep = sigs.contains_key(root);
                 if !keep && entry.signature.is_some() {
                     unrooted.push(*root);
@@ -14497,7 +14542,7 @@ impl RinchDocument {
             Some(scope) => {
                 for &id in &scope.rootable {
                     if !sigs.contains_key(&id)
-                        && let Some(entry) = self.tree.ifc_measure_cache.remove(&id)
+                        && let Some(entry) = self.tree.ifc.ifc_measure_cache.remove(&id)
                         && entry.signature.is_some()
                     {
                         unrooted.push(id);
@@ -14513,7 +14558,7 @@ impl RinchDocument {
                 .get(id)
                 .is_some_and(|n| n.text_layout.is_none())
             {
-                self.tree.paint_dirty_nodes.push(id);
+                self.tree.damage.paint_dirty_nodes.push(id);
             }
         }
         // A node that is no longer an IFC root keeps no layout from when it
@@ -14531,7 +14576,7 @@ impl RinchDocument {
                 for (id, node) in self.tree.nodes.iter_mut() {
                     if node.text_layout.is_some() && !sigs.contains_key(&id) {
                         node.text_layout = None;
-                        self.tree.paint_dirty_nodes.push(id);
+                        self.tree.damage.paint_dirty_nodes.push(id);
                     }
                 }
             }
@@ -14542,7 +14587,7 @@ impl RinchDocument {
                         && !sigs.contains_key(&id)
                     {
                         node.text_layout = None;
-                        self.tree.paint_dirty_nodes.push(id);
+                        self.tree.damage.paint_dirty_nodes.push(id);
                     }
                 }
             }
@@ -14550,7 +14595,7 @@ impl RinchDocument {
         let mut changed: u64 = 0;
         let mut atomic_changed = false;
         for (root, sig) in sigs {
-            let entry = self.tree.ifc_measure_cache.entry(root).or_default();
+            let entry = self.tree.ifc.ifc_measure_cache.entry(root).or_default();
             if entry.signature == Some(sig) && !entry.stale {
                 continue;
             }
@@ -14575,7 +14620,7 @@ impl RinchDocument {
             // twice on a first layout.
             if node.display_mode.is_atomic_inline() {
                 if seen_before {
-                    self.tree.dirty_atomic_inlines.insert(root);
+                    self.tree.ifc.dirty_atomic_inlines.insert(root);
                     atomic_changed = true;
                 }
                 continue;
@@ -14599,7 +14644,7 @@ impl RinchDocument {
                         break;
                     };
                     if an.display_mode.is_atomic_inline() {
-                        self.tree.dirty_atomic_inlines.insert(a);
+                        self.tree.ifc.dirty_atomic_inlines.insert(a);
                         atomic_changed = true;
                     }
                     cur = an.parent;
@@ -14631,7 +14676,7 @@ const MAX_TAB_BUILDS: u32 = 4;
 /// The tab stops of one block container (css-text-3 §4.2), and how far each
 /// preserved tab of a laid-out paragraph is from ending at its stop.
 ///
-/// Measured in Chrome 155 (`tests/tab_stop_1122_tests.rs`): a tab's stops
+/// Measured in Chrome 155 (`tests/it/line_breaking/tab_stop_1122_tests.rs`): a tab's stops
 /// are its own text's `tab-size` apart (#1584) — a number counts spaces of
 /// the **block's** own font, its `letter-spacing` and `word-spacing`
 /// included, not the font or spacing of the element the tab is in; a length
@@ -14757,9 +14802,9 @@ impl TabStops {
 #[cfg(test)]
 mod atomic_leaf_layout_tests {
     use crate::RinchDocument;
-    use rinch_core::dom::DomDocument;
+    use rinch_core::dom::{DomContent, DomTree};
 
-    /// The keying rule of `NodeTree::atomic_leaf_layouts` (#904): each layout
+    /// The keying rule of `AtomicInlineCaches::atomic_leaf_layouts` (#904): each layout
     /// the atomic compute's text measure builds is filed under the width it
     /// was wrapped at, as the root compute files its own. Nothing behavioural
     /// pins it — `copy_cached_text_layouts` falls back to the `u32::MAX` entry,
@@ -14798,6 +14843,7 @@ mod atomic_leaf_layout_tests {
         doc.compute_inline_block_layouts();
         let keys: Vec<u32> = doc
             .tree
+            .atomic
             .atomic_leaf_layouts
             .keys()
             .filter(|(id, _)| *id == t.0)
@@ -14825,7 +14871,7 @@ mod chrome_break_tests {
     /// The table has the opportunity after a hyphen before `>`, which the
     /// bundled Inter shapes into one arrow ligature with it: a line breaks
     /// inside the ligature there, as in Chrome 156 (#2381,
-    /// `tests/ligature_break_2381_tests.rs`).
+    /// `tests/it/line_breaking/ligature_break_2381_tests.rs`).
     #[test]
     fn a_hyphen_before_a_greater_than_sign_is_an_opportunity() {
         assert_eq!(chrome_break(Some('a'), '-', '>'), Some(true));
@@ -14847,6 +14893,15 @@ mod chrome_break_tests {
         assert_eq!(chrome_break(None, '-', '1'), Some(false));
         assert_eq!(chrome_break_at("-1", 1), Some(false));
         assert_eq!(chrome_break_at("x", 0), None);
+    }
+
+    /// Two `<wbr>`s in a row are two opportunities (#2944), which UAX #14's
+    /// `× ZW` (LB7) leaves one of.
+    #[test]
+    fn two_zero_width_spaces_have_an_opportunity_between_them() {
+        assert_eq!(chrome_break(Some('a'), '\u{200b}', '\u{200b}'), Some(true));
+        assert_eq!(chrome_break_at("a\u{200b}\u{200b}b", 4), Some(true));
+        assert_eq!(chrome_break(Some('a'), 'a', '\u{200b}'), None);
     }
 }
 

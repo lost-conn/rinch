@@ -715,6 +715,7 @@ impl RinchApp {
         y: f32,
         offset: usize,
     ) -> EndSide {
+        rinch_dom::text_residency::ensure_shaped(tree, root);
         let Some(layout) = tree.get(root).and_then(|n| n.text_layout.as_ref()) else {
             return EndSide::default();
         };
@@ -764,6 +765,7 @@ impl RinchApp {
         click_x: f32,
         click_y: f32,
     ) -> usize {
+        rinch_dom::text_residency::ensure_shaped(tree, ifc_node_id);
         let Some(node) = tree.get(ifc_node_id) else {
             return 0;
         };
@@ -1028,7 +1030,7 @@ impl RinchApp {
             doc.borrow()
                 .tree
                 .get(held.node_id)
-                .and_then(|n| n.attributes.get("data-rid"))
+                .and_then(|n| n.attributes().get("data-rid"))
                 .and_then(|s| s.parse::<usize>().ok())
                 .is_some_and(|h| {
                     h == held.handler_id && events::has_click_handler(events::EventHandlerId(h))
@@ -1095,7 +1097,7 @@ impl RinchApp {
 #[cfg(test)]
 mod tests {
     use super::RinchApp;
-    use rinch_core::dom::{DomDocument, NodeId};
+    use rinch_core::dom::{DomContent, DomTree, NodeId};
     use rinch_dom::RinchDocument;
 
     fn child_of(doc: &mut RinchDocument, parent: NodeId, tag: &str, style: &str) -> NodeId {

@@ -246,7 +246,7 @@ impl RinchDocument {
             (Some("input"), "value")
                 if matches!(
                     self.tree.nodes[node]
-                        .attributes
+                        .attributes()
                         .get("type")
                         .map(|t| t.trim().to_ascii_lowercase())
                         .as_deref(),
@@ -313,7 +313,7 @@ impl RinchDocument {
         if !self.tree.nodes.get(node).is_some_and(|n| n.is_element()) {
             return;
         }
-        self.tree.styles_dirty = true;
+        self.tree.invalidation.styles_dirty = true;
         if self.ensure_snapshot(node) {
             let snapshot = self
                 .snapshots
@@ -340,7 +340,7 @@ impl RinchDocument {
         if !self.tree.nodes.get(node).is_some_and(|n| n.is_element()) {
             return;
         }
-        self.tree.styles_dirty = true;
+        self.tree.invalidation.styles_dirty = true;
         self.ensure_snapshot(node);
     }
 
@@ -393,6 +393,10 @@ impl RinchDocument {
     pub(crate) fn free_subtree(&mut self, root: RawNodeId) {
         self.forget_snapshots_in(root);
         self.tree.remove_subtree(root);
+        self.style_sharing.note_nodes_freed(self.tree.nodes.len());
+        self.tree
+            .cascade_sharing
+            .note_nodes_freed(self.tree.nodes.len());
     }
 
     /// Drop the snapshot of every element in `root`'s subtree that has one:
@@ -512,12 +516,12 @@ impl RinchDocument {
                 .perf
                 .bump(crate::perf::Counter::StyleInvalidations);
             if invalidated_self || descendants {
-                self.tree.style_roots.push(id);
+                self.tree.invalidation.style_roots.push(id);
             }
             let parent = self.tree.nodes[id].parent;
             if siblings && let Some(p) = parent {
                 self.tree.nodes[p].style_dirty_descendants.set(true);
-                self.tree.style_roots.push(p);
+                self.tree.invalidation.style_roots.push(p);
             }
         }
     }
@@ -593,15 +597,15 @@ impl RinchDocument {
             }
             data.hint.insert(wanted);
         }
-        self.tree.style_roots.push(node);
-        self.tree.styles_dirty = true;
+        self.tree.invalidation.style_roots.push(node);
+        self.tree.invalidation.styles_dirty = true;
         self.push_dirty_flags(node, DirtyFlags::STYLE | DirtyFlags::PAINT);
     }
 
     /// Cascade `node` again at the next resolve **without matching**
     /// (`RECASCADE_SELF`, #2571): its rules are unchanged and only something
     /// the cascade reads besides them moved — a `color` / `font-size`
-    /// animation sample (`NodeTree::animated_recascade`). Any other hint the
+    /// animation sample (`Animations::animated_recascade`). Any other hint the
     /// node gets before the resolve (the invalidator's, `mark_restyle`'s)
     /// still makes it match.
     pub(crate) fn mark_recascade(&mut self, node: RawNodeId) {
@@ -618,8 +622,8 @@ impl RinchDocument {
             }
             data.hint.insert(RestyleHint::RECASCADE_SELF);
         }
-        self.tree.style_roots.push(node);
-        self.tree.styles_dirty = true;
+        self.tree.invalidation.style_roots.push(node);
+        self.tree.invalidation.styles_dirty = true;
         self.push_dirty_flags(node, DirtyFlags::STYLE | DirtyFlags::PAINT);
     }
 
@@ -781,7 +785,7 @@ impl RinchDocument {
             if i > from && self.tree.nodes[c].later_siblings_marked.get() == epoch {
                 break;
             }
-            self.tree.sibling_mark_steps += 1;
+            self.tree.invalidation.sibling_mark_steps += 1;
             self.mark_restyle(c, true);
             i += 1;
         }
@@ -949,7 +953,7 @@ impl RinchDocument {
 /// token list and `id` as an atom (what `ElementSnapshot::has_class` /
 /// `id_attr` read), everything else as a string.
 fn snapshot_attrs(node: &crate::node::Node) -> Vec<(AttrIdentifier, AttrValue)> {
-    node.attributes
+    node.attributes()
         .iter()
         .map(|(name, value)| {
             let ln = local_name(name);
@@ -959,10 +963,10 @@ fn snapshot_attrs(node: &crate::node::Node) -> Vec<(AttrIdentifier, AttrValue)> 
                 namespace: no_namespace(),
                 prefix: None,
             };
-            let v = match name.as_str() {
-                "class" => AttrValue::from_serialized_tokenlist(value.clone()),
-                "id" => AttrValue::from_atomic(value.clone()),
-                _ => AttrValue::String(value.clone()),
+            let v = match name {
+                "class" => AttrValue::from_serialized_tokenlist(value.to_owned()),
+                "id" => AttrValue::from_atomic(value.to_owned()),
+                _ => AttrValue::String(value.to_owned()),
             };
             (ident, v)
         })

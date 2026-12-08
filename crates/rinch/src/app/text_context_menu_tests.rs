@@ -40,7 +40,7 @@ fn left_press(app: &mut RinchApp, x: f32, y: f32) -> Vec<AppAction> {
 
 /// A press as the desktop shell delivers one: the pointer's move first, then
 /// the press and release at the position the app recorded for that move
-/// (`cursor_pos`), which is all the shell passes on (`rinch_runtime.rs`).
+/// (`cursor_pos`), which is all the shell passes on (`rinch_runtime/window_events.rs`).
 fn shell_press(app: &mut RinchApp, x: f32, y: f32, button: MouseButton) -> Vec<AppAction> {
     let mut actions = ev(app, PlatformEvent::MouseMove { x, y });
     let (x, y) = app.cursor_pos.expect("a move records where the pointer is");
@@ -102,7 +102,9 @@ fn abs_center(app: &RinchApp, id: u64) -> (f32, f32) {
 
 fn attr(app: &RinchApp, id: u64, name: &str) -> Option<String> {
     let d = app.doc.as_ref().unwrap().borrow();
-    d.tree.get(id).and_then(|n| n.attributes.get(name).cloned())
+    d.tree
+        .get(id)
+        .and_then(|n| n.attributes().get(name).map(str::to_owned))
 }
 
 /// The field's `(value, selection start, cursor)` as the DOM carries them —
@@ -1081,7 +1083,7 @@ fn row_under(app: &RinchApp, x: f32, y: f32) -> Option<(TextEditAction, bool)> {
     while let Some(nid) = cur {
         let node = d.tree.get(nid)?;
         if let Some(i) = node
-            .attributes
+            .attributes()
             .get("data-tcm-item")
             .and_then(|s| s.parse::<usize>().ok())
         {
@@ -1791,8 +1793,9 @@ mod unadopted_write {
 /// frames that differ only in `data-cursor-visible`, diffed. (The review's
 /// `k1`/`k2`.)
 ///
-/// `software_shell` only, like every `build_pixels` oracle: `--workspace`
-/// unifies `rinch/gpu` on, so these run in CI's `-p rinch --features …` step.
+/// Gated on `software_shell`, like every `build_pixels` oracle; which every `windowing` build sets, with the GPU
+/// renderer or without it (`build.rs`), so these run under `cargo test
+/// --workspace` and in CI's software-only `feature-gated` lines alike.
 #[cfg(software_shell)]
 mod anchor_against_paint {
     use super::*;
@@ -1837,8 +1840,7 @@ mod anchor_against_paint {
             .tree
             .get_mut(id)
             .unwrap()
-            .attributes
-            .insert("data-cursor-visible".into(), visible.to_string());
+            .write_attribute("data-cursor-visible", &visible.to_string());
     }
 
     /// The box paint draws the collapsed caret at `offset` in.
@@ -2226,6 +2228,7 @@ mod in_a_modal {
                 .unwrap()
                 .borrow()
                 .tree
+                .scroll
                 .scroll_lock_roots
                 .is_empty(),
             "precondition: the modal locked the page"

@@ -250,10 +250,10 @@ fn set_attr(app: &mut RinchApp, id: u64, name: &str, value: Option<&str>) {
     let node = d.tree.get_mut(id).expect("node is live");
     match value {
         Some(v) => {
-            node.attributes.insert(name.to_string(), v.to_string());
+            node.write_attribute(name, v);
         }
         None => {
-            node.attributes.remove(name);
+            node.erase_attribute(name);
         }
     }
 }
@@ -267,7 +267,7 @@ fn dom_value(app: &RinchApp, id: u64) -> String {
         .borrow()
         .tree
         .get(id)
-        .and_then(|n| n.attributes.get("value").cloned())
+        .and_then(|n| n.attributes().get("value").map(str::to_owned))
         .unwrap_or_default()
 }
 
@@ -378,7 +378,13 @@ fn clicking_a_disabled_field_paints_no_focus_ring() {
 
     click_center(&mut app, ids.plain);
     assert_eq!(
-        app.doc.as_ref().unwrap().borrow().tree.focused_node,
+        app.doc
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .tree
+            .interaction
+            .focused_node,
         Some(ids.plain),
         "an enabled field does take DOM focus, so the assertion below means \
          something"
@@ -387,7 +393,13 @@ fn clicking_a_disabled_field_paints_no_focus_ring() {
     click_center(&mut app, ids.disabled);
 
     assert_eq!(
-        app.doc.as_ref().unwrap().borrow().tree.focused_node,
+        app.doc
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .tree
+            .interaction
+            .focused_node,
         None,
         "a press on a disabled control leaves :focus nowhere"
     );
@@ -457,7 +469,13 @@ fn a_field_that_goes_disabled_while_focused_releases_the_keyboard() {
         "and the OS input method is switched back off"
     );
     assert_eq!(
-        app.doc.as_ref().unwrap().borrow().tree.focused_node,
+        app.doc
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .tree
+            .interaction
+            .focused_node,
         None,
         "and no :focus ring is left behind"
     );
@@ -687,7 +705,7 @@ fn the_html_attribute_is_presence_only_whatever_its_value() {
 /// `rinch-web` implements the sibling escape for `data-nofocus` deliberately
 /// (`[data-nofocus]:not([data-nofocus="false" i])`), which is what makes this a
 /// two-backend convention rather than the desktop quirk the HTML pair's escape
-/// was. Its web twin is `rinch-web/tests/nofocus.rs::the_false_value_opts_out`.
+/// was. Its web twin is `rinch-web/tests/it/focus/nofocus.rs::the_false_value_opts_out`.
 #[test]
 fn the_data_escape_survives_on_rinchs_own_attribute() {
     let (mut app, ids, _log) = mount_fixture();
@@ -976,7 +994,7 @@ fn a_disabled_field_composes_nothing() {
         .borrow()
         .tree
         .get(ids.plain)
-        .and_then(|n| n.attributes.get("data-preedit").cloned());
+        .and_then(|n| n.attributes().get("data-preedit").map(str::to_owned));
     assert!(
         preedit.is_none(),
         "no preedit paints into a disabled field: {preedit:?}"
@@ -1101,7 +1119,14 @@ fn a_press_on_a_focusable_inside_a_disabled_fieldset_claims_nothing() {
 
     // …and the DOM `:focus` does not land on it either, so no ring is painted
     // on a control that owns no keyboard.
-    let focused_node = app.doc.as_ref().unwrap().borrow().tree.focused_node;
+    let focused_node = app
+        .doc
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .tree
+        .interaction
+        .focused_node;
     assert_ne!(
         focused_node,
         Some(inside),
@@ -1152,7 +1177,7 @@ fn a_field_that_goes_disabled_false_while_focused_releases_the_keyboard() {
 /// route through `node_is_disabled`.
 ///
 /// Its styling twin is
-/// `rinch-dom/tests/computed_style_tests.rs::a_fieldset_disabled_false_styles_its_subtree_except_the_legend`,
+/// `rinch-dom/tests/it/style_and_selectors/computed_style_tests.rs::a_fieldset_disabled_false_styles_its_subtree_except_the_legend`,
 /// which carries the Chrome measurement.
 #[test]
 fn a_fieldset_disabled_false_still_disables_its_subtree() {

@@ -55,7 +55,7 @@
 
 use crate::computed_style::{ComputedStyle, OverflowValue};
 use crate::node::RawNodeId;
-use crate::node::{Node, NodeContext, NodeTree};
+use crate::node::{FormControlMeasure, Node, NodeContext, NodeTree};
 
 /// The scrollbar gutter Chrome 153 reserves in a `<textarea>`'s intrinsic
 /// width (its classic scrollbar, measured on Linux: a `cols=20` textarea is
@@ -124,13 +124,13 @@ pub(crate) fn form_control_content_height(node: &Node) -> Option<f32> {
         // and `"inf"` / `"1e30"` as infinite / NaN, which made every box laid
         // out after the textarea NaN.
         "textarea" => node
-            .attributes
+            .attributes()
             .get("rows")
-            .and_then(|r| rinch_core::dom::parse_html_non_negative_integer(r))
+            .and_then(rinch_core::dom::parse_html_non_negative_integer)
             .filter(|&r| r > 0)
             .map_or(2.0, |r| r as f32),
         "input" => {
-            let sized_otherwise = node.attributes.get("type").is_some_and(|t| {
+            let sized_otherwise = node.attributes().get("type").is_some_and(|t| {
                 matches!(
                     t.trim().to_ascii_lowercase().as_str(),
                     "checkbox" | "radio" | "range" | "color" | "image" | "hidden"
@@ -184,10 +184,7 @@ pub(crate) fn sync_form_control_measure(
     let want =
         form_control_content_size(node, font_cx, layout_cx, tree.font_generation, &tree.perf);
     let have = match tree.taffy.get_node_context(taffy_id) {
-        Some(NodeContext::FormControl {
-            content_width,
-            content_height,
-        }) => Some((*content_width, *content_height)),
+        Some(NodeContext::FormControl(m)) => Some((m.content_width, m.content_height)),
         // A context this module did not write is never overwritten: an IFC
         // root's `InlineRoot`, or a text leaf's. A control whose children form
         // an inline formatting context is not one of those — the IFC pass
@@ -204,16 +201,16 @@ pub(crate) fn sync_form_control_measure(
         Some((content_width, content_height)) => {
             let _ = tree.taffy.set_node_context(
                 taffy_id,
-                Some(NodeContext::FormControl {
-                    content_width,
-                    content_height,
-                }),
+                Some(form_control_context(node_id, content_width, content_height)),
             );
         }
         // A control that stopped being one (its `type` became `checkbox`):
-        // take back only the context this module wrote.
+        // take back only the context this module wrote, leaving the plain
+        // element's.
         None if have.is_some() => {
-            let _ = tree.taffy.set_node_context(taffy_id, None);
+            let _ = tree
+                .taffy
+                .set_node_context(taffy_id, Some(NodeContext::Element(node_id)));
         }
         None => return false,
     }
@@ -283,8 +280,8 @@ pub fn control_value(
     if node.tag() == Some("input") {
         return input_value(node);
     }
-    if let Some(v) = node.attributes.get("value") {
-        return Some(std::borrow::Cow::Borrowed(v.as_str()));
+    if let Some(v) = node.attributes().get("value") {
+        return Some(std::borrow::Cow::Borrowed(v));
     }
     if node.tag() != Some("textarea") {
         return None;
@@ -318,8 +315,11 @@ pub fn control_value(
 /// #824).
 pub fn input_value(node: &Node) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
-    let raw = node.attributes.get("value")?.as_str();
-    let ty = node.attributes.get("type").map(|t| t.to_ascii_lowercase());
+    let raw = node.attributes().get("value")?;
+    let ty = node
+        .attributes()
+        .get("type")
+        .map(|t| t.to_ascii_lowercase());
     let trims = match ty.as_deref() {
         Some("url" | "email") => true,
         None | Some("text" | "search" | "tel" | "password") => false,
@@ -339,7 +339,7 @@ pub fn input_value(node: &Node) -> Option<std::borrow::Cow<'_, str>> {
     if !trims {
         return Some(stripped);
     }
-    if ty.as_deref() == Some("email") && node.attributes.contains_key("multiple") {
+    if ty.as_deref() == Some("email") && node.attributes().contains_key("multiple") {
         let joined = stripped
             .split(',')
             .map(|a| a.trim_matches(is_ascii_ws))
@@ -369,7 +369,7 @@ pub const CARET_AFFINITY_ATTR: &str = "data-cursor-affinity";
 /// [`CARET_AFFINITY_ATTR`]: paint draws the caret with it and the runtime
 /// measures the next vertical move or Home/End from it.
 pub fn caret_affinity(node: &Node) -> rinch_core::dom::CaretAffinity {
-    match node.attributes.get(CARET_AFFINITY_ATTR).map(String::as_str) {
+    match node.attributes().get(CARET_AFFINITY_ATTR) {
         Some("upstream") => rinch_core::dom::CaretAffinity::Upstream,
         _ => rinch_core::dom::CaretAffinity::Downstream,
     }
@@ -379,7 +379,7 @@ pub fn caret_affinity(node: &Node) -> rinch_core::dom::CaretAffinity {
 /// no `value` attribute and never had one removed, so its dirty value flag is
 /// clear (#1186, #1222).
 pub fn is_pristine_textarea(node: &Node) -> bool {
-    node.tag() == Some("textarea") && !node.value_dirty && !node.attributes.contains_key("value")
+    node.tag() == Some("textarea") && !node.value_dirty && !node.attributes().contains_key("value")
 }
 
 /// A `<textarea>`'s child text content: its direct `Text` children,
@@ -419,11 +419,19 @@ pub(crate) fn hollow_control_context(
     perf: &crate::perf::PerfCounters,
 ) -> Option<NodeContext> {
     form_control_content_size(node, font_cx, layout_cx, font_generation, perf).map(
-        |(content_width, content_height)| NodeContext::FormControl {
-            content_width,
-            content_height,
+        |(content_width, content_height)| {
+            form_control_context(node.id, content_width, content_height)
         },
     )
+}
+
+/// The [`NodeContext::FormControl`] of control `node` with this content box.
+fn form_control_context(node: RawNodeId, content_width: f32, content_height: f32) -> NodeContext {
+    NodeContext::FormControl(Box::new(FormControlMeasure {
+        node,
+        content_width,
+        content_height,
+    }))
 }
 
 /// The content-box size `(width, height)` the control at `node` is owed, or
@@ -465,7 +473,10 @@ fn form_control_content_width_any(
         // cascade (`apply_stylo_styles_to_taffy`), plus the label inset and
         // the arrow box (#1098). No label shaped yet (a `px` width, which
         // never asks) is the inner box alone.
-        let label = node.select_label_width.get().map_or(0.0, |(_, w)| w.ceil());
+        let label = node
+            .form_caches()
+            .and_then(|c| c.select_label_width.get())
+            .map_or(0.0, |(_, w)| w.ceil());
         return label + crate::select::SELECT_LABEL_INSET + crate::select::SELECT_ARROW_BOX;
     }
     if node.tag() == Some("textarea") {
@@ -481,7 +492,7 @@ fn form_control_content_width_any(
         return form_control_content_width(node, &node.computed_style, metrics, factor);
     }
     let ty = node
-        .attributes
+        .attributes()
         .get("type")
         .map(|t| t.trim().to_ascii_lowercase());
     match ty.as_deref() {
@@ -629,8 +640,8 @@ fn button_label_content_width(
     perf: &crate::perf::PerfCounters,
 ) -> f32 {
     use std::borrow::Cow;
-    let label: Cow<'_, str> = match node.attributes.get("value") {
-        Some(v) => Cow::Borrowed(v.as_str()),
+    let label: Cow<'_, str> = match node.attributes().get("value") {
+        Some(v) => Cow::Borrowed(v),
         None => match ty {
             "submit" => Cow::Borrowed("Submit"),
             "reset" => Cow::Borrowed("Reset"),
@@ -643,7 +654,7 @@ fn button_label_content_width(
     cached_label_width(node, &label, font_cx, layout_cx, font_generation, perf).round()
 }
 
-/// [`label_text_width`] from [`Node::form_label_width`], re-shaping only when
+/// [`label_text_width`] from `FormCaches::form_label_width`, re-shaping only when
 /// the hash of what the label is shaped from — the label text itself, the
 /// font generation (a face registered after layout re-sizes the control,
 /// same as [`cached_char_metrics`]), family, weight, style, letter-spacing
@@ -674,14 +685,15 @@ fn cached_label_width(
     style.letter_spacing.to_bits().hash(&mut h);
     style.word_spacing.to_bits().hash(&mut h);
     let key = h.finish();
-    if let Some((k, w)) = node.form_label_width.get()
+    let caches = node.form_caches_or_init();
+    if let Some((k, w)) = caches.form_label_width.get()
         && k == key
     {
         return w;
     }
     perf.bump(crate::perf::Counter::ShapeFormControlLabel);
     let w = label_text_width(node, label, font_cx, layout_cx);
-    node.form_label_width.set(Some((key, w)));
+    caches.form_label_width.set(Some((key, w)));
     w
 }
 
@@ -727,9 +739,9 @@ fn label_text_width(
 /// value when that gives more than zero, else 20 — which is what Chrome 153
 /// gives `0`, `-3` and `abc`, while `" 7"` and `"7px"` are 7 and `"3.9"` is 3.
 fn size_attribute(node: &Node, name: &str) -> u32 {
-    node.attributes
+    node.attributes()
         .get(name)
-        .and_then(|v| rinch_core::dom::parse_html_non_negative_integer(v))
+        .and_then(rinch_core::dom::parse_html_non_negative_integer)
         .filter(|&n| n > 0)
         .unwrap_or(20)
 }
@@ -749,7 +761,7 @@ fn size_attribute(node: &Node, name: &str) -> u32 {
 /// that function already answered `None` for them.
 fn input_width_factor(node: &Node) -> Option<u32> {
     let ty = node
-        .attributes
+        .attributes()
         .get("type")
         .map(|t| t.trim().to_ascii_lowercase());
     match ty.as_deref() {
@@ -860,14 +872,15 @@ fn cached_char_metrics(
     style.font_weight.to_bits().hash(&mut h);
     (style.font_style as u8).hash(&mut h);
     let key = h.finish();
-    if let Some((k, m)) = node.form_char_metrics.get()
+    let caches = node.form_caches_or_init();
+    if let Some((k, m)) = caches.form_char_metrics.get()
         && k == key
     {
         return m;
     }
     perf.bump(crate::perf::Counter::ShapeFormControlMetrics);
     let m = char_metrics(font_cx, layout_cx, style);
-    node.form_char_metrics.set(Some((key, m)));
+    caches.form_char_metrics.set(Some((key, m)));
     m
 }
 
@@ -971,7 +984,10 @@ pub fn has_text_selection(node: &Node) -> bool {
     match node.tag() {
         Some("textarea") => true,
         Some("input") => {
-            let ty = node.attributes.get("type").map(|t| t.to_ascii_lowercase());
+            let ty = node
+                .attributes()
+                .get("type")
+                .map(|t| t.to_ascii_lowercase());
             !matches!(
                 ty.as_deref(),
                 Some(
@@ -1039,7 +1055,7 @@ pub(crate) fn input_baseline(node: &Node, height: f32) -> Option<f32> {
     if !is_single_line(node) {
         return None;
     }
-    let (_, m) = node.form_char_metrics.get()?;
+    let (_, m) = node.form_caches()?.form_char_metrics.get()?;
     if m.ascent_em <= 0.0 {
         return None;
     }
@@ -1133,7 +1149,7 @@ pub fn field_text_layout(
 /// The paragraph direction a text control's value runs in (#2939): its
 /// computed `direction` — which `dir=auto` takes from the value (#2272) — or,
 /// under `unicode-bidi: plaintext` (a `<textarea dir=auto>`, by the UA
-/// sheet), the first strong character's.
+/// sheet), each paragraph's first strong character's (#2940).
 pub fn field_base_direction(node: &Node) -> parley::BaseDirection {
     use style::computed_values::unicode_bidi::T as U;
     match crate::ifc::unicode_bidi_of(node) {
@@ -1327,7 +1343,9 @@ fn textarea_text_height(
     match caret {
         Some(caret) => displayed_metrics(node, &text, caret, font_cx, layout_cx, tree).3,
         None => {
-            node.input_line_metrics.set(None);
+            if let Some(caches) = node.form_caches() {
+                caches.input_line_metrics.set(None);
+            }
             0.0
         }
     }
@@ -1343,7 +1361,10 @@ pub fn textarea_scroll_extent(node: &Node) -> Option<f32> {
     if node.tag() != Some("textarea") {
         return None;
     }
-    node.input_line_metrics.get().map(|(_, m)| m.3)
+    node.form_caches()?
+        .input_line_metrics
+        .get()
+        .map(|(_, m)| m.3)
 }
 
 /// Shape a `<textarea>`'s text for its scroll extent if what it is shaped
@@ -1369,7 +1390,7 @@ pub fn refresh_textarea_extent(
 /// Paint's own rule ([`crate::paint`]'s `paint_input_value`), for
 /// [`input_scroll_x`] and a textarea's caret reveal.
 fn displayed_text(node: &Node, value: &str) -> (String, Option<usize>) {
-    let attr = |k: &str| node.attributes.get(k).map(String::as_str);
+    let attr = |k: &str| node.attributes().get(k);
     let focused = attr("data-focused") == Some("true");
     let is_password = attr("type") == Some("password");
     let mut cursor = attr("data-cursor-pos")
@@ -1400,13 +1421,13 @@ fn displayed_text(node: &Node, value: &str) -> (String, Option<usize>) {
 /// (one unwrapped line for an `<input>`, wrapped at the column for a
 /// `<textarea>`), and the downstream caret at byte `caret` in it — or, for a
 /// textarea, the caret with the field's own affinity, as paint draws it. Kept
-/// on the node ([`Node::input_line_metrics`]) under a hash of everything it is
+/// on the node (`FormCaches::input_line_metrics`) under a hash of everything it is
 /// shaped from — the text, the caret, the wrap width, the font generation and
 /// every style input of the builder
 /// (`ComputedStyle::hash_text_layout_inputs`) — so the calls a frame or an event-loop pass makes
 /// at an unchanged state (paint, the IME poll, a click, the caret rect, the
 /// wheel's extent) shape nothing. A focused field also keeps the layout
-/// itself ([`Node::input_text_layout`]) under the same hash less the caret,
+/// itself (`FormCaches::input_text_layout`) under the same hash less the caret,
 /// so a caret move — an arrow, a click — reads the new caret off it and
 /// shapes nothing either. Each shape is counted as
 /// [`Counter::ShapeInputScroll`](crate::perf::Counter::ShapeInputScroll).
@@ -1422,7 +1443,7 @@ fn displayed_metrics(
     let style = &node.computed_style;
     let wrap = wrap_width(node, 1.0);
     let composing = node
-        .attributes
+        .attributes()
         .get("data-preedit")
         .is_some_and(|p| !p.is_empty());
     let affinity = if is_single_line(node) || composing {
@@ -1445,15 +1466,16 @@ fn displayed_metrics(
     caret.hash(&mut h);
     (affinity == rinch_core::dom::CaretAffinity::Upstream).hash(&mut h);
     let key = h.finish();
-    if let Some((k, m)) = node.input_line_metrics.get()
+    let caches = node.form_caches_or_init();
+    if let Some((k, m)) = caches.input_line_metrics.get()
         && k == key
     {
         return m;
     }
     // A caret move in the focused field reuses the layout it was shaped into
-    // (`Node::input_text_layout`); anything else shapes.
-    let focused = node.attributes.get("data-focused").map(String::as_str) == Some("true");
-    let mut kept = node.input_text_layout.borrow_mut();
+    // (`FormCaches::input_text_layout`); anything else shapes.
+    let focused = node.attributes().get("data-focused") == Some("true");
+    let mut kept = caches.input_text_layout.borrow_mut();
     if !matches!(&*kept, Some((k, _)) if *k == text_key) {
         tree.perf.bump(crate::perf::Counter::ShapeInputScroll);
         *kept = Some((
@@ -1473,7 +1495,7 @@ fn displayed_metrics(
     if !focused {
         *kept = None;
     }
-    node.input_line_metrics.set(Some((key, m)));
+    caches.input_line_metrics.set(Some((key, m)));
     m
 }
 
@@ -1496,9 +1518,7 @@ pub fn input_displayed_caret_rect(
     node_id: RawNodeId,
 ) -> Option<(f32, f32, f32)> {
     let node = tree.get(node_id)?;
-    if !is_value_control(node)
-        || node.attributes.get("data-focused").map(String::as_str) != Some("true")
-    {
+    if !is_value_control(node) || node.attributes().get("data-focused") != Some("true") {
         return None;
     }
     let scroll = field_scroll(tree, font_cx, layout_cx, node_id);
@@ -1559,7 +1579,7 @@ pub fn input_scroll_x(
     if !is_single_line(node) {
         return 0.0;
     }
-    if node.attributes.get("data-focused").map(String::as_str) != Some("true") {
+    if node.attributes().get("data-focused") != Some("true") {
         node.input_scroll_x.set(f32::NAN);
         return 0.0;
     }
@@ -1635,9 +1655,7 @@ pub fn reveal_caret(
         input_scroll_x(tree, font_cx, layout_cx, node_id);
         return false;
     }
-    if node.tag() != Some("textarea")
-        || node.attributes.get("data-focused").map(String::as_str) != Some("true")
-    {
+    if node.tag() != Some("textarea") || node.attributes().get("data-focused") != Some("true") {
         return false;
     }
     let value = control_value(&tree.nodes, node_id).unwrap_or_default();
@@ -1707,9 +1725,9 @@ pub fn painted_caret_rect(
     }
     let value = control_value(&tree.nodes, node_id).unwrap_or_default();
     let value = value.as_ref();
-    let placeholder = node.attributes.get("placeholder").map(String::as_str);
+    let placeholder = node.attributes().get("placeholder");
     // As paint asks it: case-sensitively.
-    let is_password = node.attributes.get("type").map(String::as_str) == Some("password");
+    let is_password = node.attributes().get("type") == Some("password");
     let mut offset = offset.min(value.len());
     while !value.is_char_boundary(offset) {
         offset -= 1;

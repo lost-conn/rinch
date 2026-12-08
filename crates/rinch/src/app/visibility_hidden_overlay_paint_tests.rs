@@ -101,7 +101,7 @@ fn class_node(app: &RinchApp, class: &str) -> u64 {
         .nodes
         .iter()
         .filter(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|w| w == class))
         })
@@ -117,6 +117,7 @@ fn settle(app: &mut RinchApp) {
     let mut d = doc.borrow_mut();
     let latest = d
         .tree
+        .animations
         .active_transitions
         .values()
         .flat_map(|m| m.values())

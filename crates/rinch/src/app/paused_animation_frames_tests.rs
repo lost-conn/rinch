@@ -1,6 +1,6 @@
 //! #763, at the shell — a paused `@keyframes` animation lets the app go idle.
 //!
-//! The rinch-dom half is `crates/rinch-dom/tests/paused_animation_frame_tests.rs`,
+//! The rinch-dom half is `crates/rinch-dom/tests/it/animation_and_transition/paused_animation_frame_tests.rs`,
 //! which asserts on what `tick_animations` answers and what it leaves dirty.
 //! This file asserts the two things those decide, because the `AboutToWait`
 //! frame clock (`app/event_dispatch.rs`) reads the animation state **twice**,
@@ -125,7 +125,13 @@ fn go(boxes: &mut Boxes, phase: Phase) {
 fn registered(app: &RinchApp) -> (usize, usize) {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
-    let all: Vec<_> = d.tree.active_animations.values().flatten().collect();
+    let all: Vec<_> = d
+        .tree
+        .animations
+        .active_animations
+        .values()
+        .flatten()
+        .collect();
     let paused = all
         .iter()
         .filter(|a| a.play_state == rinch_dom::animation::AnimationPlayState::Paused)
@@ -400,7 +406,13 @@ fn a_loader_in_a_closed_drawer_idles_and_resumes_where_it_paused() {
 fn oval_animation(app: &RinchApp) -> rinch_dom::animation::ActiveAnimation {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
-    let all: Vec<_> = d.tree.active_animations.values().flatten().collect();
+    let all: Vec<_> = d
+        .tree
+        .animations
+        .active_animations
+        .values()
+        .flatten()
+        .collect();
     assert_eq!(all.len(), 1, "this helper assumes exactly one animation");
     all[0].clone()
 }

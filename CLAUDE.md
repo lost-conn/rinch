@@ -43,8 +43,11 @@ Load-bearing dependency facts (detail and history in `docs/internals/dependencie
 | `rsx-control-flow-and-props.md` | `if`/`for`/`match` in rsx, keyed reconciliation, `_fn` bindings and the echo guard, undo/caret keys in fields, `onsubmit`, rsx prop transformation rules, boolean attributes, merged `style:`/`class:`, root attributes on components |
 | `common-issues.md` | a rendering surprise: inline-level flex/grid, UA stylesheet defaults (headings, lists, `<hr>`, form controls, `<select>`), CSS tables, unsupported selectors, sizing keywords, empty blocks |
 | `rtc.md` | `rinch-rtc` (WebRTC data channels): the native webrtc-rs worker, the web backend, the main-thread registry rules, exit handling, the str0m interop tests |
+| `video.md` | `rinch-video` on the desktop: libmpv loaded at run time (#3116), the untrusted player's layers and options, mpv traps, running its tests against other versions |
 | `spellcheck.md` | `rinch-spell` (#2862): the `SpellChecker` trait, the spellbook Hunspell backend, dictionary loading and system discovery, word segmentation and skip rules, the personal dictionary and session ignores |
-| `ci.md` | GitHub Actions workflows, which checks a PR gets, batched merges and the batch procedure, a red batch, the `test` shards, retargets |
+| `html-cleaning.md` | `rinch-html`'s `clean` pipeline, `Policy::allow`/`AllowList`, carried attributes and why they are renamed after ammonia, `<pre>` newlines through re-serializing |
+| `memory.md` | how much memory rinch holds and who holds it, the memory probe (`examples/mem-probe`), caches that must stay bounded, the ranked memory fixes |
+| `ci.md` | GitHub Actions workflows, the per-PR/landing/release tiers and required checks, promotion to `main`, a red `develop`, the urgent-fix path, tests of what changed, the `test` shards, one integration-test program per crate (`tests/it`), retargets |
 
 User-facing guides are in `docs/src/guide/`, architecture write-ups in `docs/src/architecture/`, design records in `docs/design/`. The rsx usage rules every UI change needs are in `.claude/rules/rinch-best-practices.md` (loaded automatically).
 
@@ -69,8 +72,8 @@ GECKODRIVER=/path/to/geckodriver   cargo test -p rinch-web --target wasm32-unkno
 ```
 
 Browser tests that pin what the browser itself answers state each engine's
-answer (`crates/rinch-web/tests/support/engine.rs`), and build clipboard events
-with `tests/support/clipboard.rs` (Firefox drops a synthetic event's
+answer (`crates/rinch-web/tests/it/support/engine.rs`), and build clipboard events
+with `tests/it/support/clipboard.rs` (Firefox drops a synthetic event's
 `clipboardData`). Setup and the known engine differences:
 `docs/src/guide/wasm.md#browsers-and-running-the-browser-tests`.
 
@@ -104,7 +107,7 @@ repository to "match CI" any more; a `+toolchain` overrides the pin.
   broken build.
 - **After pulling a bump**, `cargo clean`: cargo keeps the old compiler's
   artifacts beside the new ones, and a gated `target/` is 20 GB or more.
-- **CI caches** in `ci.yml` carry the version in their key, so a bump starts
+- **CI caches** carry the version in their key, so a bump starts
   each job from a cold `target/` once, not from the old compiler's.
 - **`perf.yml` compiles base and head with the head's pin** (it exports
   `RUSTUP_TOOLCHAIN`), so a bump PR's table shows no codegen difference and the
@@ -342,10 +345,9 @@ impl Component for MyButton {
 **Every app-callback `invoke` runs untracked** (`Callback`, `ValueCallback`,
 `InputCallback`, `FileDropCallback`, `ScrollCallback`; issue #285): called from
 inside a component's own effect, the handler's signal reads subscribe no effect
-at any nesting depth — it suspends the whole observer stack
-(`reactive::untracked_handler`), where `untracked` pops only the top frame
-(which leaks to an outer effect only during a run nested inside that outer
-effect's run — #932).
+at any nesting depth (`reactive::untracked_handler`; since #3047 plain
+`untracked` hides every observer too, as each effect run and memo recompute is
+its own tracking frame).
 Batching and flushing are unchanged. So `onchange.invoke(v)` in a coordinating
 effect needs no hand-written `untracked`. **The other synchronously-run app
 callbacks go through the same function** (issue #931): the editor's `Hook::invoke`
@@ -373,7 +375,7 @@ itself in `untracked_handler` as well (#948). Deliberately **not** untracked: th
 `EditorHandle::update` `build` closure, the caller's own code — `dispatch_inner`
 lifts the suspension for that closure alone, so plugin code *it* calls
 (`update(|s| { s.apply(..); … })`) is tracked as the caller's. The guard type
-`TrackingSuspended` is `!Send`/`!Sync`: the stack it restores is thread-local.
+`TrackingSuspended` is `!Send`/`!Sync`: the tracking state it releases is thread-local.
 
 ## Component Props
 
@@ -522,8 +524,8 @@ Make changes, rebuild, launch again. The full cycle:
 
 **The exact counter baselines are the performance contract.** Four files assert
 **whole frames** (every non-timing counter exact, every unlisted counter `0`):
-`crates/rinch-dom/tests/perf_counter_baselines.rs` (#877),
-`crates/rinch-dom/tests/perf_regression_scenarios.rs` (one document per counter
+`crates/rinch-dom/tests/it/perf_counter_baselines.rs` (#877),
+`crates/rinch-dom/tests/it/perf_regression_scenarios.rs` (one document per counter
 increment site, #879), `crates/rinch/src/app/perf_regression_tests.rs` and
 `crates/rinch/src/app/perf_regression_editor_tests.rs` (shell scenarios driven
 the way the desktop loop drives them, through `app/perf_expect.rs`).
@@ -545,17 +547,17 @@ not on the whole frame.
 **The baselines say which work a frame did; CI's `Perf` workflow says what it
 cost** (`.github/workflows/perf.yml`, benchmarks in `crates/rinch-bench`).
 It records Callgrind instruction counts (Gungraun) for every benchmark in the crate, on
-each **push to `main`** (a batch's merge commit) and on its first parent (the
-`main` it landed on); a pull request skips it unless it is a batch PR with the
-`perf` label, which measures its merge commit against the current `main` tip
-before merging (see CI below). The report
+each **push to `main`** (a promotion) and on the commit `main` was on before it,
+so each promotion's range is measured once; a pull request into `develop` skips
+it unless it carries the `perf` label, which measures its merge commit against
+the current `develop` tip before merging (see CI below). The report
 is a table in the job summary and, on a PR, one PR comment. The job fails past +3%
 (`vars.PERF_REGRESSION_THRESHOLD`), or when a base that has the benchmarks
 cannot run them. The base runs the head's benchmark sources, and its own when
 those do not build there — a new bench calling a new API (#1036) — so the rest
 are still compared and the new one shows as `new`; the report names what was
 not compared, and fails unlabelled if the head's copy also edits an existing
-scenario rather than only adding. The `perf-regression-accepted` label (on a `perf`-labelled batch PR; a push to
+scenario rather than only adding. The `perf-regression-accepted` label (on a `perf`-labelled PR; a push to
 `main` has none) turns either failure into a warning, and the PR then explains the cost the same way a baseline change
 does. Inside the measured operation the bench binary bump-allocates
 (`rinch_bench::alloc`): glibc's malloc cost depends on heap history and moved
@@ -563,20 +565,24 @@ one count 7% between identical runs, and with the bump allocator runs agree to
 about 0.03%. Counts are comparable only between runs on one machine.
 `docs/src/guide/performance.md#ci-regression-job`.
 
-## CI: batched merges
+## CI: develop and promotion
 
-An ordinary PR into `main` (a **component** PR) runs only the fast jobs: `fmt`,
-the `clippy` jobs, `check-android` and `check-macos`. The `test (…)` shards, `test-wasm`
-and the full Documentation build run on a PR whose head branch starts with
-`batch/`, and on every push to `main`; Perf runs on every push to `main` and on
-a batch PR only with the `perf` label. To land reviewed PRs, the lead merges
-their heads (`git merge --no-ff`) into `batch/YYYY-MM-DD-N` cut from `main`,
-opens one `batch: …` PR listing them (`Refs #N`), and merges it with a **merge
-commit** once green, which marks each component PR merged. A red batch is the
-top priority: fix or drop the culprit. Procedure, the test shards, and the
-trigger traps (a retarget runs through `base-changed.yml`; retarget a stacked
-PR before deleting its base; a conflicting PR gets no run; a re-run does not
-re-base): `docs/internals/ci.md`. "No checks" is never a pass.
+Branch from `develop` and open every PR into it (`git switch -c <branch>
+origin/develop`, `gh pr create --base develop`). A PR runs the **per-PR tier**:
+`fmt`, the `clippy` jobs, `check-android`, `check-macos`, `docs (rustdoc)` and
+`test-changed (…)`, the tests of the packages its diff touches and their
+dependents. Merged (merge commit) once reviewed and green, it lands on
+`develop`, whose push runs the **landing tier**: every `test (…)` shard,
+`test-wasm` and `docs (full)`. **Promotion** fast-forwards `main` to a `develop`
+commit whose landing run passed (`git push origin <sha>:main`, at least daily);
+`main` requires those checks, so an untested commit cannot get there. The
+**release tier** (`test-gpu (lavapipe)`, Perf) runs on each promotion and
+nightly. A red `develop` is the top priority: revert the culprit's merge
+(`git revert -m 1 <merge>`) and send the failure back to its author. An urgent
+fix to `main` is a PR into `main`, then merged back into `develop`. Details,
+required checks and the trigger traps (a retarget runs through
+`base-changed.yml`; retarget a stacked PR before deleting its base; a
+conflicting PR gets no run): `docs/internals/ci.md`. "No checks" is never a pass.
 
 ## Documentation Requirements
 
@@ -594,6 +600,7 @@ Documentation locations:
 - `docs/src/guide/rsx-syntax.md` - RSX macro syntax
 - `docs/src/guide/platform.md` - File dialogs, clipboard, system tray, notifications
 - `docs/src/guide/game-engine.md` - Game engine integration (embed API)
+- `docs/src/guide/video.md` - Video playback, loading libmpv, untrusted players
 - `docs/src/guide/theming.md` - Theme system and CSS variables
 - `docs/src/guide/components.md` - Component library
 - `docs/src/guide/contenteditable.md` - Using the rich-text editor (Editor component, EditorHandle, commands)

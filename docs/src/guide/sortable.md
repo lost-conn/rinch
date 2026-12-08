@@ -188,7 +188,12 @@ list — your `ondrop` takes each key out of wherever it is.
 
 ## Keyboard
 
-A `SortableItem` is focusable. With the item itself focused:
+The keyboard drag is opt-in (#3062): set `keyboard: true` on a list, and each
+of its items is a Tab stop (`tabindex="0"`, unless you gave the item a
+`tabindex` yourself). Without it the list takes no key — Space, Enter and the
+arrows reach your app — and its items are Tab stops only if you make them
+ones. A list with nested lists decides for its own items only. With an item of
+a `keyboard` list focused:
 
 | Key | Does |
 |-----|------|
@@ -208,8 +213,38 @@ Moving the focus to another element (Tab, a click elsewhere) cancels it. Each
 step is announced in the `aria-live` region of the list it started from, as
 drawn now, with the list's `label` and the item's `label` (their ids when
 empty); the same sentence twice in a row is still announced. Items carry
-`aria-roledescription="sortable item"` and an `aria-description` with the
-keys.
+`aria-roledescription="sortable item"`; in a `keyboard` list an enabled item
+also gets an `aria-description` with the keys, unless you wrote one. A lift
+can land in any list of the group, `keyboard` or not. Dropped in a list without
+`keyboard`, an item that has no `tabindex` of yours is lent `tabindex="-1"` to
+take the focus back: focusable, no Tab stop, and the `tabindex` goes once the
+focus moves elsewhere (or the item goes; an item taken out and put back keeps
+the lend until the focus leaves it). The item is focused once the list it was
+dropped in shows the drop applied: its items in the order the drop asks for,
+every carried item in place (a `drag_keys` drop carries several), comparing
+only the items the list and that order have in common, so an item you add or
+remove beside the move changes nothing. It may be drawn there as a new node (a
+`for` keyed by position, a list drawn again) or moved there by a keyed `for`.
+Until your `ondrop`'s change is drawn (it may apply it after an await or a
+timer of its own), the list is in its order at the drop, and neither the node
+you lifted nor a node your app draws again at the item's old place (a redraw
+for something else, a "saving" flag) counts. If your app applies the drop its
+own way (another place, or it sorts the list), the item is focused wherever
+you put it. The request is forgotten once it is satisfied, at the next drag,
+when the focus moves from the lifted item to another element, when it falls
+to blank space and the lifted item is still drawn once the page has settled
+(a browser blurs an item your redraw removes or moves before the redraw
+draws anything, so the fall itself decides nothing), and when that list goes
+and is not drawn again; a drop you never apply leaves it waiting until one of
+those. Keys are meant to be unique: if your list draws one key twice, the
+order the drop asks for holds it once, so the first item of that key gets the
+focus once anything moves, wherever you put the copy that was lifted.
+One with a `tabindex` you wrote
+keeps yours, whatever its value, `tabindex="-1"` included (`SortableItem {
+"tabindex": "-1", … }`): the list decides the lend when it sees the moved
+item, after the attributes you wrote on it, so it never lends over yours or
+takes yours away. (A `tabindex` you write on the item later, while it holds
+a lent one, replaces the lent one and is yours unless it is `"-1"`.)
 
 ## Read-only
 
@@ -295,6 +330,31 @@ SortableList {
   threshold away from the pointer, so a slow sweep changes the place once
   each way. Over its own place a collapsed item's list opens the gap there
   again (with a gap indicator).
+- **The slot** (`slot: true` on the list; off by default, and then a drag
+  writes nothing of it and the list's layout never changes). The room a gap
+  opens can be lit: it holds a box the size of what is carried, exactly where
+  the drop lands, drawn only as the app styles it with
+  `--rinch-sortable-slot-background`, `--rinch-sortable-slot-border` and
+  `--rinch-sortable-slot-radius` (on the list or an ancestor; all off by
+  default). It is always the list's own pseudo-element, never an item's, so
+  an item's `overflow: hidden` cannot clip it. Between items (and, in the
+  source's own collapsed list, in the room the source left at its end) it is
+  the list's `::before`, absolutely positioned over the box the component
+  writes as `--rinch-sortable-slot-x` / `-y` / `-width` / `-height`, measured
+  from the items as laid out: it moves nothing, and a wrapping row, a grid, a
+  right-to-left row and a reversed one each get it where the drop lands. At
+  the end of any other list (an empty one included) it is the list's
+  `::after`, `--rinch-sortable-slot-size` along the axis, after its items and
+  in their flow, so the list grows to hold it (in a grid or a wrapping row it
+  takes the next cell or line). A list holding only what is carried, and a
+  gap in the source's own list that does not collapse (where the source is
+  drawn at the place), draw none. The list's own `::before` and `::after` are
+  taken while a slot is on, and the list must stay `position: relative` (the
+  stylesheet's default) for the `::before` to be placed against it and for the
+  items to be measured in it (`layout_box_in`). In a right-to-left or reversed
+  row the items make room toward the row's end, so none is drawn over the
+  slot; which place the pointer picks there is still worked out as if the row
+  ran left to right (#3084).
 - **In the source's own list**, unless it collapses, a gap is the list laid out
   again in the order the drop would give: the items between the place and the
   source make room and the source itself is drawn at the place, so nothing is
@@ -331,6 +391,7 @@ add a stylesheet, has.
 | `--rinch-sortable-dragging-opacity` | `0.4` (`SortSource::Dim`) |
 | `--rinch-sortable-reflow-duration` | `150ms` (the gap's and a collapse's slide; `0ms` turns it off) |
 | `--rinch-sortable-reflow-easing` | `ease` |
+| `--rinch-sortable-slot-background` | `transparent` (the gap's slot; with `-border`, e.g. `2px dashed …`, default `none`, and `-radius`, default `0px`) |
 | `--rinch-sortable-ghost-opacity` | `0.75` (each `-ghost-` one is read where the item is: on the list, an ancestor or the item) |
 | `--rinch-sortable-ghost-tilt` | `0deg` (a `rotate`) |
 | `--rinch-sortable-ghost-scale` | `1` |
@@ -392,7 +453,15 @@ drives it. What such a host must also give the guest:
   document's active element, so a key typed in a field inside an item is not
   taken for the item's.
 - **Timers**, to give the focus back after a keyboard drop when the item is
-  already drawn; without them it is focused only at its next render.
+  already drawn; without them it is focused only when a new node of it is
+  drawn with the list in the drop's order. A drop applied by a keyed move
+  (the item keeps its node) is then never checked: the item keeps the focus
+  it held, and the request waits for the next drag or the focus moving to
+  another element. The focus falling to blank space is decided by a timer
+  too; without them it is decided at once, ending the request while the
+  lifted item is still drawn. A browser blurs an item a redraw removes or
+  moves (without `moveBefore`) while it is still drawn, so on such a host the redraw that applies
+  the drop ends the request as well, and the item is not focused again.
 - **The drag ghost.** Lists carry `data-drag-ghost="false"` (all but a
   `preview: SortPreview::Snapshot` one): the component draws the drag itself,
   and a host that paints a ghost should read the attribute on the source or
@@ -401,7 +470,7 @@ drives it. What such a host must also give the guest:
 - **The press point** in `data-ondragstart`'s click context (`mouse_x/y`; both
   runtimes set it, #2154), for the preview's grab offset; without it the
   preview is held by the item's middle.
-- **`DomDocument::attribute_list`, `node_type` and `text_content`** for a
+- **`DomContent::attribute_list`, `node_type` and `text_content`** for a
   `SortPreview::Clone` copy; a host without them copies nothing (the preview
   is an empty box).
 - **The end of a drag.** Each backend tells `rinch_core::on_element_drag_end`

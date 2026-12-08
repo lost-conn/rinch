@@ -108,9 +108,7 @@ impl RinchApp {
         };
         let prose = match node.tag() {
             Some("textarea") => true,
-            Some("input") => {
-                spell::input_type_is_checked(node.attributes.get("type").map(String::as_str))
-            }
+            Some("input") => spell::input_type_is_checked(node.attributes().get("type")),
             _ => false,
         };
         prose
@@ -120,8 +118,8 @@ impl RinchApp {
                 |&n| tree.get(n).and_then(|n| n.parent),
                 |&n| {
                     tree.get(n)
-                        .and_then(|n| n.attributes.get("spellcheck"))
-                        .and_then(|v| spell::attribute_state(v))
+                        .and_then(|n| n.attributes().get("spellcheck"))
+                        .and_then(spell::attribute_state)
                 },
             )
     }
@@ -470,7 +468,7 @@ impl RinchApp {
         for id in ids {
             let gone = {
                 let d = doc.borrow();
-                !rinch_core::dom::DomDocument::is_connected(&*d, rinch_core::dom::NodeId(id))
+                !rinch_core::dom::DomTree::is_connected(&*d, rinch_core::dom::NodeId(id))
             };
             if gone {
                 self.spelling.fields.remove(&id);
@@ -514,7 +512,7 @@ impl RinchApp {
                     .filter(|(id, n)| {
                         matches!(n.tag(), Some("input" | "textarea"))
                             && !self.spelling.fields.contains_key(id)
-                            && rinch_core::dom::DomDocument::is_connected(
+                            && rinch_core::dom::DomTree::is_connected(
                                 &*d,
                                 rinch_core::dom::NodeId(*id),
                             )

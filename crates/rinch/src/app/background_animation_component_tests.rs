@@ -3,7 +3,7 @@
 //! `Skeleton` pulses — with the component library's own CSS, through the
 //! software frame an app paints.
 //!
-//! `crates/rinch-dom/tests/background_position_tests.rs` is the mechanism's
+//! `crates/rinch-dom/tests/it/paint_and_effects/background_position_tests.rs` is the mechanism's
 //! oracle (Chrome 153); this file is the proof that the two shipped
 //! `@keyframes` blocks the issue names now reach pixels. Before #468 each
 //! animation was registered and "running" and every frame was identical.
@@ -59,7 +59,7 @@ fn class_node(app: &RinchApp, class: &str) -> u64 {
         .nodes
         .iter()
         .filter(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|w| w == class))
         })
@@ -90,7 +90,7 @@ fn frame_at(app: &mut RinchApp, node: u64, ms: f64) -> Vec<u8> {
     {
         let doc = app.doc.as_ref().unwrap().clone();
         let mut d = doc.borrow_mut();
-        let start = d.tree.active_animations[&node][0].start_time_ms;
+        let start = d.tree.animations.active_animations[&node][0].start_time_ms;
         rinch_dom::animation::tick_animations(&mut d.tree, start + ms);
     }
     app.scene_dirty = true;
@@ -124,7 +124,10 @@ fn an_animated_striped_progress_bar_moves_its_stripes() {
     {
         let doc = app.doc.as_ref().unwrap();
         let d = doc.borrow();
-        assert_eq!(d.tree.active_animations.get(&bar).map(Vec::len), Some(1));
+        assert_eq!(
+            d.tree.animations.active_animations.get(&bar).map(Vec::len),
+            Some(1)
+        );
     }
 
     let first = frame_at(&mut app, bar, 0.0);

@@ -6,7 +6,7 @@ Moved verbatim from `CLAUDE.md` on 2026-10-22 (the index there points here). New
 
 ### Image Support
 
-Images render on **both** desktop backends — GPU (Vello, an image-brush `scene.fill`) and software (tiny-skia, `draw_pixmap`) — via `<img>` elements and `background-image: url(...)` CSS. Remote/file images load asynchronously on background threads; `data:` URIs (e.g. base64 PNG) are decoded synchronously and inserted straight into the cache, for `<img>` (`request_image_load_for_node`) and `background-image` (`request_background_image_loads`) alike, never offered to a loader (`decode_data_url_in_place`, #2100). **On wasm32** (rinch-dom painted into an embed's canvas, or a WASI guest — not rinch-web, where the browser loads `<img>`) `request_image_load` only **queues** the load (`QUEUED_LOADS`), because it is reached inside the document's borrow (`NodeHandle::set_attribute`, `resolve_layout`) and a loader is app code that may write a signal whose effect writes the DOM (`RefCell already borrowed`, review of #2107). The host runs the queue with no document borrowed, `image_cache::run_queued_loads()`: loader (under `untracked_handler`) and decode on the UI thread, the answer pushed onto the same `PENDING_IMAGES` queue a native load thread uses, so the drain, the dirty flags, `reload_image` and its retries are shared code. `RinchContext::new` runs it after the mount and `update` before its layout and again after it (a background is requested by the cascade inside layout), laying out once more when anything ran, so a scheme answer lands in the frame that asked. `has_pending` counts the queued loads the document waits for (since #2757 a load may be another document's, shared), so a load requested from an event handler opens the frame gate. A host driving a `RinchDocument` itself on wasm32 must call `run_queued_loads` (a no-op on native). Before #2100 it was a no-op there: no scheme loader was asked and no background loaded. No `http(s)` on wasm32 (the default loader reads files) and no async decode: the cost is the frame's. Pins: `crates/rinch-dom/tests/background_data_url_2100_tests.rs` (native), `crates/rinch/tests/embed_web_images_2100.rs` (wasm, `--features embed`).
+Images render on **both** desktop backends — GPU (Vello, an image-brush `scene.fill`) and software (tiny-skia, `draw_pixmap`) — via `<img>` elements and `background-image: url(...)` CSS. Remote/file images load asynchronously on background threads; `data:` URIs (e.g. base64 PNG) are decoded synchronously and inserted straight into the cache, for `<img>` (`request_image_load_for_node`) and `background-image` (`request_background_image_loads`) alike, never offered to a loader (`decode_data_url_in_place`, #2100). **On wasm32** (rinch-dom painted into an embed's canvas, or a WASI guest — not rinch-web, where the browser loads `<img>`) `request_image_load` only **queues** the load (`QUEUED_LOADS`), because it is reached inside the document's borrow (`NodeHandle::set_attribute`, `resolve_layout`) and a loader is app code that may write a signal whose effect writes the DOM (`RefCell already borrowed`, review of #2107). The host runs the queue with no document borrowed, `image_cache::run_queued_loads()`: loader (under `untracked_handler`) and decode on the UI thread, the answer pushed onto the same `PENDING_IMAGES` queue a native load thread uses, so the drain, the dirty flags, `reload_image` and its retries are shared code. `RinchContext::new` runs it after the mount and `update` before its layout and again after it (a background is requested by the cascade inside layout), laying out once more when anything ran, so a scheme answer lands in the frame that asked. `has_pending` counts the queued loads the document waits for (since #2757 a load may be another document's, shared), so a load requested from an event handler opens the frame gate. A host driving a `RinchDocument` itself on wasm32 must call `run_queued_loads` (a no-op on native). Before #2100 it was a no-op there: no scheme loader was asked and no background loaded. No `http(s)` on wasm32 (the default loader reads files) and no async decode: the cost is the frame's. Pins: `crates/rinch-dom/tests/it/paint_and_effects/background_data_url_2100_tests.rs` (native), `crates/rinch/tests/it/embed_web_images_2100.rs` (wasm, `--features embed`).
 
 **Architecture:**
 ```
@@ -17,7 +17,7 @@ rinch:       NetworkImageLoader (rinch-http, gated behind image-network feature)
 
 **Key files:**
 - `crates/rinch-core/src/image.rs` — `ImageLoader` trait, `ImageLoadResult` enum
-- `crates/rinch-dom/src/image_cache.rs` — `ImageCache`, `DecodedImage`, `FileImageLoader`, async load
+- `crates/rinch-dom/src/image_cache/` — `ImageCache` (`cache.rs`), `DecodedImage` (`mod.rs`), `FileImageLoader` and the decoders (`decode.rs`), the shared store (`shared_store.rs`), async load and purge (`loads.rs`), reloads and `LIVE_DOCUMENTS` (`reloads.rs`), letting go of unused pictures (`retention.rs`)
 - `crates/rinch-dom/src/paint/image.rs` — `paint_image()` with object-fit support: all five of `fill`/`contain`/`cover`/`none`/`scale-down` (`ObjectFitValue`, `computed_style/values.rs`)
 - `crates/rinch/src/image_loader.rs` — `NetworkImageLoader` (feature-gated)
 
@@ -29,12 +29,12 @@ rinch:       NetworkImageLoader (rinch-http, gated behind image-network feature)
 5. `drain_pending_images()` at the start of layout picks up decoded images, updates Taffy intrinsic dims
 6. `paint_image()` renders via `Painter::draw_image` with proper affine transforms. Vello samples an image at each pixel's centre, as tiny-skia does (#1027), so `VelloPainter::draw_image` and `fill_repeating` draw it with its own transform. (Vello 0.7 sampled from the pixel's top-left **corner** — an image at a whole-pixel origin came out averaged with its neighbours — and rinch moved the image half a device pixel up-left, `vello_painter::centre_sampling`, to compensate; Vello 0.9 moved the sample to the centre, so the shift was dropped for images with the Vello 0.11 upgrade, #1955. Gradients still take it: Vello evaluates them at the corner.) Pins: `vello_painter::sampling_tests` (a CPU model of the shader arm) and the `#[ignore]`d `compositor::gpu_alpha_tests::gpu_alpha_vello_draw_image_*` (real GPU)
 7. **`image-rendering`** (#2098): `ComputedStyle::image_rendering` (inherited; Stylo's servo build parses `auto`, `crisp-edges`/`-moz-crisp-edges`, `pixelated`, not `smooth`) becomes `painter::ImageSampling` on `PaintImage::sampling`, handed through `image::paint_image` by the `<img>` paint and by `background::paint_layer` (backgrounds and url masks). `Nearest` is Vello `ImageQuality::Low` (`vello_painter::image_brush`; `Auto` keeps the brush's default `Medium`, the old brush exactly) and makes a repeating pattern's `RepeatTile::smooth` false. Both keywords are nearest up and down, as Chrome 156 draws them (the spec lets `pixelated` downscale smoothly). **tiny-skia's `draw_image` was already nearest under `auto`** (`PixmapPaint::default()`), unlike Chrome's smooth `auto`. That is unchanged, so in software the keywords change only patterns sampled at a fractional phase. Sampling is a brush or pattern parameter, not image content: Vello's atlas (keyed by blob) needs no key for it, and a rasterised background tile is the same pixels either way (its cache key mixes in `Nearest` only so the two stay apart if `Auto` ever filters; an `auto` layer's key is unchanged). Not read by: `RenderSurface`/`<video>` frames (`paint_frame_data`, `draw_gpu_image`, the split-surface compositor) or `<canvas>`. Rinch paints no SVG `<image>`. Pins: `image_rendering_mask_2098_2099_tests`, `gpu_image_rendering_mask_2098`.
-7a. **Minified pictures** (#2456, #2534): `image::paint_image_pixels` hands a decoded raster picture (`decoded` is `Some`, `ImageSampling::Auto`) to `image_minify::minified` with the image-to-device transform. It draws as Chrome 157 does (its image decode cache, cc's `MipMapUtil`, over Skia; its software and GPU rasters give identical bytes). `mip_level(w, h, transform)` is the deepest level whose `level_size` (each side `ceil(side / 2^L)`, at least 1) is still no smaller than the drawn size (`side * column length`, less 1e-6) on **both** axes, so the less reduced axis picks it and exactly 1/2 of an even side is level 1. A level above 0 gets a copy of that size made by `mip_downscale`, which fills it as Skia scales a picture: premultiplied (`SkMulDiv255Round`; an opaque picture skips this and the unpremultiply), Skia's own `SkMipmap` level `floor(log2(1/s))` for `s` the larger of the two scales to the copy size (halving level by level with each side rounded **down**, each output the sum of its 2x2 sources **shifted right by 2 (truncated)**, an odd side filtered 1-2-1 with one more shift, a side of 1 kept), then resampled bilinearly (pixel-centre taps, edges clamped, rounded) to the copy size when the halvings did not land on it exactly; then unpremultiplied into a `DecodedImage`. When every side halves exactly (a 600px side at 1/2, 1/4, 1/8) the bilinear step is skipped. A 599x597 picture drawn at 299x298 is level 1, 300x299, resampled straight from the picture (`s` = 0.5008, no halving), which is how Chrome keeps a 1px line at 123 in one column rather than spreading it. The painter draws the copy the rest of the way (`img_transform * scale(iw / w, ih / h)`) with `ImageSampling::Smooth`, bilinear on both painters (tiny-skia's `FilterQuality::Bilinear`). A level-0 draw scaled below `MINIFY_BELOW` (1.0, less 1e-6) on some axis (`image_minify::smooth`) is drawn from the image itself with `Smooth`, as Chrome samples level 0; the software painter's `Auto` stays nearest only at 1x and above, and `copy_opaque_image` (nearest) is never taken for a `Smooth` draw. Measured against Chrome's screenshots (`rinch/tests/image_filter_2534.rs`, mean/max per channel, software and Vello within 0.01): 0.00/0 at 1/2 and 1/8, 0.14/1 at 1/3, 1.09/23 at 0.37, 1.16/18 at 0.6x0.3, 0.73/17 at 0.9x0.2, 0.62/11 at 1x0.3, 1.36/26 at 0.76x, and for odd sides (599x597 drawn at 299x298, 250x249, 200x199, 180x179; 599x401 at 150x100) 1.25/20, 1.16/19, 0.81/14, 1.40/22, 0.63/10. What remains is bilinear phase. History: #2456's first design box-filtered to the drawn scale rounded up to a quarter octave and drew it the rest of the way (9.92/99 at 1/3, 16.98/196 at 0.6x0.3: softer than Chrome, #2534). #2534's first version halved odd sides down with 1-2-1 to `floor`-sized levels, which is right only when every side halves exactly: 13.1-13.5 mean at the odd cases (#2629 review). A 0.75 cutoff left 0.75x-1x nearest on software (11.55/191 at 0.76x). A box filter to the drawn size (6.4/90 at 1/3), Mitchell (7.1/71) and Lanczos-3 (6.7/77), fitted offline, were no better: Chrome does not resample static pictures with a cubic. Per-axis levels were 8.6 at 0.6x0.3; Chrome picks one level for both. Why minify at all: the software painter samples an `<img>` nearest (#2110) and Vello bilinearly with no mipmaps, so a 1px line between two samples was dropped (software at 0.6x lost 8 of 20 lines; Vello at 0.4x 4 of 20). A zoom across an octave makes one copy (a `scale(0.30 → 0.49)` transition: 1). The copies sit in a thread-local cache modelled on the SVG rasters' (keyed `(DecodedImage::id, w, h)`, `MINIFY_BUDGET_BYTES` 64 MB at 8 B/px, LRU never evicting one drawn this frame, `MINIFY_IDLE_FRAMES` 60, `begin_frame` beside `svg_image::begin_frame` in `paint_document`); each copy is a `DecodedImage`, so it keeps its own premultiplied form and its own Vello blob (one atlas image while cached). A frame filters at most `MAX_MINIFY_WORK_PER_FRAME` (16M) source pixels into new copies; past that the full image is drawn that frame and `image_minify::refusals()` moves. An image over the whole budget by itself (#2747) was refused on every frame, so `has_deferred_minify` never cleared and the app repainted forever, unfiltered; its copy is now made across frames by `advance_job` (a `Job` per copy key in the cache, holding only the levels it made, the source rows read from the image each call): each frame makes as many rows of the level in progress as the budget left affords, at least one when the frame has made nothing else, so it always progresses even at a budget of 0. The passes are `mip_downscale`'s own: each halving a band of rows through `halve` (2 source rows a row, plus the third of a 1-2-1 across an odd height), the straight source premultiplied band by band (`premultiply_rgba`, opaque bands left alone), or, when no halving does that (level 1 of an odd side), a premultiply pass of its own, which keeps nothing while the rows are opaque (the source is borrowed at the end, as `mip_downscale` borrows it; a 4097² opaque picture used to hold a 67 MB copy) and, at the first translucent band, copies the opaque rows before it and premultiplies from there; then `finish` (bilinear and unpremultiply) in the frame the last row is made. The result is byte for byte `mip_downscale`'s. A job shares the frame's budget with every other copy: it is forced a row only on a frame that has made nothing else. Job buffers are not charged to `MINIFY_BUDGET_BYTES`; they hold no more than the one-shot path allocates. A job not drawn for `JOB_IDLE_FRAMES` (4) painted frames is dropped. A 4200x4200 image at 100px takes two frames. Pins: `image_minify`'s `a_picture_over_the_whole_budget_is_made_across_frames` (byte identity, odd sides, translucent, a budget of 0), `a_job_makes_no_row_on_a_frame_another_image_spent`, `an_opaque_source_is_borrowed_not_copied` and `an_abandoned_job_is_let_go`, and `rinch-dom/tests/image_minify_2747_tests.rs` (4200x4200 in a 100px `<img>`: idle within 4 frames, drawn as the level is). The `<img>` arm and the element's `paint_background` call compare it around their draw (`paint::defer_if_refused`) and push the node onto `NodeTree::minify_deferred` (a `RefCell`: paint holds the tree shared); `NodeTree::drain_deferred_minify` marks those nodes paint-dirty, called by `App::resolve_and_repaint` before `take_dirty_nodes` and by `resolve_layout` beside `drain_pending_images` (for hosts that call only that); `has_deferred_minify` is folded into `App::has_dirty_nodes`/`has_pending_layout` and the resolve short-circuit, so an idle screen still gets the frame. So three 3000x2000 pictures at 0.1x are filtered over two frames, not left aliased until an unrelated repaint. `background::pattern_source` does not keep a tile rasterised while `refusals()` moved: before, the unfiltered tile stayed in `background_tiles` for good. Not minified: SVG files (rasterised at the drawn size already), live frames (`paint_image_data`/`paint_frame_data`: no `decoded`), `pixelated`/`crisp-edges`. A repeating `url()` tile (`background::pattern_source`, both builds) samples the mipmap level in place of the image when its tile scale has one (#1753); the tile is already sampled bilinearly under `auto`. No Vello fork change: the copy is made on the CPU for both painters. Pins: `rinch/tests/image_filter_2534.rs` (error against Chrome's screenshots in 13 cases, odd sides and one-axis draws included, software, and Vello `--ignored`), `image_minify`'s `idle_copies_are_let_go`, `rinch-dom/tests/image_minify_2456_tests.rs` (per-line darkness against Chrome's, ink conserved and each line within 16 of Chrome's at 0.6x, pixelated stays nearest, one copy per level, the same image resized within and across levels, a picture over budget filtered on the next frame, a tile drawn over budget not cached), `image_minify`'s `the_work_budget_is_per_frame`, `rinch/tests/gpu_image_minify_2456.rs`, and `image_minify`'s unit tests.
-8. **Where an `<img>` draws its picture** (#2311): in its **content box**, as a browser draws a replaced element's content. The `<img>` arm of `paint_node_unmasked` fits the picture (`object-fit`, centred: `object-position` is not read, so its initial `50% 50%` is what both painters draw) into the border box less the border and padding layout resolved (`paint::content_box_insets_in`, Taffy's `padding`/`border`, so a percentage padding counts; review of #2311), so the padding shows the element's background and the border is drawn around the picture. A `border-radius` rounds the background and the border (`border_radii`, as on any box) and clips the picture to the content edge's curve (`BorderRadii::inner`), as `RenderSurface` frames and host textures already were (#1768, #2082). Before, the picture was fitted into the border box, covered the padding (the border was drawn over it), and the arm passed `BorderRadii::ZERO`, so a rounded `<img>` was square. The #2309 placeholder is drawn in the same content box under the same curved clip, so a rounded `<img>` whose load failed keeps its silver ring inside the curve. **Its box decorations are drawn as any box's (#2335)**, in the element arm's order: the outer `box-shadow`, every background layer (`background::paint_background`, so a gradient or url `background-image` too), the inset shadow, the picture, the border, then the `outline`. Before, the arm drew only a colour background, so an `<img>` had no shadow, outline or background image on either painter. Damage needed nothing: an `<img>`'s ink outsets are any element's (`own_ink_outsets`). Pinned in `rinch-dom/tests/paint_decorations_2396_tests.rs` and `rinch/tests/gpu_paint_decorations_2396.rs` (Chrome's pixels; the damage of a shadow and outline added and removed). The content box's pins: `rinch-dom/tests/img_content_box_2311_tests.rs` and `rinch/tests/gpu_img_content_box_2311.rs`, both against Chrome 156's pixels (uneven padding, a border, `fill`/`contain`/`cover`/`none`, a 20px radius).
+7a. **Minified pictures** (#2456, #2534): `image::paint_image_pixels` hands a decoded raster picture (`decoded` is `Some`, `ImageSampling::Auto`) to `image_minify::minified` with the image-to-device transform. It draws as Chrome 157 does (its image decode cache, cc's `MipMapUtil`, over Skia; its software and GPU rasters give identical bytes). `mip_level(w, h, transform)` is the deepest level whose `level_size` (each side `ceil(side / 2^L)`, at least 1) is still no smaller than the drawn size (`side * column length`, less 1e-6) on **both** axes, so the less reduced axis picks it and exactly 1/2 of an even side is level 1. A level above 0 gets a copy of that size made by `mip_downscale`, which fills it as Skia scales a picture: premultiplied (`SkMulDiv255Round`; an opaque picture skips this and the unpremultiply), Skia's own `SkMipmap` level `floor(log2(1/s))` for `s` the larger of the two scales to the copy size (halving level by level with each side rounded **down**, each output the sum of its 2x2 sources **shifted right by 2 (truncated)**, an odd side filtered 1-2-1 with one more shift, a side of 1 kept), then resampled bilinearly (pixel-centre taps, edges clamped, rounded) to the copy size when the halvings did not land on it exactly; then unpremultiplied into a `DecodedImage`. When every side halves exactly (a 600px side at 1/2, 1/4, 1/8) the bilinear step is skipped. A 599x597 picture drawn at 299x298 is level 1, 300x299, resampled straight from the picture (`s` = 0.5008, no halving), which is how Chrome keeps a 1px line at 123 in one column rather than spreading it. The painter draws the copy the rest of the way (`img_transform * scale(iw / w, ih / h)`) with `ImageSampling::Smooth`, bilinear on both painters (tiny-skia's `FilterQuality::Bilinear`). A level-0 draw scaled below `MINIFY_BELOW` (1.0, less 1e-6) on some axis (`image_minify::smooth`) is drawn from the image itself with `Smooth`, as Chrome samples level 0; the software painter's `Auto` stays nearest only at 1x and above, and `copy_opaque_image` (nearest) is never taken for a `Smooth` draw. Measured against Chrome's screenshots (`rinch/tests/it/image_filter_2534.rs`, mean/max per channel, software and Vello within 0.01): 0.00/0 at 1/2 and 1/8, 0.14/1 at 1/3, 1.09/23 at 0.37, 1.16/18 at 0.6x0.3, 0.73/17 at 0.9x0.2, 0.62/11 at 1x0.3, 1.36/26 at 0.76x, and for odd sides (599x597 drawn at 299x298, 250x249, 200x199, 180x179; 599x401 at 150x100) 1.25/20, 1.16/19, 0.81/14, 1.40/22, 0.63/10. What remains is bilinear phase. History: #2456's first design box-filtered to the drawn scale rounded up to a quarter octave and drew it the rest of the way (9.92/99 at 1/3, 16.98/196 at 0.6x0.3: softer than Chrome, #2534). #2534's first version halved odd sides down with 1-2-1 to `floor`-sized levels, which is right only when every side halves exactly: 13.1-13.5 mean at the odd cases (#2629 review). A 0.75 cutoff left 0.75x-1x nearest on software (11.55/191 at 0.76x). A box filter to the drawn size (6.4/90 at 1/3), Mitchell (7.1/71) and Lanczos-3 (6.7/77), fitted offline, were no better: Chrome does not resample static pictures with a cubic. Per-axis levels were 8.6 at 0.6x0.3; Chrome picks one level for both. Why minify at all: the software painter samples an `<img>` nearest (#2110) and Vello bilinearly with no mipmaps, so a 1px line between two samples was dropped (software at 0.6x lost 8 of 20 lines; Vello at 0.4x 4 of 20). A zoom across an octave makes one copy (a `scale(0.30 → 0.49)` transition: 1). The copies sit in a thread-local cache modelled on the SVG rasters' (keyed `(DecodedImage::id, w, h)`, `MINIFY_BUDGET_BYTES` 64 MB at 8 B/px, LRU never evicting one drawn this frame, `MINIFY_IDLE_FRAMES` 60, `begin_frame` beside `svg_image::begin_frame` in `paint_document`); each copy is a `DecodedImage`, so it keeps its own premultiplied form and its own Vello blob (one atlas image while cached). A frame filters at most `MAX_MINIFY_WORK_PER_FRAME` (16M) source pixels into new copies; past that the full image is drawn that frame and `image_minify::refusals()` moves. An image over the whole budget by itself (#2747) was refused on every frame, so `has_deferred_minify` never cleared and the app repainted forever, unfiltered; its copy is now made across frames by `advance_job` (a `Job` per copy key in the cache, holding only the levels it made, the source rows read from the image each call): each frame makes as many rows of the level in progress as the budget left affords, at least one when the frame has made nothing else, so it always progresses even at a budget of 0. The passes are `mip_downscale`'s own: each halving a band of rows through `halve` (2 source rows a row, plus the third of a 1-2-1 across an odd height), the straight source premultiplied band by band (`premultiply_rgba`, opaque bands left alone), or, when no halving does that (level 1 of an odd side), a premultiply pass of its own, which keeps nothing while the rows are opaque (the source is borrowed at the end, as `mip_downscale` borrows it; a 4097² opaque picture used to hold a 67 MB copy) and, at the first translucent band, copies the opaque rows before it and premultiplies from there; then `finish` (bilinear and unpremultiply) in the frame the last row is made. The result is byte for byte `mip_downscale`'s. A job shares the frame's budget with every other copy: it is forced a row only on a frame that has made nothing else. Job buffers are not charged to `MINIFY_BUDGET_BYTES`; they hold no more than the one-shot path allocates. A job not drawn for `JOB_IDLE_FRAMES` (4) painted frames is dropped. A 4200x4200 image at 100px takes two frames. Pins: `image_minify`'s `a_picture_over_the_whole_budget_is_made_across_frames` (byte identity, odd sides, translucent, a budget of 0), `a_job_makes_no_row_on_a_frame_another_image_spent`, `an_opaque_source_is_borrowed_not_copied` and `an_abandoned_job_is_let_go`, and `rinch-dom/tests/it/images_and_svg/image_minify_2747_tests.rs` (4200x4200 in a 100px `<img>`: idle within 4 frames, drawn as the level is). The `<img>` arm and the element's `paint_background` call compare it around their draw (`paint::defer_if_refused`) and push the node onto `PaintDamage::minify_deferred` (a `RefCell`: paint holds the tree shared); `NodeTree::drain_deferred_minify` marks those nodes paint-dirty, called by `App::resolve_and_repaint` before `take_dirty_nodes` and by `resolve_layout` beside `drain_pending_images` (for hosts that call only that); `has_deferred_minify` is folded into `App::has_dirty_nodes`/`has_pending_layout` and the resolve short-circuit, so an idle screen still gets the frame. So three 3000x2000 pictures at 0.1x are filtered over two frames, not left aliased until an unrelated repaint. `background::pattern_source` does not keep a tile rasterised while `refusals()` moved: before, the unfiltered tile stayed in `background_tiles` for good. Not minified: SVG files (rasterised at the drawn size already), live frames (`paint_image_data`/`paint_frame_data`: no `decoded`), `pixelated`/`crisp-edges`. A repeating `url()` tile (`background::pattern_source`, both builds) samples the mipmap level in place of the image when its tile scale has one (#1753); the tile is already sampled bilinearly under `auto`. No Vello fork change: the copy is made on the CPU for both painters. Pins: `rinch/tests/it/image_filter_2534.rs` (error against Chrome's screenshots in 13 cases, odd sides and one-axis draws included, software, and Vello `--ignored`), `image_minify`'s `idle_copies_are_let_go`, `rinch-dom/tests/it/images_and_svg/image_minify_2456_tests.rs` (per-line darkness against Chrome's, ink conserved and each line within 16 of Chrome's at 0.6x, pixelated stays nearest, one copy per level, the same image resized within and across levels, a picture over budget filtered on the next frame, a tile drawn over budget not cached), `image_minify`'s `the_work_budget_is_per_frame`, `rinch/tests/it/gpu_image_minify_2456.rs`, and `image_minify`'s unit tests.
+8. **Where an `<img>` draws its picture** (#2311): in its **content box**, as a browser draws a replaced element's content. The `<img>` arm of `paint_node_unmasked` fits the picture (`object-fit`, centred: `object-position` is not read, so its initial `50% 50%` is what both painters draw) into the border box less the border and padding layout resolved (`paint::content_box_insets_in`, Taffy's `padding`/`border`, so a percentage padding counts; review of #2311), so the padding shows the element's background and the border is drawn around the picture. A `border-radius` rounds the background and the border (`border_radii`, as on any box) and clips the picture to the content edge's curve (`BorderRadii::inner`), as `RenderSurface` frames and host textures already were (#1768, #2082). Before, the picture was fitted into the border box, covered the padding (the border was drawn over it), and the arm passed `BorderRadii::ZERO`, so a rounded `<img>` was square. The #2309 placeholder is drawn in the same content box under the same curved clip, so a rounded `<img>` whose load failed keeps its silver ring inside the curve. **Its box decorations are drawn as any box's (#2335)**, in the element arm's order: the outer `box-shadow`, every background layer (`background::paint_background`, so a gradient or url `background-image` too), the inset shadow, the picture, the border, then the `outline`. Before, the arm drew only a colour background, so an `<img>` had no shadow, outline or background image on either painter. Damage needed nothing: an `<img>`'s ink outsets are any element's (`own_ink_outsets`). Pinned in `rinch-dom/tests/it/paint_decorations_2396_tests.rs` and `rinch/tests/it/gpu_paint_decorations_2396.rs` (Chrome's pixels; the damage of a shadow and outline added and removed). The content box's pins: `rinch-dom/tests/it/images_and_svg/img_content_box_2311_tests.rs` and `rinch/tests/it/gpu_img_content_box_2311.rs`, both against Chrome 156's pixels (uneven padding, a border, `fill`/`contain`/`cover`/`none`, a 20px radius).
 
 **The `error` event of an `<img>`** (#2202, #2203; rsx `onerror`, the
 `data-onerror` attribute). rinch-dom queues each `<img>` whose picture failed
-in `NodeTree::pending_img_errors` (one entry per element per drain, pruned
+in `PendingImages::pending_img_errors` (one entry per element per drain, pruned
 when a node is freed): `drain_pending_images` queues every `<img>` naming a
 newly failed source, and `request_image_load_for_node` queues one whose `src`
 names a source already `Failed` (another element's earlier load, or a
@@ -61,8 +61,8 @@ element with nothing to show. The queue's dedup (an unknown `register_rgba`
 name reaches it twice in a frame) and the drain's `shows_failure` filter (a
 `src` rewritten to a good picture before the drain) are pinned there too.
 Pins: `rinch/src/app/img_error_2202_tests.rs`,
-`rinch-web/tests/img_onerror_2202.rs`, and the components' markup in
-`rinch-components/tests/media_props_2202.rs`.
+`rinch-web/tests/it/document/img_onerror_2202.rs`, and the components' markup in
+`rinch-components/tests/it/media_props_2202.rs`.
 
 **Placeholders for an `<img>` with no picture** (#2309, Joe's rules;
 `crates/rinch-dom/src/img_placeholder.rs`, painted by
@@ -100,13 +100,13 @@ declared height, else its lines' at that width, never under
 icon, so a mail cell's `line-height: 0`, `line-height: 10px` or
 `font-size: 0` leaves a 16px box; its text is laid out from the top and
 clipped, so at `line-height: 0` only the glyphs' lower half shows, Chrome's
-rows 0..8 — `tests/img_placeholder_mail_2313_tests.rs`; an empty or invalid
+rows 0..8 — `tests/it/images_and_svg/img_placeholder_mail_2313_tests.rs`; an empty or invalid
 `height` attribute maps nothing, as HTML says, so `width=40 height=""` in a
 `font-size: 0` cell is a 40x16 box with no visible text, Chrome's too); `ifc::atomic_inline_baseline`
 returns its last line's baseline. So `width=600 alt=Banner style="width:
 100%; height: auto"` in a 150px column is 150 by one line, and a long alt
 text in an 80px column 80 wide, wrapped, on a line of its own after text
-(all Chrome 156's sizes). Its text is `NodeContext::Image::alt`
+(all Chrome 156's sizes). Its text is `ImageMeasure::alt`
 (`AltText`): shaped once on one line in `build_parley_layout`, with its min-
 and max-content widths and line metrics, keyed by the text, every
 typography input and `NodeTree::font_generation`; measure and paint only
@@ -144,16 +144,16 @@ dropped from its Taffy style (`img_placeholder::ignores_size`, read by
 `taffy_style_from_computed`; `Node::img_size_ignored` records what the style
 was last given, so `sync_img_placeholder` rebuilds it when a failure or a
 picture arrives), as Chrome shows a failed 16x16 `alt="Facebook"` icon. The web backend
-is the browser's `<img>`. Pins: `rinch-dom/tests/img_placeholder_2309_tests.rs`
+is the browser's `<img>`. Pins: `rinch-dom/tests/it/img_placeholder_2309_tests.rs`
 (software, 1x and 2x, a partial repaint after a `src` arrives, the review of
 #2313's thresholds, one-dimension and wrapping cases) and
-`rinch/tests/gpu_img_placeholder_2309.rs`.
+`rinch/tests/it/gpu_img_placeholder_2309.rs`.
 
-**Decoded pixels** (#2740). `ImageLoadResult::Decoded { width, height, rgba: Arc<[u8]> }` is a loader's answer that skips the decode: `load_and_decode` hands it to `image_cache::decoded_rgba_image`, which runs `rinch_core::image::check_rgba` (width and height not 0, `w * h * 4` in `u64` within `MAX_DECODED_IMAGE_BYTES`, checked before the length so an oversized claim is refused for what it claims, then the length exact) and wraps the `Arc` in `DecodedImage::new_shared`. The answer then goes through `queue_answer`/`drain_pending` like any decode. **Straight alpha** is the only public form, the form `DecodedImage::data` has always held; the software painter's `premultiplied()` makes its one copy only for a picture with a non-opaque pixel. **No copies:** `DecodedImage::data` is an `ImagePixels` (`Arc<dyn AsRef<[u8]> + Send + Sync>`, `Deref<Target = [u8]>`), so a `Vec` from rinch's own decoder is wrapped without a copy and an app's `Arc<[u8]>` is kept as the same allocation; `DecodedImage::blob` gives Vello `peniko::Blob::new` over that same `Arc` (before #2740 it cloned the `Vec` into the blob: one copy per GPU-painted image, now none). **The limit** is the encoded path's: `decode_raster` spells the `image` crate's default `Limits` with `max_alloc = MAX_DECODED_IMAGE_BYTES` (512 MiB, the crate's own default, so encoded behaviour is unchanged) and `load_from_memory`'s format guess; there is no dimension limit on either path. **The registry:** `register_rgba(name, w, h, rgba)` checks, stores under `name` in `rinch-core`'s `RGBA_IMAGES` (`RwLock<HashMap>`, process-wide like the scheme loaders, so any thread may register), and calls `reload_image(rgba_src(name))`; `image_scheme_loader` falls back to the built-in `RGBA_LOADER` for the `rinch-image` scheme (`RGBA_SCHEME`) when no app loader took it over, and that loader answers `Decoded` with a clone of the `Arc`. An update is an ordinary reload (the old picture stays until the new one lands, reloads coalesce). **A first request is resolved in place** (#2857): `image_cache::resolve_registered(src, doc_loader)` asks `rinch_core::image::registered_rgba_answer(src)`, which answers only for a `rinch-image` source when no app loader took the scheme over, and runs `RGBA_LOADER` on the calling thread (no app code, so it is safe inside the document's borrow, on wasm32 too). The answer goes through the shared store as a load's would (#2757: a live picture another document holds under the name is that one; one made here is kept as `Ready`; a load of the name in flight, a reload, keeps its slot), and `ImageCache::take_resolved` puts it in the cache, a failure recorded `Failed` and pushed to `newly_failed` so the next drain (which comes before this frame's layout for an `<img>` written by an effect) gives the `<img>` its placeholder. `request_image_load_for_node` (an `<img src>`) and `request_background_image_loads` (a `background-image` the cascade produced, after this layout's drain) call it before `take_shared`, so an element moved from one registered name to another draws the new picture in the frame that applies the change; before, the name went through `request_image_load` and the load thread like a file, and that frame painted no picture (one frame per change, measured in deskrinch's wallpaper). A reload of a name (`register_rgba` again, `unregister_rgba`) is unchanged: `begin_reload` and the load thread, the old picture kept until the answer lands. Pins: `rinch-dom/tests/registered_rgba_same_frame_2857_tests.rs` (a background and an `<img>` moved between registered names, an unknown name failing in the frame, an app's own scheme loader still asked on its thread, two documents on one thread each drawing their own in the frame and holding one decoded picture), `rinch/tests/gpu_registered_rgba_same_frame_2857.rs` (Vello, `--ignored`, in `test-gpu`). **The GPU uploads one image per source name, not per buffer**: Vello keys its image atlas by `peniko::Blob::id`, and `DecodedImage::blob` makes one blob per `DecodedImage`, which is one per source and loader (shared between documents by the store); two names over one `Arc` are two `DecodedImage`s, so two uploads of the same pixels. An app that wants several elements to share a picture shares the name. **rinch-web** has no load thread: `set_img_src` queues an unremembered source to a microtask (`resolve_pending`), which runs before the browser can render, so no frame falls between; what remains is the browser decoding the `data:` URL `rgba_data_url` made, which is the browser's. **Unregistering** calls `reload_image` too, and the registry then answers `Failed`; a failure for a source that shows a picture normally keeps the picture (`drain_pending`), but `rinch_core::image::is_unregistered_rgba(src)` (built-in scheme, not taken over, name absent now) makes `drain_pending` record it `Failed` and push it to `newly_failed`, so `drain_pending_images` runs `sync_img_placeholder` (whose `stale` arm drops the natural size) and, for such a source only, marks its `background-image`/`mask-image` users paint-dirty (any other failure had no picture to remove, so that scan is skipped there and no perf baseline moves). A name registered again before the failure lands marks the reload in flight, so the failure is discarded and the new pixels loaded. **rinch-web:** `images::ask` turns `Decoded` into a PNG `data:` URL through a canvas (`rgba_data_url`: `ImageData` + `putImageData` + `toDataURL`, synchronous; the canvas premultiplies, so a colour under a tiny alpha may round), remembered as not owned (nothing to revoke); `reload` for an unregistered `rinch-image` source removes every named element's browser `src` (alt text or nothing) instead of keeping the old picture. Pins: `rinch-core` `image::tests` (`check_rgba`, the registry, `Arc::ptr_eq`), `rinch-dom/tests/decoded_rgba_2740_tests.rs` (software pixels incl. a half-alpha texel, the cache holding the app's pointer, a loader's `Decoded`, a wrong length failing, the limit, an update from another thread repainting and relaying out, unregistering drawing no picture and repainting a background, a late registration), `rinch/tests/gpu_decoded_rgba_2740.rs` (Vello, `--ignored`), `rinch-web/tests/image_sources.rs` `registered_rgba_pixels_show_and_unregistering_takes_them_away` (browser pixels through a canvas).
+**Decoded pixels** (#2740). `ImageLoadResult::Decoded { width, height, rgba: Arc<[u8]> }` is a loader's answer that skips the decode: `load_and_decode` hands it to `image_cache::decoded_rgba_image`, which runs `rinch_core::image::check_rgba` (width and height not 0, `w * h * 4` in `u64` within `MAX_DECODED_IMAGE_BYTES`, checked before the length so an oversized claim is refused for what it claims, then the length exact) and wraps the `Arc` in `DecodedImage::new_shared`. The answer then goes through `queue_answer`/`drain_pending` like any decode. **Straight alpha** is the only public form, the form `DecodedImage::data` has always held; the software painter's `premultiplied()` makes its one copy only for a picture with a non-opaque pixel. **No copies:** `DecodedImage::data` is an `ImagePixels` (`Arc<dyn AsRef<[u8]> + Send + Sync>`, `Deref<Target = [u8]>`), so a `Vec` from rinch's own decoder is wrapped without a copy and an app's `Arc<[u8]>` is kept as the same allocation; `DecodedImage::blob` gives Vello `peniko::Blob::new` over that same `Arc` (before #2740 it cloned the `Vec` into the blob: one copy per GPU-painted image, now none). **The limit** is the encoded path's: `decode_raster` spells the `image` crate's default `Limits` with `max_alloc = MAX_DECODED_IMAGE_BYTES` (512 MiB, the crate's own default, so encoded behaviour is unchanged) and `load_from_memory`'s format guess; there is no dimension limit on either path. **The registry:** `register_rgba(name, w, h, rgba)` checks, stores under `name` in `rinch-core`'s `RGBA_IMAGES` (`RwLock<HashMap>`, process-wide like the scheme loaders, so any thread may register), and calls `reload_image(rgba_src(name))`; `image_scheme_loader` falls back to the built-in `RGBA_LOADER` for the `rinch-image` scheme (`RGBA_SCHEME`) when no app loader took it over, and that loader answers `Decoded` with a clone of the `Arc`. An update is an ordinary reload (the old picture stays until the new one lands, reloads coalesce). **A first request is resolved in place** (#2857): `image_cache::resolve_registered(src, doc_loader)` asks `rinch_core::image::registered_rgba_answer(src)`, which answers only for a `rinch-image` source when no app loader took the scheme over, and runs `RGBA_LOADER` on the calling thread (no app code, so it is safe inside the document's borrow, on wasm32 too). The answer goes through the shared store as a load's would (#2757: a live picture another document holds under the name is that one; one made here is kept as `Ready`; a load of the name in flight, a reload, keeps its slot), and `ImageCache::take_resolved` puts it in the cache, a failure recorded `Failed` and pushed to `newly_failed` so the next drain (which comes before this frame's layout for an `<img>` written by an effect) gives the `<img>` its placeholder. `request_image_load_for_node` (an `<img src>`) and `request_background_image_loads` (a `background-image` the cascade produced, after this layout's drain) call it before `take_shared`, so an element moved from one registered name to another draws the new picture in the frame that applies the change; before, the name went through `request_image_load` and the load thread like a file, and that frame painted no picture (one frame per change, measured in deskrinch's wallpaper). A reload of a name (`register_rgba` again, `unregister_rgba`) is unchanged: `begin_reload` and the load thread, the old picture kept until the answer lands. Pins: `rinch-dom/tests/it/registered_rgba_same_frame_2857_tests.rs` (a background and an `<img>` moved between registered names, an unknown name failing in the frame, an app's own scheme loader still asked on its thread, two documents on one thread each drawing their own in the frame and holding one decoded picture), `rinch/tests/it/gpu_registered_rgba_same_frame_2857.rs` (Vello, `--ignored`, in `test-gpu`). **The GPU uploads one image per source name, not per buffer**: Vello keys its image atlas by `peniko::Blob::id`, and `DecodedImage::blob` makes one blob per `DecodedImage`, which is one per source and loader (shared between documents by the store); two names over one `Arc` are two `DecodedImage`s, so two uploads of the same pixels. An app that wants several elements to share a picture shares the name. **rinch-web** has no load thread: `set_img_src` queues an unremembered source to a microtask (`resolve_pending`), which runs before the browser can render, so no frame falls between; what remains is the browser decoding the `data:` URL `rgba_data_url` made, which is the browser's. **Unregistering** calls `reload_image` too, and the registry then answers `Failed`; a failure for a source that shows a picture normally keeps the picture (`drain_pending`), but `rinch_core::image::is_unregistered_rgba(src)` (built-in scheme, not taken over, name absent now) makes `drain_pending` record it `Failed` and push it to `newly_failed`, so `drain_pending_images` runs `sync_img_placeholder` (whose `stale` arm drops the natural size) and, for such a source only, marks its `background-image`/`mask-image` users paint-dirty (any other failure had no picture to remove, so that scan is skipped there and no perf baseline moves). A name registered again before the failure lands marks the reload in flight, so the failure is discarded and the new pixels loaded. **rinch-web:** `images::ask` turns `Decoded` into a PNG `data:` URL through a canvas (`rgba_data_url`: `ImageData` + `putImageData` + `toDataURL`, synchronous; the canvas premultiplies, so a colour under a tiny alpha may round), remembered as not owned (nothing to revoke); `reload` for an unregistered `rinch-image` source removes every named element's browser `src` (alt text or nothing) instead of keeping the old picture. Pins: `rinch-core` `image::tests` (`check_rgba`, the registry, `Arc::ptr_eq`), `rinch-dom/tests/it/decoded_rgba_2740_tests.rs` (software pixels incl. a half-alpha texel, the cache holding the app's pointer, a loader's `Decoded`, a wrong length failing, the limit, an update from another thread repainting and relaying out, unregistering drawing no picture and repainting a background, a late registration), `rinch/tests/it/gpu_decoded_rgba_2740.rs` (Vello, `--ignored`), `rinch-web/tests/it/document/image_sources.rs` `registered_rgba_pixels_show_and_unregistering_takes_them_away` (browser pixels through a canvas).
 
-**EXIF orientation** (#2785). `decode_raster` turns the decoded pixels the way the file's EXIF orientation says (`image_metadata::orient`, the `image` crate's `apply_orientation`), so the `DecodedImage` rinch keeps is the upright picture: its `width`/`height` are the oriented size (swapped for 5 to 8), layout's natural size follows, and paint draws it with no transform of its own. The orientation is read from the encoded bytes by `image_metadata::exif_orientation`, Chrome's rule (EXIF before the image data): a JPEG's first `APP1` `Exif\0\0` segment whose IFD0 has tag `0x0112` as one `SHORT` in `1..=8`, walking marker segments up to `SOS`; a PNG's `eXIf` chunk only before the first `IDAT` (an optional `Exif\0\0` prefix tolerated); never WebP (its `EXIF` chunk follows the image data; Chrome and Firefox ignore it, although `image`'s WebP decoder reports it) or GIF. The scan reads only segment/chunk headers, so a file with no EXIF costs that walk, and orientation 1 changes nothing. The decode is shared by every document (#2757), so the turn happens once per decode. **`image-orientation` is not implemented**: Stylo 0.22 declares it `engine = "gecko"`, so the servo build does not parse `none`, and the orientation is always applied (#2802). Decoded pixels an app hands over (`ImageLoadResult::Decoded`, `register_rgba`) have no EXIF and are never turned. rinch-web: the browser decodes `<img>` and applies its own `image-orientation`. Pins: `rinch-dom/tests/image_orientation_2785_tests.rs` (orientations 1 to 8 in JPEG and PNG, block positions worked out from the EXIF definition; `eXIf` after `IDAT` and WebP `EXIF` ignored; the laid-out `<img>` size) and `image_metadata`'s unit tests (both byte orders, out-of-range and wrong-type tags, truncated files).
+**EXIF orientation** (#2785). `decode_raster` turns the decoded pixels the way the file's EXIF orientation says (`image_metadata::orient`, the `image` crate's `apply_orientation`), so the `DecodedImage` rinch keeps is the upright picture: its `width`/`height` are the oriented size (swapped for 5 to 8), layout's natural size follows, and paint draws it with no transform of its own. The orientation is read from the encoded bytes by `image_metadata::exif_orientation`, Chrome's rule (EXIF before the image data): a JPEG's first `APP1` `Exif\0\0` segment whose IFD0 has tag `0x0112` as one `SHORT` in `1..=8`, walking marker segments up to `SOS`; a PNG's `eXIf` chunk only before the first `IDAT` (an optional `Exif\0\0` prefix tolerated); never WebP (its `EXIF` chunk follows the image data; Chrome and Firefox ignore it, although `image`'s WebP decoder reports it) or GIF. The scan reads only segment/chunk headers, so a file with no EXIF costs that walk, and orientation 1 changes nothing. The decode is shared by every document (#2757), so the turn happens once per decode. **`image-orientation` is not implemented**: Stylo 0.22 declares it `engine = "gecko"`, so the servo build does not parse `none`, and the orientation is always applied (#2802). Decoded pixels an app hands over (`ImageLoadResult::Decoded`, `register_rgba`) have no EXIF and are never turned. rinch-web: the browser decodes `<img>` and applies its own `image-orientation`. Pins: `rinch-dom/tests/it/images_and_svg/image_orientation_2785_tests.rs` (orientations 1 to 8 in JPEG and PNG, block positions worked out from the EXIF definition; `eXIf` after `IDAT` and WebP `EXIF` ignored; the laid-out `<img>` size) and `image_metadata`'s unit tests (both byte orders, out-of-range and wrong-type tags, truncated files).
 
-**Colour profiles** (#2779, `crates/rinch-dom/src/image_color.rs`, feature `color-management`, `dep:moxcms`, on in rinch-dom's default and turned on by `rinch`'s `windowing`/`android`/`embed`, which take rinch-dom without defaults). `decode_raster` takes the decoder from `ImageReader::into_decoder` (then `Limits::reserve(total_bytes)` and `DynamicImage::from_decoder`: what `ImageReader::decode` does) so it can read the profile: PNG `iCCP` and WebP `ICCP` through `ImageDecoder::icc_profile` (already parsed with the header), JPEG through `image_color::jpeg_icc_profile` (the `APP2` `ICC_PROFILE\0` segments joined in sequence order, over `image_metadata::jpeg_segments`, the walk the EXIF scan uses; the `image` JPEG decoder's own `icc_profile` parses the headers a second time). `image_color::to_srgb(icc)` parses the profile with moxcms and builds a `ToSrgb` to `ColorProfile::new_srgb()` (default `TransformOptions`), keeping it in `TRANSFORMS` by a hash of the profile bytes (32 entries, emptied when full). An RGB profile's transform is RGBA→RGBA; a grey profile's (#2807) is GrayAlpha→RGBA, the step that also expands the grey picture to colour (moxcms's gray→RGB path: the grey curve to linear, then sRGB's curve, so R=G=B). The 8-bit transform is built with the `ToSrgb`; the 16-bit one (`create_transform_16bit`, 65536-entry tables) lazily, in a `OnceLock`, when the first 16-bit picture with that profile is decoded. A profile that does not parse, is neither RGB nor grey (CMYK: the decoder's own RGB is kept), or whose 8-bit transform moves no probe colour by more than 1 (RGB: each channel of 0/64/128/192/255; grey: every level, which must come out as that grey in R, G and B) is cached as `None`, so an sRGB-tagged picture pays a hash and no pass over its pixels. Otherwise `image_color::convert(t, img)` takes the oriented `DynamicImage` and returns the RGBA8: with an RGB profile, a picture decoded at 16 bits or in float (`Rgb16`/`Rgba16`/`Rgb32F`/`Rgba32F`) goes through the 16-bit transform a row at a time (each row widened to RGBA16 in scratch, transformed, then rounded to 8 bits once, `(v*255+32767)/65535`), and an 8-bit one is taken with `into_rgba8` and converted in place a row at a time; with a grey profile, a `Luma8`/`LumaA8`/`Luma16`/`LumaA16` picture's grey+alpha goes through the 8- or 16-bit GrayAlpha transform the same way, and a colour picture is left as decoded. Before #2807 every tagged picture was reduced to RGBA8 first and only RGB profiles were applied: a 16-bit P3 gradient came out non-monotonic (two roundings around an 8-bit transform) and a linear-grey picture's 16 drew as 16, not 71. Chrome 158 (headless, software) rounds a 16-bit PNG to 8 bits before its transform too (it is not monotonic on the #2807 gradient, worst 1.6 from the float reference against rinch's 0.52), so rinch differs from Chrome there by up to 2 codes on that gradient (mean 0.28); grey profiles match Chrome within 1. A row whose transform fails is written unconverted. `image_color::set_color_management(false)` (re-exported as `rinch::image::set_color_management`) turns it off for the process; pixels handed over decoded are never converted. Cost (release, this host, best of 7, `measure_the_cost_of_converting_a_large_picture`): a 3840x2160 PNG decodes in 23.3 ms untagged and 44.1 ms tagged Display P3, so the conversion adds 20.8 ms (about 2.5 ns a pixel), once per decode, and off the UI thread for a native file or network load. Two kinds of load decode on the UI thread, so the conversion adds its cost to that frame: a `data:` URL (decoded in place, `decode_data_url_in_place`, #2100) and every load in the wasm32 embed build (`run_queued_loads`). rinch-web: the browser decodes and colour-manages `<img>`. Pins: `rinch-dom/tests/image_icc_2807_tests.rs` (16-bit P3 gradient within 1 of a float reference and monotonic; 16-bit RGBA alpha; linear-grey 8-bit and gamma-2.2 / dark-linear 16-bit grey against their curves; sRGB-grey and untagged grey unchanged; an `#[ignore]`d fixture writer for the Chrome comparison), `rinch-dom/tests/image_icc_2779_tests.rs` (a Display P3 PNG, WebP and JPEG against sRGB values worked out from the published primaries; sRGB-tagged and untagged files byte-identical to the `image` crate's plain decode; the switch; an `#[ignore]`d cost measurement) and `image_color`'s unit tests.
+**Colour profiles** (#2779, `crates/rinch-dom/src/image_color.rs`, feature `color-management`, `dep:moxcms`, on in rinch-dom's default and turned on by `rinch`'s `windowing`/`android`/`embed`, which take rinch-dom without defaults). `decode_raster` takes the decoder from `ImageReader::into_decoder` (then `Limits::reserve(total_bytes)` and `DynamicImage::from_decoder`: what `ImageReader::decode` does) so it can read the profile: PNG `iCCP` and WebP `ICCP` through `ImageDecoder::icc_profile` (already parsed with the header), JPEG through `image_color::jpeg_icc_profile` (the `APP2` `ICC_PROFILE\0` segments joined in sequence order, over `image_metadata::jpeg_segments`, the walk the EXIF scan uses; the `image` JPEG decoder's own `icc_profile` parses the headers a second time). `image_color::to_srgb(icc)` parses the profile with moxcms and builds a `ToSrgb` to `ColorProfile::new_srgb()` (default `TransformOptions`), keeping it in `TRANSFORMS` by a hash of the profile bytes (32 entries, emptied when full). An RGB profile's transform is RGBA→RGBA; a grey profile's (#2807) is GrayAlpha→RGBA, the step that also expands the grey picture to colour (moxcms's gray→RGB path: the grey curve to linear, then sRGB's curve, so R=G=B). The 8-bit transform is built with the `ToSrgb`; the 16-bit one (`create_transform_16bit`, 65536-entry tables) lazily, in a `OnceLock`, when the first 16-bit picture with that profile is decoded. A profile that does not parse, is neither RGB nor grey (CMYK: the decoder's own RGB is kept), or whose 8-bit transform moves no probe colour by more than 1 (RGB: each channel of 0/64/128/192/255; grey: every level, which must come out as that grey in R, G and B) is cached as `None`, so an sRGB-tagged picture pays a hash and no pass over its pixels. Otherwise `image_color::convert(t, img)` takes the oriented `DynamicImage` and returns the RGBA8: with an RGB profile, a picture decoded at 16 bits or in float (`Rgb16`/`Rgba16`/`Rgb32F`/`Rgba32F`) goes through the 16-bit transform a row at a time (each row widened to RGBA16 in scratch, transformed, then rounded to 8 bits once, `(v*255+32767)/65535`), and an 8-bit one is taken with `into_rgba8` and converted in place a row at a time; with a grey profile, a `Luma8`/`LumaA8`/`Luma16`/`LumaA16` picture's grey+alpha goes through the 8- or 16-bit GrayAlpha transform the same way, and a colour picture is left as decoded. Before #2807 every tagged picture was reduced to RGBA8 first and only RGB profiles were applied: a 16-bit P3 gradient came out non-monotonic (two roundings around an 8-bit transform) and a linear-grey picture's 16 drew as 16, not 71. Chrome 158 (headless, software) rounds a 16-bit PNG to 8 bits before its transform too (it is not monotonic on the #2807 gradient, worst 1.6 from the float reference against rinch's 0.52), so rinch differs from Chrome there by up to 2 codes on that gradient (mean 0.28); grey profiles match Chrome within 1. A row whose transform fails is written unconverted. `image_color::set_color_management(false)` (re-exported as `rinch::image::set_color_management`) turns it off for the process; pixels handed over decoded are never converted. Cost (release, this host, best of 7, `measure_the_cost_of_converting_a_large_picture`): a 3840x2160 PNG decodes in 23.3 ms untagged and 44.1 ms tagged Display P3, so the conversion adds 20.8 ms (about 2.5 ns a pixel), once per decode, and off the UI thread for a native file or network load. Two kinds of load decode on the UI thread, so the conversion adds its cost to that frame: a `data:` URL (decoded in place, `decode_data_url_in_place`, #2100) and every load in the wasm32 embed build (`run_queued_loads`). rinch-web: the browser decodes and colour-manages `<img>`. Pins: `rinch-dom/tests/it/image_icc_2807_tests.rs` (16-bit P3 gradient within 1 of a float reference and monotonic; 16-bit RGBA alpha; linear-grey 8-bit and gamma-2.2 / dark-linear 16-bit grey against their curves; sRGB-grey and untagged grey unchanged; an `#[ignore]`d fixture writer for the Chrome comparison), `rinch-dom/tests/it/image_icc_2779_tests.rs` (a Display P3 PNG, WebP and JPEG against sRGB values worked out from the published primaries; sRGB-tagged and untagged files byte-identical to the `image` crate's plain decode; the switch; an `#[ignore]`d cost measurement) and `image_color`'s unit tests.
 
 **SVG files as images** (#2111, `crates/rinch-dom/src/svg_image.rs`). An SVG *file* — an
 `<img>`'s, a background's or mask's `url()`, an app scheme's bytes — decodes to a
@@ -190,8 +190,8 @@ is mapped into the drawn box by the root's `viewBox` and `preserveAspectRatio`
 (`view_box_transform` applied after undoing usvg's own mapping into its `tree.size()`); a
 file without a `viewBox` is stretched. Chrome 156 does both (an `<img>` 40x40 of a 16x8
 `viewBox` icon is a centred 40x20 picture; without the `viewBox`, 40x40). **Sizing**: an
-`<img>`'s context is `NodeContext::Image { natural: Option<NaturalSize>, .. }` (`None`
-while loading or failed); `replaced::image_natural_size` runs `replaced::default_sized`,
+`<img>`'s context is `NodeContext::Image(Box<ImageMeasure>)`, whose `natural: Option<NaturalSize>` is `None`
+while loading or failed; `replaced::image_natural_size` runs `replaced::default_sized`,
 the table an `<svg>` element uses (`width=30` alone 30x150, a `viewBox` alone fills the
 containing block's width, nothing 300x150), with the natural ratio both attributes', else
 the `viewBox`'s. Natural lengths are absolute ones only (`em` is 16px; `%` and `ex` are
@@ -283,9 +283,9 @@ a raster that panicked marks the image broken). Native load threads have an 8 MB
 (`decode_data_uri`; only base64 did, so `data:image/svg+xml,%3Csvg…` failed). Known gaps,
 pinned in `svg_images_2111_tests.rs`: layout rounds to whole pixels (`width="10.5"` is 11),
 and an **inline** `<img>` with a ratio alone is 300 wide where Chrome fills its containing
-block (the inline `<svg>` gap, `SVG_FILL_WIDTH`). Pins: `rinch-dom/tests/svg_images_2111_tests.rs`
+block (the inline `<svg>` gap, `SVG_FILL_WIDTH`). Pins: `rinch-dom/tests/it/svg_images_2111_tests.rs`
 (Chrome 156 pixels at 1x and 2x, sizes, failure, data URLs, the raster cache, the boundary),
-its GPU twin `rinch/tests/gpu_svg_images_2111.rs`, and
+its GPU twin `rinch/tests/it/gpu_svg_images_2111.rs`, and
 `background_tiling_embed_tests::an_svg_background_and_img_are_drawn_without_the_software_painter`.
 
 **Background layers** (#468, `crates/rinch-dom/src/paint/background.rs`):
@@ -395,10 +395,10 @@ masked box's subtree to its border box (`hit_test_node`), as Chrome 155 does;
 the mask's alpha is not consulted inside it (nor by Chrome). The background
 tile cache is keyed by the tile's own size as well as its raster size: stop
 positions are lengths in the tile's space. Pins:
-`rinch-dom/tests/gradient_mask_1798_tests.rs` (Chrome 155 pixels),
-`rinch-dom/tests/image_rendering_mask_2098_2099_tests.rs` and its GPU twin
-`rinch/tests/gpu_image_rendering_mask_2098.rs` (Chrome 156 pixels, url masks),
-`hit_testing::tests::a_masked_boxs_overflow_is_not_hit_outside_its_border_box`,
+`rinch-dom/tests/it/gradient_mask_1798_tests.rs` (Chrome 155 pixels),
+`rinch-dom/tests/it/image_rendering_mask_2098_2099_tests.rs` and its GPU twin
+`rinch/tests/it/gpu_image_rendering_mask_2098.rs` (Chrome 156 pixels, url masks),
+`hit_testing::tests::clip::a_masked_boxs_overflow_is_not_hit_outside_its_border_box`,
 `rinch-visual-test`'s `css_export` gradient test. Not Chrome's: a mask on a
 non-atomic `display: inline` element (a `<span>`): its text is drawn by its
 inline formatting context's root and is not masked, and its own `0x0` box
@@ -429,7 +429,7 @@ an SVG file) is rasterised by a `TinySkiaPainter` at the
 device size it covers (`ceil`; the tile is laid out in CSS space under `scale(w/tw, h/th)` so an angled
 gradient keeps its slope under `scaleX`/skew; then a scaling pattern transform, bilinear when
 that is not exact; a `scale()`d box rasterises bigger), cached **per document**
-(`NodeTree::background_tiles`, freed with it) by
+(`PaintDamage::background_tiles`, freed with it) by
 image (gradient angle + resolved stops, or url + `DecodedImage::id()` — never a
 data pointer, which the allocator reuses — or, for a url tile, the id of the image
 or minified copy it samples, premultiplied) + raster size (`background_tile_rasters` / `background_tile_cache_hits`).
@@ -481,7 +481,7 @@ stripe width (4.5–5.5px for a 10px tile, ±9% brightness), which is why
 `VelloPainter::fill_repeating` used to place such a tile on whole device pixels. The
 fork (joeleaver/vello-fork#11) applies the extend mode to each of the four taps'
 texel indices (`extend_texel`: clamp, wrap, mirror; Pad reads what it read), so the
-seam blends like any other edge. Pins: `rinch/tests/gpu_background_tiles_1661.rs`
+seam blends like any other edge. Pins: `rinch/tests/it/gpu_background_tiles_1661.rs`
 (Chrome's pixels for scaled url tiles on both painters; a 0→1px animation in 1/16px
 steps at DPR 1 and 1.5 matching the software painter within 2 levels, CI's
 `test-gpu`), `vello_painter`'s shader model (`shader_sample`, now wrapping). An axis that does **not**
@@ -519,7 +519,7 @@ absolutely positioned is as tall as its clamped width says (it kept its
 natural height), and a replaced flex item is measured with its row's definite
 width as its percentage basis (fork item 31), so its automatic minimum size is
 its min-content size clamped by its `max-width` and its percentage padding
-counts (`tests/replaced_items_flex_grid_abs_2700_tests.rs`, Chrome 157). **The
+counts (`tests/it/images_and_svg/replaced_items_flex_grid_abs_2700_tests.rs`, Chrome 157). **The
 `width`/`height` attributes of `<img>`, `<video>` and `<iframe>` are
 presentational hints** (#684): each maps to the property of its name, read by
 HTML's rules for parsing dimension values
@@ -555,7 +555,7 @@ else the `viewBox`'s. A missing dimension comes through the ratio, else from
 children are its drawing, detached from Taffy, never CSS content. A
 `viewBox` write restyles it. Before, an `<svg width="14" height="14">` with
 no CSS size was 0x0. Not Chrome's (pinned in
-`tests/svg_size_attributes_1797_tests.rs`): an **inline** `<svg>` with a
+`tests/it/images_and_svg/svg_size_attributes_1797_tests.rs`): an **inline** `<svg>` with a
 ratio and no natural size is 300 wide where Chrome fills its containing
 block (a block-level one fills it); an invalid attribute (`"abc"`) counts as
 absent, where Chrome lays an `<svg>` with an invalid `width` out at its
@@ -566,7 +566,7 @@ non-replaced box hands it to Taffy's `Style::aspect_ratio` (block, flex,
 grid, an atomic inline's root compute, absolute boxes); an `<img>`,
 `<canvas>`, `<video>` and `<iframe>` do not (`replaced::measures_aspect_ratio`,
 cleared in `taffy_style_from_computed`) — their measure context carries the
-computed value (`NodeContext::Image::aspect`, `NodeContext::Replaced::aspect`,
+computed value (`ImageMeasure::aspect`, `ReplacedMeasure::aspect`,
 kept by `replaced::sync_replaced_measure` on each cascade, which owes a layout
 when it moves) and `replaced::measure` takes `AspectRatioValue::used_ratio`:
 a `<ratio>` without `auto` replaces the natural ratio, `auto <ratio>` is used
@@ -597,7 +597,7 @@ and one attribute is 100x0, or with none 0x0, drawing nothing, where Chrome
 draws a 16x16 box holding its broken-image icon (Joe's rule 3); an out-of-flow image with an `auto`
 dimension fills its containing block (#1432, older than the hints); a `<video>` with a mapped ratio and both dimensions `auto` is 300
 wide where Chrome stretches it to its container. Pins:
-`crates/rinch-dom/tests/presentational_size_hints_tests.rs`.
+`crates/rinch-dom/tests/it/forms_and_tables/presentational_size_hints_tests.rs`.
 
 The other legacy attributes (`bgcolor`, `align`, `valign`, `hspace`,
 `vspace`, `border`, `cellspacing`, `cellpadding`, `<font>`'s, `<hr size>`, a
@@ -625,7 +625,7 @@ reads them, by the HTML Standard's parsers:
   other value nothing). Blink's `middle` and `center` are
   `-webkit-baseline-middle`, the box's middle on the baseline, which rinch
   lays out as `middle`: 1px off for a 30px picture in a 20px line. Pins:
-  `crates/rinch-dom/tests/inline_block_baseline_2475_tests.rs`.
+  `crates/rinch-dom/tests/it/inline_formatting/inline_block_baseline_2475_tests.rs`.
 
 `border-spacing`, from the attribute or CSS, is laid out as Chrome keeps it:
 a `short` of **device** pixels converted by Blink's
@@ -635,7 +635,7 @@ a `short` of **device** pixels converted by Blink's
 10 at 1x, and `40000px` not at all. Before, every attribute was a plain
 number parse, so a mail's `cellspacing="10px"` got the 2px default
 (Postrinch mail 020, 16px short). Pins:
-`crates/rinch-dom/tests/legacy_attribute_values_tests.rs`. Still different:
+`crates/rinch-dom/tests/it/forms_and_tables/legacy_attribute_values_tests.rs`. Still different:
 an inline image's `hspace`, like any atomic inline's horizontal margin, does
 not move it in its line (#1405).
 
@@ -653,12 +653,12 @@ for a host holding the document) queues the source for every live document whose
 cache holds it, counted by `image_cache::has_pending` so idle hosts wake, and
 `drain_pending_images` restarts it. Each `ImageCache` records the sources it comes to
 hold under its document's key in `LIVE_DOCUMENTS` (`ImageCache::put`, every entry is
-made there), so a document that never named the source is not woken (#1493: it was laid
+made there; a sweep that drops an entry removes it, `forget_held`), so a document that never named the source is not woken (#1493: it was laid
 out and asked for a redraw per reload, for nothing — the `paused_animation_frames_tests`
 flake, another test's reload landing between two idle frames). The queue is per
 document, each with the set of what it holds, so a call costs one lookup per live
 document holding the source however many sources a document has not drained (#1473: it
-scanned the whole queue; `tests/reload_queue_cost_1473_tests.rs` pins the count,
+scanned the whole queue; `tests/it/reload_queue_cost_1473_tests.rs` pins the count,
 `image_cache::reload_queue_steps`). A document that never lays out still keeps one
 entry per distinct source reloaded, until it drains or drops.
 A failed source goes back to loading, a decoded one keeps its pixels until the new
@@ -679,7 +679,7 @@ URL, and since #2100 neither is the document's own loader (a background `data:` 
 used to reach it, and an undecodable `<img>` one, #1464; an undecodable one is now
 cached as failed). `rinch_core::image::scheme_of(src)` is the parser
 (named apart from `App::image_scheme`, which registers).
-`crates/rinch-dom/tests/image_scheme_reload_tests.rs` and `review_1429_tests.rs` are
+`crates/rinch-dom/tests/it/image_scheme_reload_tests.rs` and `review_1429_tests.rs` are
 the pins, and `crates/rinch/src/app/review_1429_pimble_tests.rs` drives the whole
 late-blob flow through a `RinchApp` with software frames.
 
@@ -717,7 +717,49 @@ so the last document to drop (or to replace the entry on a reload) frees the
 pixels; dead slots are dropped at the next request for the source and in
 `purge_pending`, which also removes the document from every waiter list.
 `RinchDocument::drop` clears its cache before the purge, so a picture only it held is
-dead by then and its slot (and the loader the slot holds) goes with it. Slots are
+dead by then and its slot (and the loader the slot holds) goes with it.
+
+**Letting go of unused pictures** (`image_cache/retention.rs`). Nodes do not hold
+their pictures (paint looks them up by source), so before this an entry stayed for
+the document's life: `examples/mem-probe`'s `gallery` scene (each step replaces the
+page with 12 new 640x480 PNG `<img>`s) grew the heap 14.7 MB a page, 25 MB to 391 MB
+over 25 pages, on both renderers. Now `NodeTree::release_unused_images`, called by
+`resolve_layout_inner` right after `request_background_image_loads`, sweeps: it marks
+every source a **live slab node** uses (`sources_used_by`: the `src` attribute and
+`ComputedStyle::paint_image_urls`, the background layers' and `mask-image`'s
+`url()`s; attached or not, so a node taken out with `remove` and kept, or a
+`display: none` one, keeps its picture), and `ImageCache::sweep` drops every entry
+not marked now **nor at the sweep before**, `Decoded` and `Failed` alike, `data:`
+URLs too. The first sweep to find an entry unused sets its `Entry::idle` and keeps
+it (a grace period of one sweep: a view an `if` toggles away and back does not
+reload). Never dropped: a **pinned** entry (put by the app through the public
+`insert_decoded`/`insert_shared`: no loader may answer its source, so dropped it
+would come back as a broken image; the document's own in-place decodes, a `data:`
+URL and a resolved `register_rgba` picture, go through the crate-private
+`insert_reloadable` and are not pinned), a `Loading` entry, a source in
+`reloading`, `retrying_failed`, `retries` or `newly_failed` (an answer is owed to
+it or its placeholder and `error` event are still to come; dropped, its answer would
+land as a fresh entry and a failure would skip `onerror`). It runs only when
+`Retention::due`: the cache has grown since the last sweep by more than
+`T = max(SWEEP_FLOOR_ENTRIES (64), 2 x the entries that sweep needed)` (used, in
+flight or pinned, not idle) or by more than `max(SWEEP_FLOOR_BYTES (32 MiB), 2 x
+their bytes)`. Only a new entry moves either, so a frame that loads nothing pays
+one comparison, and each walk is paid for by at least the floor in new entries or
+bytes. A sweep keeps the `N` it needs plus the idle entries (at most `T + N`), so
+the cache holds at most `2T + 3N`. Growth is measured from what was needed, not
+from what was kept: measured from the kept count, idle entries included, each sweep
+could keep more than the last, without bound.
+`ImageCache` keeps `decoded_bytes` up to date in `put`/`clear` (`Retention::note_*`).
+After the drop (the document's `Arc`s are gone), `forget_held` removes the sources
+from the document's `LIVE_DOCUMENTS` set and `bury_released` drops the store's dead
+slots for them, so neither grows per page. A source used again loads again: an
+`<img src>` write asks (a `data:` URL is decoded again from its key), and the
+cascade notes a `url()` it does not find in the cache (`note_background_image`).
+Mark and sweep was chosen over per-source reference
+counts, which every `src` write, style swap, discard and re-insert would have to keep
+exact; the sweep reads what paint reads. Counted by `image_cache_sweeps` and
+`image_cache_evictions` (0 on every baseline frame). Pins:
+`rinch-dom/tests/it/images_and_svg/image_cache_retention_tests.rs`. Slots are
 always dropped after the store's lock is released (`bury_dead`): a slot holds a
 loader, app code. On wasm32 the purge also drops a queued load nobody waits for any
 more, with its slot. **Reload:**
@@ -740,7 +782,7 @@ so per document by design) and the background tile cache (`background_tiles`, pe
 document). Measured (`tests/shared_images_memory_2757_tests.rs`, a counting global
 allocator, two documents with a 3840x2160 PNG as a 1280x720 cover background,
 software paint): 79.10 MiB of live heap for the picture before, 39.55 MiB after (one
-31.64 MiB decode + one 7.91 MiB level). Pins: `tests/shared_images_2757_tests.rs`
+31.64 MiB decode + one 7.91 MiB level). Pins: `tests/it/shared_images_2757_tests.rs`
 (one decode and one `Arc` for two documents, in-flight dedup, one mip level, freed
 with the last document, a reload and a `register_rgba` update reaching both with one
 load, per-document loaders not shared, a per-document reload),
@@ -780,7 +822,7 @@ rinch handing it out. `<img>`
 markup set with `set_inner_html` goes through `set_img_src` too. The
 editor's model is never read back from the DOM, so an `image` node's `src` stays the
 app's URL. `background-image` is not resolved on the web.
-`crates/rinch-web/tests/image_sources.rs`, `review_1435.rs` and `review_1435_reentry.rs`
+`crates/rinch-web/tests/it/document/image_sources.rs`, `review_1435.rs` and `review_1435_reentry.rs`
 (Chrome 153) are the pins.
 
 **Network loading:** Enable `features = ["image-network"]` for HTTP(S) URL support. It goes through `rinch_http::fetch_blocking`, **not** a private `ureq` call, so image loads share the app's one HTTP agent — its cookie jar, proxy and TLS config (`image-network = ["dep:rinch-http"]`).
@@ -795,12 +837,25 @@ under Rendering Backends for the predicate and its deviations.
 Press F12 to toggle the DevTools panel which shows:
 - **Performance**: FPS, frame time, and render time
 - **Elements**: DOM tree inspection
-- **Styles**: Computed styles for selected elements (enable inspect mode with Alt+I)
+- **Styles**: Computed styles for selected elements
 
-**The keys can be turned off** (#2689). F12 and Alt+I are answered in
+**Inspect mode has no key** (#3062). The toolbar's Inspect button turns it on
+and off (`DevToolsStore::toggle_inspect_mode`, which drops the hovered node on
+the way off, so its highlight goes); while it is on, the main window's pointer
+moves set `hovered_node_id` (the outline) and a left click selects the node
+under it, opens the Elements tab and ends it (`rinch_runtime/window_events.rs`, the
+`PointerButton` arm). It used to be Alt+I as well, answered in the key fallback
+with `AppAction::ToggleInspectMode`; that beat text input in a focused field in
+a debug build (on macOS Option+I is the circumflex dead key), and rinch claims
+no app-level shortcuts of its own, so the key and the action are gone. The
+debug/MCP server has no inspect mode of its own: `query_selector`, `get_node` and
+`dom_tree` answer what the outline shows. F12 is the one app-level shortcut rinch keeps, and
+only in a debug build by default.
+
+**The key can be turned off** (#2689). F12 is answered in
 `RinchApp::handle_unclaimed_key_fallback`, after menu shortcuts, element key
-handlers, a registered node's `on_key` and the app-wide listeners; F12 only
-under the `windowing` feature, Alt+I on every target. Both are gated on
+handlers, a registered node's `on_key` and the app-wide listeners, and only
+under the `windowing` feature. It is gated on
 `RinchApp::devtools_enabled()` (`app/devtools_keys.rs`): the app's own
 setting (`RinchApp::set_devtools`, defaulting to the thread's
 `set_devtools_default`, which `App::devtools` sets in `App::run` before any
@@ -809,16 +864,15 @@ too), overridden by `RINCH_DEVTOOLS=on|off`. The variable is read once per
 thread and cached (`ENV_OVERRIDE`, which tests set with
 `set_env_override_for_test` instead of touching the shared process
 environment), and resolved at each key, so a runtime `set_devtools(false)` by
-an embed host still loses to it. Off, the two `if`s are skipped and the key
-continues down the fallback (`match key`), so an Alt+I carrying text is typed
-into a focused field. The only way the DevTools window opens is
+an embed host still loses to it. Off, the `if` is skipped and the key
+continues down the fallback (`match key`). The only way the DevTools window opens is
 `AppAction::ToggleDevTools` from that fallback (there is no programmatic open),
 so the gate covers it; a DevTools window already open when the keys are turned
 off stays open until its close button. `RinchContext::set_devtools` forwards
 to the app's. **The default is on in a debug build and off in a release build**
 (`DEVTOOLS_DEFAULT = cfg!(debug_assertions)`; the owner's decision on #2689,
 2026-11-15): `App`'s field and the thread default both start from it, so an
-embedded `RinchContext` in a release build has the keys off too unless its
+embedded `RinchContext` in a release build has the key off too unless its
 host calls `set_devtools(true)`.
 
 **The DevTools window is one of the runtime's windows** (#2416 stage 3a). It is
@@ -1054,7 +1108,7 @@ as before. Pinned by `shell/rinch_runtime/perf_attribution_2798_tests.rs`.
 `RINCH_PERF=1` prints one line per frame (the env var is read once), `perf_stats`
 serves them over MCP, and `RinchApp::last_frame_perf` / `doc.tree.perf.frame()`
 serve tests. **Prove a perf fix with a counter, not a timing**:
-`crates/rinch-dom/tests/perf_counter_baselines.rs` asserts every counter of the
+`crates/rinch-dom/tests/it/perf_counter_baselines.rs` asserts every counter of the
 frame **exactly** per scenario (hover with/without a `display: contents`
 wrapper, append, remove, resize, text edit, transform tick), so an increment
 that stops counting fails too; a fix updates the numbers it moves, and that
@@ -1075,13 +1129,13 @@ Guide: `docs/src/guide/performance.md`.
 
 ### The test harness and synthesized keys (`testing`, #2553)
 
-`rinch::testing::TestApp` (`crates/rinch/src/testing.rs`, feature `testing`, desktop only) is a `RinchApp` with no window, driven the way `RinchRuntime` drives one: every input is the `PlatformEvent` the winit arm makes, handed to `handle_event` with the **physical** window size and the scale (as `dispatch_event` does), followed by one turn — `drain_main_callbacks`, `run_deferred_work`, `AboutToWait`, and `paint_software`'s steps (`drain_polls`, `resolve_and_repaint` if pending, `build_pixels`, `end_perf_frame`) when the turn was asked for a frame. Mount follows `create_window`: `set_device_pixel_ratio` before `mount_component` at the logical size, then `WindowFocus(true)`. A press first sends a `MouseMove` to its point unless the cursor is there, because the shell presses at `cursor_pos`, which its flushed move set.
+`rinch::testing::TestApp` (`crates/rinch/src/testing.rs` and `testing/`: the event loop in `event_loop.rs`, input in `input.rs`; feature `testing`, desktop only) is a `RinchApp` with no window, driven the way `RinchRuntime` drives one: every input is the `PlatformEvent` the winit arm makes, handed to `handle_event` with the **physical** window size and the scale (as `dispatch_event` does), followed by one turn — `drain_main_callbacks`, `run_deferred_work`, `AboutToWait`, and `paint_software`'s steps (`drain_polls`, `resolve_and_repaint` if pending, `build_pixels`, `end_perf_frame`) when the turn was asked for a frame. Mount follows `create_window`: `set_device_pixel_ratio` before `mount_component` at the logical size, then `WindowFocus(true)`. A press first sends a `MouseMove` to its point unless the cursor is there, because the shell presses at `cursor_pos`, which its flushed move set.
 
 Since #2742 the builder takes `WindowProps` (`window_props`): the app is made by the shell's `content_window::app_for_window` and carries the props; a hidden window is mounted but not painted (a turn paints only while `visible`) and not focused; a non-activating one is not focused. The app publishes its window state (`set_publishes_window_state(true)`, as `RinchRuntime::with_app` does for the main window), and the mount first publishes `focused: false`, since the thread's facts outlive the previous test on that thread. The window's requests: `send_native_event_for` (`shell/rinch_runtime/wake.rs`) hands each event to `testing::capture_native_event` first (`cfg(all(feature = "testing", feature = "windowing"))`), which gives it to a live `TestApp` on the calling thread (the one whose document sent it, else the newest) instead of the process-wide queue, so parallel tests do not see each other's. The harness serves them after each input (`serve_window_requests`, in rounds, re-entry guarded): mapped to `WindowRequest` and recorded; show, hide, prepare, focus and size applied; an `InjectedPlatformEvent` dispatched. Timers: `rinch_core::timer::virtual_time` is a thread-local clock (installs nest, the last uninstall cancels what is waiting); while one is installed `schedule` queues on it and `set_interval` computes deadlines from its `now`. `TestApp` installs it at the mount and uninstalls on drop; each turn first fires the timers due at the clock's time and armed before the turn, and `advance_time` takes them in (deadline, arming order), moving the clock to each deadline and running a turn after each. Since #2842 rinch's own timed behaviour reads `rinch_core::timer::now()` as well, so the virtual clock drives it: transitions and animations (`RinchDocument::animation_now_ms`), multi-click, the `title` tooltip, drag auto-scroll, the editor's caret blink and history clock, `<select>`/`Select` type-ahead, timed polls and the graph canvas's wheel gesture (see `docs/internals/state-and-threading.md` "UI timing on `now()`"). Touch and long-press timing, WM and OS drag waits, host wake scheduling and perf timings stay on the wall clock.
 
 Keys by W3C name live in `app/key_names.rs`, shared by the debug interface (`key_press`/`key_down`/`key_up`) and the harness: `RinchApp::dispatch_named_key_down` checks the menu shortcuts first (the winit `KeyboardInput` arm's order, #533) and then dispatches the `KeyDown`. A change to how a named key becomes an event is made there once.
 
-The crate's tests reach the harness through a dev-dependency of `rinch` on itself (`default-features = false, features = ["testing"]`), so `tests/testing_harness.rs` runs under a plain `cargo test -p rinch` and the `--no-default-features` jobs gain no `windowing`. What the harness does not do (timers, the process-wide main queue, render surfaces): `docs/src/guide/testing.md#limits`.
+The crate's tests reach the harness through a dev-dependency of `rinch` on itself (`default-features = false, features = ["testing"]`), so `tests/it/testing_harness.rs` runs under a plain `cargo test -p rinch` and the `--no-default-features` jobs gain no `windowing`. What the harness does not do (timers, the process-wide main queue, render surfaces): `docs/src/guide/testing.md#limits`.
 
 ### File Dialogs (optional)
 
@@ -1239,7 +1293,7 @@ disabled one loses the keyboard (#315), a value written meanwhile is adopted fir
 paste plus its `oninput` rewrite is one undo step (#288), and a composition started during
 the read keeps going after the pasted text. On Android the read answers inline, so the
 paste lands later in the same loop iteration. Pins: `app/input_paste_async_tests.rs`,
-`rinch/tests/embed_input_paste.rs` (the embed host step). Desktop's and Android's host
+`rinch/tests/main_thread/embed_input_paste.rs` (the embed host step). Desktop's and Android's host
 calls have no fixture.
 
 **A single-line field folds the line breaks of what is inserted into it** (#824): every
@@ -1269,7 +1323,7 @@ written**, as in a browser: `sync_input_cursor_to_dom` writes the engine text in
 `"a\nb"` leaves the attribute alone and the first edit that changes the text writes it
 (`"abX"`). A `value_fn` binding writing `"a\nb"` sees `live_value` `"ab"` and writes the
 same attribute again, which is an identical write and changes nothing. Pins:
-`rinch-dom/tests/input_value_sanitization_1554_tests.rs` (Chrome 155's table),
+`rinch-dom/tests/it/forms_and_tables/input_value_sanitization_1554_tests.rs` (Chrome 155's table),
 `app/input_value_sanitization_1554_tests.rs` (nothing painted below the box).
 
 ### System Tray (optional)
@@ -1340,7 +1394,24 @@ let tray = TrayIconBuilder::new()
   keys a notification icon by executable + `uID` (tray-icon sets no GUID) and
   macOS a status item by the app, and tray-icon's `TrayIconId` is an
   in-process counter, so neither had the shared-constant problem. Pin:
-  `tray::tests::the_tray_item_id_is_the_apps_own`.
+  `tray::tests::item::the_tray_item_id_is_the_apps_own`.
+- **Whether the icon has somewhere to be shown** (#3114): `TrayIcon::available()`
+  reads a signal (owned by a `Scope` in the `TrayIcon`, so it outlives the
+  component that built the tray and dies with the tray). On Linux
+  `tray::availability::linux` has a `rinch-tray-watch` thread, with a bus
+  connection of its own, that follows the owners of `org.kde.StatusNotifierWatcher`
+  and `org.kde.StatusNotifierHost-*`; ksni's `watcher_online`/`watcher_offline`
+  add whether the item registered. ksni alone is not enough: on Plasma the
+  watcher is kded's and the host plasmashell's, so a panel that died leaves the
+  watcher, and `IsStatusNotifierHostRegistered` is always true there and on
+  GNOME. A host name is asked for on Plasma only (`XDG_CURRENT_DESKTOP`):
+  GNOME's extension owns none. `build()` waits up to 1 s for the bus's first
+  answer, so `available()` is right when it returns. On Windows
+  `tray::availability::windows` has a hidden top-level window (a message-only
+  one gets no broadcasts) that hears `TaskbarCreated`, looks 500 ms later (a
+  `NIM_MODIFY` of the tooltip fails with no icon) and adds the icon again until
+  it holds; `tray-icon` adds it once and does not look. Pinned on a private bus
+  by `tray::tests::availability`; the Windows half has no test.
 - **Dropping the `TrayIcon` removes the icon, then releases its callbacks** (#377).
   On Linux, ksni's own `Handle` does not stop the service when dropped (its loop
   ignores a closed request channel), so `TrayIcon`'s `Drop` sends ksni's
@@ -1357,7 +1428,7 @@ let tray = TrayIconBuilder::new()
   released by the next tray build or drop on the thread once the helper reports
   or disconnects — because an icon that may still be shown should keep working
   items; the cost is their memory meanwhile. Pinned by
-  `tray::tests::dropping_the_tray_shuts_the_service_down_before_releasing_the_callbacks`,
+  `tray::tests::shutdown::dropping_the_tray_shuts_the_service_down_before_releasing_the_callbacks`,
   `a_shutdown_that_outlasts_the_bound_keeps_the_callbacks_until_it_closes`, and
   two `#[ignore]`d live ones: `live_a_dropped_tray_leaves_the_status_notifier_watcher`
   (session bus) and `live_dropping_a_tray_under_a_hung_watcher_is_bounded`
@@ -1376,8 +1447,7 @@ let tray = TrayIconBuilder::new()
   ksni's default `false`, so an app started before its panel, or in an isolated
   session, got `CreateFailed(ServiceUnknown)` and ui-zoo-desktop panicked on its
   `expect`. `wait_for_host(false)` keeps the old spawn and maps `WontShow` and
-  the `ServiceUnknown` (matched by its D-Bus error name: rinch does not depend
-  on ksni's zbus) to `TrayError::NoHost`. Pinned on a private `dbus-daemon` by
+  the `ServiceUnknown` to `TrayError::NoHost`. Pinned on a private `dbus-daemon` by
   child processes (ksni reads `DBUS_SESSION_BUS_ADDRESS`):
   `a_tray_builds_without_a_watcher_and_registers_when_one_appears` (the late
   watcher is `hung_sni_watcher.py` without `--hang-first`; skipped, said on
@@ -1418,7 +1488,7 @@ Enable with `features = ["notifications"]` (off by default, no windowing needed;
 
 ### Global Hotkeys (optional)
 
-Enable with `features = ["global-hotkeys"]` (implies `windowing`, not `desktop`, #2435; off by default, adds no package to `Cargo.lock` — `hotkey::tests::the_backends_add_no_package_to_the_lock`). `rinch::hotkey::register(spec, |ev: &HotkeyEvent| …) -> Result<Hotkey, HotkeyError>` gives **press and release** of a system-wide shortcut on the main thread (one `batch` each, through `rinch_core::dispatch_main_callback`); `Hotkey::rebind`, drop unregisters, and a hotkey registered during a render dies with its component (the #183 menu rule: owner captured at registration, `on_cleanup` unregisters, a dead owner's report is dropped). Shortcut strings read their key through the menu's table (`menu::key_spelling_code`, shared — `every_menu_key_spelling_names_the_same_key_here` pins it) and add sided modifiers (`RightCtrl`), modifier-only bindings (last token a modifier), `Super` distinct from Ctrl, and any W3C `code`. `HotkeyCapture` turns the app's own key events into a shortcut for a settings field. Backends (`crates/rinch/src/hotkey/backend/`): Windows = a `WH_KEYBOARD_LL` hook whose proc only `PostThreadMessageW`s to its own pump thread (`LowLevelHooksTimeout`), plus `RegisterHotKey` to reserve (and swallow) plain chords and report `ERROR_HOTKEY_ALREADY_REGISTERED` as `Conflict`; each key-down first drops keys `GetAsyncKeyState` says are up (`Matcher::key_reconciled`) and a 100 ms poll runs while any key is believed down, so a key-up the hook missed (UIPI) neither strands a binding nor refuses the next chord. macOS = Carbon `RegisterEventHotKey` for plain chords (no permission), a listen-only `CGEventTap` started only for a modifier-only or sided binding (Input Monitoring; `permission()` / `request_permission()`); the tap reconciles modifiers against each event's flag bits and does not feed Caps Lock. Lock keys never count as a held key. X11 = `XGrabKey` to reserve chords (`BadAccess` → `Conflict`) + XInput2 raw key events for press/release; while our own grab is active the server sends core `KeyPress`/`KeyRelease` instead, which feed the same `Matcher`, with XKB detectable auto-repeat on (else a held chord was ~25 Released/Pressed pairs a second). Wayland = the GlobalShortcuts portal over raw zbus on a private thread inside a current-thread tokio runtime (not `ashpd`, which refuses to build with both its runtime features, and the workspace has one crate on each; zbus builds with both and then needs a tokio runtime, which the runtime gives either way). The app first names itself with `org.freedesktop.host.portal.Registry.Register` (KDE refuses an app with no id; the id needs an installed `.desktop` entry; `hotkey::set_app_id`, default the window's app id). When Register answers "App info not found", rinch writes a `NoDisplay=true` stub to `$XDG_DATA_HOME/applications/<id>.desktop` (`shell::rinch_runtime::ensure_desktop_entry`: skipped if a system or user entry exists, `create_new` so nothing is overwritten) and retries for up to 2 s; `hotkey::set_write_desktop_entry(false)` opts out. Combining `system-tray` and `file-dialogs` already puts zbus in tokio mode under rfd (#1526). The user binds in a system dialog, so `register` answers `Binding::Pending` and the outcome arrives as `Binding::SystemChosen`/`Declined` through `on_binding_change`. One session for the backend's life; commands queued in one turn are one BindShortcuts; a portal that will not re-bind gets a new session after everything held is released; a rebind opens ConfigureShortcuts on v2. A rebind bumps the entry's generation, which rides in the backend key (`backend_key`, bits 40+), so a report queued for the old binding is dropped. `HotkeyEvent::chorded` marks a `Released` after another key went down during the hold (toggle apps ignore it). Guide: `docs/src/guide/platform.md#global-hotkeys`. Example: `examples/global-hotkey-demo`.
+Enable with `features = ["global-hotkeys"]` (implies `windowing`, not `desktop`, #2435; off by default, adds no package to `Cargo.lock` — `hotkey::tests::the_backends_add_no_package_to_the_lock`). `rinch::hotkey::register(spec, |ev: &HotkeyEvent| …) -> Result<Hotkey, HotkeyError>` gives **press and release** of a system-wide shortcut on the main thread (one `batch` each, through `rinch_core::dispatch_main_callback`); `Hotkey::rebind`, drop unregisters, and a hotkey registered during a render dies with its component (the #183 menu rule: owner captured at registration, `on_cleanup` unregisters, a dead owner's report is dropped). Shortcut strings read their key through the menu's table (`menu::key_spelling_code`, shared — `every_menu_key_spelling_names_the_same_key_here` pins it) and add sided modifiers (`RightCtrl`), modifier-only bindings (last token a modifier), `Super` distinct from Ctrl, and any W3C `code`. `HotkeyCapture` turns the app's own key events into a shortcut for a settings field. Backends (`crates/rinch/src/hotkey/backend/`): Windows = a `WH_KEYBOARD_LL` hook whose proc only `PostThreadMessageW`s to its own pump thread (`LowLevelHooksTimeout`), plus `RegisterHotKey` to reserve (and swallow) plain chords and report `ERROR_HOTKEY_ALREADY_REGISTERED` as `Conflict`; each key-down first drops keys `GetAsyncKeyState` says are up (`Matcher::key_reconciled`) and a 100 ms poll runs while any key is believed down, so a key-up the hook missed (UIPI) neither strands a binding nor refuses the next chord. macOS = Carbon `RegisterEventHotKey` for plain chords (no permission), a listen-only `CGEventTap` started only for a modifier-only or sided binding (Input Monitoring; `permission()` / `request_permission()`); the tap reconciles modifiers against each event's flag bits and does not feed Caps Lock. Lock keys never count as a held key. X11 = `XGrabKey` to reserve chords (`BadAccess` → `Conflict`) + XInput2 raw key events for press/release; while our own grab is active the server sends core `KeyPress`/`KeyRelease` instead, which feed the same `Matcher`, with XKB detectable auto-repeat on (else a held chord was ~25 Released/Pressed pairs a second). Wayland = the GlobalShortcuts portal over raw zbus on a private thread inside a current-thread tokio runtime (not `ashpd`, which refuses to build with both its runtime features, and the workspace has one crate on each; zbus builds with both and then needs a tokio runtime, which the runtime gives either way). The app first names itself with `org.freedesktop.host.portal.Registry.Register` (KDE refuses an app with no id; the id needs an installed `.desktop` entry; `hotkey::set_app_id`, default the window's app id). When Register answers "App info not found", rinch writes a `NoDisplay=true` stub to `$XDG_DATA_HOME/applications/<id>.desktop` (`shell::rinch_runtime::ensure_desktop_entry`: skipped if a system or user entry exists, `create_new` so nothing is overwritten) and retries for up to 2 s; `hotkey::set_write_desktop_entry(false)` opts out. `system-tray` (ksni) puts zbus in tokio mode in any app with a tray, which is why rfd's portal dialogs run inside a runtime of rinch's own (`dialogs::portal_runtime`, #1526). The user binds in a system dialog, so `register` answers `Binding::Pending` and the outcome arrives as `Binding::SystemChosen`/`Declined` through `on_binding_change`. One session for the backend's life; commands queued in one turn are one BindShortcuts; a portal that will not re-bind gets a new session after everything held is released; a rebind opens ConfigureShortcuts on v2. A rebind bumps the entry's generation, which rides in the backend key (`backend_key`, bits 40+), so a report queued for the old binding is dropped. `HotkeyEvent::chorded` marks a `Released` after another key went down during the hold (toggle apps ignore it). Guide: `docs/src/guide/platform.md#global-hotkeys`. Example: `examples/global-hotkey-demo`.
 
 ### Reduced motion (#2209)
 
@@ -1473,7 +1543,7 @@ static array, so it has no hook.
 - **Not here:** rinch-web, where the browser evaluates the query. Smooth wheel
   scrolling does not follow the preference by itself.
 
-Tests: `rinch-dom/tests/reduced_motion_2209_tests.rs` (every form with either
+Tests: `rinch-dom/tests/it/reduced_motion_2209_tests.rs` (every form with either
 preference, a change restyling `load_css`, theme and `<style>` sheets, and the
 theme rule's 0.01ms transitions), the rewrite's unit tests,
 `rinch/tests/reduced_motion_2209.rs` (the override restyling a running window
@@ -1531,7 +1601,7 @@ ThemeProvider generates CSS variables:
 `-0`, `-1`, `-2` and `yellow-2` are near-white in both schemes, because the palette
 does not flip; a rule that names one paints a pale slab in the dark scheme. The
 light scheme's token values are exactly the shades the rules used before, so a move
-onto them changes nothing there: `crates/rinch/tests/light_variants_dark_scheme_2879.rs`
+onto them changes nothing there: `crates/rinch/tests/it/light_variants_dark_scheme_2879.rs`
 compares every light-scheme sample with a swatch of the old shade, and checks the
 dark scheme's fills are dark, its text reads (4.5:1) and rest, hover and active
 stay three colours.
@@ -1547,7 +1617,7 @@ midpoint (~0.2) would have flipped blue. A component with a `color` prop writes
 `color_utils::accent_vars` (Button through `style_string`'s
 `--rinch-button-color-contrast`), and its rule reads
 `var({prefix}-contrast, var(--rinch-primary-color-contrast))`. Alert's yellow
-keeps its `yellow-9` text. Each use carries a literal fallback (`var(--rinch-primary-color-contrast, white)`, `black` for Badge's yellow/lime), so a document with the component sheet and no theme paints what it painted before (the `css_hook_760`, `decorative_pseudo_773` and `overlay_animation_audit` shell tests load it that way). Pinned by `crates/rinch/tests/filled_contrast_2208.rs`
+keeps its `yellow-9` text. Each use carries a literal fallback (`var(--rinch-primary-color-contrast, white)`, `black` for Badge's yellow/lime), so a document with the component sheet and no theme paints what it painted before (the `css_hook_760`, `decorative_pseudo_773` and `overlay_animation_audit` shell tests load it that way). Pinned by `crates/rinch/tests/it/filled_contrast_2208.rs`
 (yellow primary reads 4.5:1 in both schemes; the default theme still paints
 white).
 
@@ -1560,18 +1630,45 @@ the components in `@layer rinch-components` after a `@layer rinch-theme,
 rinch-components;` statement, `Off` returns the theme plus
 `styles::generate_chrome_styles` (menu bar, borderless window, context menu:
 the shell reserves `MENU_BAR_HEIGHT` from the bar's rules). The bare-focus scan
-(`rules_have_bare_focus`, `style_resolution/mod.rs`) recurses into every rule
+(`rules_have_bare_focus`, `style_resolution/author_sheets.rs`) recurses into every rule
 with children (`CssRule::children`), so the theme's `:focus-visible` ring
 inside `@layer rinch-theme` still makes nodes focus-sensitive; it used to look
 only inside `@media` and `@supports`, and under `Layered` no ring painted. Stylo 0.22's servo
-build parses and cascades `@layer` (see `crates/rinch-dom/tests/style_sheet_order_2694_tests.rs`).
+build parses and cascades `@layer` (see `crates/rinch-dom/tests/it/style_and_selectors/style_sheet_order_2694_tests.rs`).
 The base styles must be layered with the components: their unlayered
 `button, input, select, textarea { color: inherit }` would otherwise outrank
-every layered component colour. Pinned by `crates/rinch/tests/component_layers_2208.rs`
+every layered component colour. Pinned by `crates/rinch/tests/it/component_layers_2208.rs`
 (layered paints like unlayered; a `button` rule outranks only the layered sheet;
 `Off` has no fill).
 
-**Generic font families are repaired on Android** (`crates/rinch-dom/src/fonts.rs`,
+**The base styles can be left out** (#3191). `ThemeProviderProps::base_styles`
+(`rinch_core::BaseStyles`): `Global` (the default) writes the theme as
+`generate_theme_css`, the variables then `generate_base_styles`; `Off` writes
+`rinch_theme::generate_island_css`: the `:root` block of custom properties
+without its one other declaration, `color-scheme`, which goes on
+`RINCH_MARKUP_SELECTOR` (`[class^="rinch-"], [class*=" rinch-"]`) instead,
+and without the `prefers-reduced-motion` rule `generate_css_variables` writes
+after it (it matches `*`). A `color-scheme` on `:root` is the page's: a
+light island turned a dark host's form controls, scrollbars and canvas light.
+Scoped to rinch's markup, the components' native parts (scrollbars, a field's
+caret and selection) still follow the theme's scheme, as their
+`--rinch-*` colours do. It is for an
+island in a page with its own stylesheet (`docs/src/guide/wasm.md`, "An island
+on a page you did not style"): the theme `<style>` is appended to `<head>` after
+the page's sheets, so a base rule replaced the page's rule of the same
+specificity (body colour, heading margins, link decoration, colour scheme).
+With `Off` the sheet declares nothing on the page: its one page-level rule is
+`:root` with custom properties only, and every other rule is rinch-scoped.
+Pinned by `crates/rinch/src/theme_css/tests.rs` (every declaration of a rule
+that is not rinch-scoped is a `--*` property, under `ComponentStyles::Off`
+and `Layered`, both schemes; the scheme rule is rinch-scoped),
+`crates/rinch-theme/src/css.rs`'s `island_css_moves_the_color_scheme_off_root`,
+and `crates/rinch-web/tests/it/document/island_base_styles_3191.rs` (a dark page's
+computed root `color-scheme` and `font-size`, `input` scheme and sizing, body,
+`h1` and link styles are unchanged by an `Off` island and changed by a
+`Global` one; the island's `rinch-` element gets the theme's scheme).
+
+**Generic font families are repaired on Android** (`crates/rinch-dom/src/fonts/repair.rs`,
 issue #322). fontique maps the `monospace` slot to the literal name `"monospace"`,
 which `/system/fonts` is not indexed under, so the slot is empty and `<code>`,
 `<pre>` and the whole default `font_family_monospace` stack render proportional.
@@ -1752,6 +1849,138 @@ covers them); the system-font refresh above repaints in full anyway. Pin:
 `crates/rinch/src/app/late_font_2749_tests.rs` (software pixels against a fresh
 app, before and after a later partial frame; the GPU frame's rects).
 
+**Which characters draw no ink** (`rinch::font::inkless_chars`, core in
+`rinch_dom::ink`, #3148). One registration path: `PendingFont::register_on`
+(`crates/rinch/src/font/registry.rs`, moved out of `RinchApp`) puts a face on
+every context — each document's, the hit-test one, and the query's. An app's
+`pending_fonts` is an `AppFontList`, which also records each face in the
+process's `FontRegistry` (`REGISTRY`) and takes them out when it drops, so owned
+bytes still die with their app (#2101); the drop also clears the query's cached
+context. It records the creating thread's `FontDefaults` (set before any app is
+made) per app, and takes them out on drop: a query answers with the defaults of
+the most recently made live app, so a dropped app's never answer. The registry
+also holds the query's context behind a `Mutex` (parley's `FontContext` is
+`Send`): `new_font_context` plus the distinct faces in order, rebuilt when the
+faces' generation, the system-font generation or the defaults change. A test
+makes its own `FontRegistry` (`AppFontList::new_in`), since every `RinchApp`
+any test makes joins the process's. It shapes with `parley_text_family` (stack
+finishing, #1204's emoji stack) and reads each glyph through skrifa.
+
+A glyph is inked only if **every painter compiled in that can draw it draws
+ink**, and each painter is asked through its own code where it can be
+(`rinch_dom::ink::painters`). Every verdict can only take ink away: a glyph a
+painter cannot be asked about, or could not rasterise, is inkless, because
+the caller (Postrinch's rule field) refuses inkless characters, and a false
+"inked" would let hidden text through. Two review rounds of #3150 found a copy of the
+painters' source choice that had drifted (COLRv1 under swash, an sbix `dupe`),
+and the shared code then showed a third (a byte-aligned CBDT mask, which Vello
+skips). **Vello:** the fork's `GlyphSources::get` (COLR, else the bitmap
+`glyph_for_size` picks for the run's font size, else the outline) and
+`bitmap_image` (`None` where `draw` skips a bitmap), which `DrawGlyphs::draw`
+itself calls (joeleaver/vello-fork#15; the fork's `glyph_source::tests` pins
+that `draw` follows `get`). **The software painter** (swash, every desktop
+build, and the Vello painter's atlas for a face without colour tables, as
+`GlyphAtlas::face_has_color` decides): the glyph is rasterised through
+`GlyphAtlas::lookup` on a private atlas, the painters' own entry to
+`rasterise`, and has ink if every mask has a pixel of ink
+(`ink::tests` pins that this matches what `TinySkiaPainter` paints, glyph by
+glyph, in every variant). **Ink is a pixel of at least 32/255** (about 1/8
+opacity; `ink::painters::MIN_INK_ALPHA`, one constant every check reads: the
+software masks' coverage and alpha, the bitmaps Vello decodes, the bound on an
+outline's coverage under Vello, and the brush alpha `ink/colr.rs` vouches
+for). Until the fourth review of #3150 it was any non-zero alpha, so a glyph
+that drew only a trace (a layer at 1/255, an outline a tenth of a pixel wide)
+counted as ink. `Looked::Failed` (swash failed, or the COLR painter's `Colr::OverLimit`
+past its 1024² pixel cap or 64 MiB byte budget) is "could not judge" and so
+inkless. **COLR (v0 and v1)** is never read from the table any more: the
+third review of #3150 found the table model ignored transforms, composites
+and clip intersection (a `clear` composite, a `PaintScale(0, 0)`, a clip box
+missing its clip glyph were all "inked"). A COLR glyph is judged by the
+software COLR painter's pixels (#3151, through `lookup`, whether or not
+swash draws that face in the build); Vello's COLR drawing departs from the
+spec (#3153: blend modes as source-over, mirrored sweeps, an untransformed
+`fill` rectangle) and is not modelled. `ink/colr.rs` only vouches that Vello
+inks every pixel the software painter inks, for graphs made of finite
+transforms, clip boxes and `fill_glyph`s whose brush is uniformly visible
+(every stop at least 32/255 as Vello resolves the palette, the entry's
+alpha times the paint's; a fainter brush could only reach ink together with
+others, which is not modelled; a linear gradient
+with distinct ends, a radial one whose circles nest, an invertible brush
+transform) or invisible to both: every COLRv0 glyph and the usual COLRv1
+emoji shapes. A composite, a bare clip glyph, a sweep or a paint error is not
+vouched for, and the glyph is inkless; so is every COLR glyph in a build
+without `glyph-atlas` (no software painter to ask). **Sizes:** a strike is
+taken from just above the next smaller ppem up to its own, so the glyph is
+asked at 16px, at every strike ppem either painter reads (and each bitmap's
+`ppem_y`, which `glyph_for_size` also compares), above the largest, and, for a
+COLR glyph, at 512px (`COLR_CAP_SIZE`: the COLR painter's caps grow with the
+size). That covers each painter's choice of source at every size, not how a
+source scales between those sizes (a faint, sparse bitmap averaged down can
+round to nothing; a COLR graph above 512 device px can pass the caps). Swash
+is asked hinted and not at all four sub-pixel buckets for an outline, at the
+four buckets only for a COLR glyph (never hinted), and once for a colour
+strike's bitmap (drawn from the size alone); no darkening or synthesis, grey
+masks. Blank at any of them is blank. Ink on Vello's source: a pixel of the
+decoded image of at least that alpha, placed at a finite scale (a strike
+claiming 0 ppem is not), and an outline whose box can cover a pixel to that
+alpha at the size asked (`min(w, 1) * min(h, 1)` in pixels bounds an
+area-coverage rasteriser). The box is an upper bound, not the coverage: an
+outline enclosing no area inside a large box passes it. With `glyph-atlas`
+swash's mask decides; without it the box is the only outline check and such
+a glyph is "inked", a documented limit of builds without the software
+painter. **Per character** (`ink/drawn.rs`): a default-ignorable is inkless
+(harfrust hides it). The units judged are parley's clusters (a ligature's
+clusters together), joined where a hidden ignorable joins them, and their
+glyphs exclude the ones standing in for hidden ignorables. Those are found
+by shaping the run again with harfrust with `REMOVE_DEFAULT_IGNORABLES`. The
+inputs are parley's, read where parley reads them: the run's text with the
+rest as context, monotone-characters clusters, the run's face, size and
+direction (its bidi level), its style's locale as the language, and a shaper
+instance from its synthesis's variation settings; `inkless_chars` sets no
+features, `font-variation-settings` or letter spacing, so parley adds none.
+The script is the exception: parley shapes with its segment's script,
+resolved over the whole text, and a parley `Run` does not report it, so
+harfrust guesses it from the run's own characters (they differ for a run of
+characters with no script of their own, which parley gives the script before
+them; a fork accessor for the run's script would close this). The flag
+deletes exactly the glyphs harfrust would replace with the space glyph and
+nothing else. The same shaping without the flag must equal what parley
+drew per unit (glyphs compared as a multiset: parley gathers an RTL unit's
+clusters in visual order), and each flagged cluster must be whole unflagged
+clusters less only space glyphs; otherwise (a newline parley elides, a
+script that shaped differently) the run's units are parley's with nothing
+set apart, which only judges more strictly. The checks walk each tiling
+once (`drawn::Walk`), so a run costs time linear in its clusters; gathering
+each flagged cluster by a search from the run's start was quadratic, and a
+100,000-character line took seconds (`setting_apart_is_linear_in_the_clusters`
+counts the steps). A unit with no glyph left is inkless. A unit of
+one non-ignorable character whose ignorables were all set apart (one glyph
+each) is inked if any glyph left has ink. Any other character needs every
+glyph left in its unit inked and its own glyph through the face's cmap
+(`.notdef` where unmapped). The fifth review found the earlier rule, which
+passed over "the space glyph at zero advance" once per default-ignorable
+character, unsound: a face whose cmap14 maps `a` + U+FE00 to an empty,
+zero-advance space glyph drew nothing for `a` and the rule skipped that
+glyph as the selector's (`Rinch Ink Test Vs` pins it, with the GSUB form
+`b` + U+200D and a joiner substituted to an inked glyph beside a blanked
+base). Left open, and documented: a ligature that draws ink but none for one
+of its characters (`ab` drawn as `a` alone), which no table can tell; the
+faces are the system's and the app's, so typed text cannot add one. Off the UI thread it sets the
+app's defaults on the calling thread for the call (`AdoptedDefaults`) and
+restores them, because `finish_stack` and `new_font_context` read the
+thread-local ones. Pins:
+`crates/rinch-dom/tests/it/text_and_fonts/inkless_chars_3148_tests.rs` (generated
+faces, `assets/fonts/ink-test/make_fonts.py`: COLRv0 and COLRv1 glyphs, CBDT
+PNG, 0 ppem, and bit- and byte-aligned mask strikes, sbix strikes and a
+`dupe`, glyphs at 31/255 and 32/255 and a tiny outline, and a face whose
+`ccmp` blanks a base before a mark; and #3151's `colr-test` face),
+`crates/rinch-dom/src/ink/tests/faint.rs` (each painter's half on both sides
+of the threshold), `crates/rinch-dom/src/ink/tests/colr_glyphs.rs`
+(each COLR verdict, a refused raster, the 0 ppem strike) and `crates/rinch/src/font/ink/tests.rs`
+(an app's face, off thread, gone with the app; the rebuild after a face is
+pushed; adopting and restoring defaults; a dropped app's defaults). Not on the
+web: the browser's glyphs are not readable.
+
 **The watch (#2537)** is kernel notification, not polling. Its paths are the
 scan's own: `rinch_dom::fonts::system_font_paths()` reads fontique's
 `Collection::system_font_paths` (parley-fork, `FcConfigGetConfigFiles`,
@@ -1811,9 +2040,9 @@ compares every `GenericFamily::all()` slot in both contexts).
 An explicit claim (`AppFont::sans_serif`, `with_generics`) still prepends. The
 pins are in `crates/rinch/src/app/font_tests.rs` (bare no-system-fonts
 contexts, plus the desktop shape against the platform's map),
-`crates/rinch/tests/embed_fonts_2101_2102.rs`, `rinch-dom`'s
-`fonts::tests::data_fill` (the emoji fixture, and a symbol face cut from it)
-and, in Chrome, `embed_web_fonts_2102.rs` (in both CI wasm embed steps);
+`crates/rinch/tests/main_thread/embed_fonts_2101_2102.rs`, `rinch-dom`'s
+`fonts::repair::tests::data_fill` (the emoji fixture, and a symbol face cut from it)
+and, in Chrome, `tests/it/embed_web_fonts_2102.rs` (in both CI wasm embed steps);
 their text fixtures are Inter with its `name` table and class rewritten
 (`crates/rinch/tests/support/font_variants.rs`).
 
@@ -1924,7 +2153,7 @@ platform's slot, so CI (DejaVu, no Times or Arial) is unchanged. A claim
 `FontDefaults` is per thread (`set_font_defaults`); `App::font_defaults` sets it
 on the UI thread before the first document, and an embedder calls
 `rinch::font::set_font_defaults` before building its context. The pins are
-`fonts::tests::finish_stack` and `fonts::tests::system_substitutes` (bare
+`fonts::stack::tests::finish_stack` and `fonts::substitute::tests::system_substitutes` (bare
 contexts with stand-ins registered under the real names and, for the
 substitutes, a stand-in for fontconfig's answers, so they are
 host-independent), `tests/fontconfig_metric_aliases_2336.rs` (fontconfig on a
@@ -1947,7 +2176,7 @@ font chosen by per-character fallback (`MatchFamilyStyleCharacter`) or the
 last-resort font: request ≥ 600 and the typeface not bold.
 This is the selection side (`Run::synthesis().embolden()`); painting the
 embolden is the painters'. Pinned by fontique's tests,
-`tests/faux_bold_threshold_2343.rs` (registered) and the fontconfig test above
+`tests/it/text_and_fonts/faux_bold_threshold_2343.rs` (registered) and the fontconfig test above
 (system).
 
 **fontconfig: a font is in every family it lists** (parley fork, #2294).
@@ -2046,12 +2275,25 @@ would break CSS semantics and make desktop diverge from rinch-web.
   `native` (rfd, every dialog) and `web` (wasm32: `message` /
   `MessageDialogBuilder` / `MessageLevel` over `window.alert` /
   `window.confirm`). `rfd` is a `cfg(not(target_arch = "wasm32"))` dependency,
+  and so is tokio, which `file-dialogs` builds for the portal runtime below,
   so `file-dialogs` on wasm links no crate, and the module is compiled on
   wasm32 with or without that feature (`lib.rs`:
   `cfg(any(feature = "file-dialogs", target_arch = "wasm32"))`, #1821). Pin
   (built without `file-dialogs`, rinch-web's dev-dependency):
-  `rinch-web/tests/confirm_dialog_1773.rs` (stubs `window.confirm`/`alert`; a
+  `rinch-web/tests/it/document/confirm_dialog_1773.rs` (stubs `window.confirm`/`alert`; a
   real one would block headless Chrome).
+- **The portal runtime (#1526).** On Linux and the BSDs rfd shows every dialog
+  through the XDG portal (ashpd over zbus) and blocks on it with pollster on
+  the caller's thread. zbus has one mode per build, the union of every crate's
+  features; in tokio mode (ksni for `system-tray`, ashpd's defaults, any app's
+  own zbus) it spawns with `tokio::spawn`, which panicked outside a runtime
+  ("there is no reactor running"). `dialogs/portal_runtime.rs` keeps one
+  multi-thread runtime (one worker, `rinch-dialogs`) for the process and enters
+  it around each rfd call (`rinch::dialogs` and `file::FilePicker`); one for the process because ashpd caches its
+  connection in a static whose tasks live on the runtime that made it. Pin:
+  `dialogs::portal_runtime::tests::a_portal_call_works_in_either_zbus_mode`
+  (a private `dbus-daemon`, the call rfd makes; `RINCH_1526_ZBUS_MODE` asserts
+  the mode, run in both by the `feature-gated` shard).
 - **`rinch::init_logging()`** (`crates/rinch/src/logging.rs`): desktop (and
   the `android` feature on a non-Android host) = tracing-subscriber `fmt` to
   stderr, ANSI only when `stderr().is_terminal()`, `RUST_LOG` else the given
@@ -2135,7 +2377,7 @@ would break CSS semantics and make desktop diverge from rinch-web.
   module memory are cached and re-made when `memory.buffer` changes identity (growth detaches the
   old buffer) or the render pointer moves.
 - **Tests**: `dsp_web::tests` renders through an `OfflineAudioContext` (`open_dsp_output_in`, test
-  only) and reads samples per channel. `tests/dsp_web.rs` covers order, rate, quanta, every failure
+  only) and reads samples per channel. `tests/it/dsp_web.rs` covers order, rate, quanta, every failure
   route (with a hand-assembled module for the ABI-version check) and the queue bounds. These run
   in CI's existing `cargo test -p rinch-av --features audio,camera --target wasm32-unknown-unknown`,
   under the autoplay-allowing `webdriver.json`.

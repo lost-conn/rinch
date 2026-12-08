@@ -43,7 +43,8 @@ web-sys = { version = "0.3", features = [
 ] }
 
 [dev-dependencies]
-rinch-core = { workspace = true }
+# `test-util` for `log_capture::capture_events`, which the prune-log test uses.
+rinch-core = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
@@ -52,6 +53,6 @@ tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 #     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
 #     cargo test -p rinch-ws --target wasm32-unknown-unknown
 # Set RINCH_WS_TEST_URL at build time to a server like the one in
-# tests/web_subprotocols_1773.rs's doc to run the live half too.
+# tests/it/web_subprotocols_1773.rs's doc to run the live half too.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

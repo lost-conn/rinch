@@ -59,7 +59,7 @@ touches a `Signal`: clicks dispatch to the main thread, marks arrive through
 after the reactive runtime's own locals (a `TrayIcon` in one, holding its
 watchers) skips disposal: `ScopeInner`'s `Drop` asks `disposal_available()` and
 marks itself disposed, because disposing then panicked inside a TLS destructor
-and aborted the process (`rinch-core/tests/review_1527_scope_tls.rs`).
+and aborted the process (`rinch-core/tests/it/review_1527_scope_tls.rs`).
 
 **Callback lifetime (#183).** A callback belongs to the component that *created*
 it — the scope rendering when `on_click` was called, where the closure captured
@@ -211,7 +211,51 @@ classifies through `RinchApp::key_owner` (the arbiter's `FocusTarget`) in
 `RinchApp::try_menu_shortcut`, which the shell calls with winit's `text`; the
 web through `menu_bar::key_target_owner` on the keydown's
 `composedPath()[0]` — not `activeElement`, the host of a shadow-root field —
-and `getModifierState("AltGraph")`. The `<input>` type list is one function,
+and `key_layout::web_alt_graph_text`, which asks the same `is_alt_graph_text`
+with `getModifierState("AltGraph")` as the platform fact and, for what the key
+types without AltGr (which a browser does not report), the page's
+`key_layout::KeyLayout`. **At the press's Shift level**: a browser's `key` for
+an AltGr press that types nothing falls back to the key's own character with
+Shift applied (German AltGr+Shift+1 reports `"!"`), and desktop, whose `text` is
+then empty, reads that press as the chord, so the web compares `"!"` with the
+key's Shift character, not with `"1"`. The table is learned per `code` from
+the layout's own presses (`key_layout::note_press`, called by both keydown
+listeners, and noted once per keydown however many listeners see it: plain
+presses for the plain level, Shift-only ones for the Shift level). Three kinds
+of press teach nothing, because their `key` is not what the key types: a
+composing press (the input method's); the press after a dead key (its `key` is
+the composed character: on Windows US-International `'` then `a` reports
+`"á"` for `KeyA`, which AltGr+A types too, so learning it would turn that
+AltGr text into the Mod-Alt-A chord; `^` then `2` reports `"²"` and would drop
+the digit fallback), while modifier keydowns in between keep the dead key
+pending; and any press with CapsLock on (French AZERTY's CapsLock makes the
+digit row type digits, over the seeded `&`, and inverts the Shift level). The
+table is seeded from `navigator.keyboard.getLayoutMap()` where it exists
+(Chromium) — asked at the first mount (`install_before_build`), so the map is
+in before the page's first key — and a seed never replaces a learned entry.
+The map has **only the plain level**, so the Shift level is learned from
+Shift-only presses alone, and until then it is the US fallback: German
+AltGr+Shift+2 types nothing and Chrome reports the key's Shift character
+`"`, which differs from the US fallback `@`, so before a Shift+2 press has
+taught the page that press is text and the app's Mod-Alt-Shift-2 chord is
+missed — the safe direction (below). `__forget_key_layout` (tests) also
+advances the table's generation, so a layout map asked before the forget that
+resolves after it seeds nothing. Else the US
+character of a `KeyX` / `DigitN` code (Shift+`DigitN`: `!@#…`), except that
+the digit fallback is dropped once any plain digit-row press typed a
+non-digit (Lithuanian `ą č ę …`, French `& é " …`). **Which way an unknown key
+errs:** before a key's first plain press, Firefox and Safari (no layout map)
+judge it by the fallback, so on a layout where AltGr+N types N itself
+(Lithuanian digits) an app's Mod-Alt-N chord takes that press and the
+character is swallowed, until the user has typed on the digit row once (any
+digit key then drops the fallback for the row) or pressed that key plainly.
+With no fallback the error is the other way, a missed chord, and that is the
+safer one: the command still has its menu entry or button, the swallowed
+character has no other way in. The fallback is kept for the case that needs
+it (review of #3074: German and Polish right-Alt+1 report AltGraph with `key`
+`"1"` and are the chord). Pins: `rinch-web/tests/it/components/menu_bar_bare_chord.rs`,
+`rinch-web/tests/it/editor/editor_mod_key_3062.rs`, `rinch-web/tests/it/focus/key_layout_map_3062.rs`,
+`rinch-web/src/key_layout_tests.rs`. The `<input>` type list is one function,
 `rinch::menu::input_type_takes_text`.
 
 **AltGr text reaches the field as text** (#934, Windows): the shell keeps `text` on a
@@ -233,7 +277,7 @@ offers bare key equivalents ahead of `keyDown:` (assumed yes), and the Windows
 label rendering. Pins: `app/menu_chord_text_focus_1169_tests.rs`,
 `app/menu_chord_owner_tests.rs`, `menu/mod.rs`'s
 `each_owner_keeps_its_own_bare_keys_…` and
-`native_accelerators_are_withheld_…`, `rinch-web/tests/menu_bar_bare_chord.rs`.
+`native_accelerators_are_withheld_…`, `rinch-web/tests/it/components/menu_bar_bare_chord.rs`.
 
 **The chords a web bar arms come back down when its root unmounts** (issue #805).
 `register_menu_shortcuts` returns a `MenuBarChords` token that
@@ -392,10 +436,13 @@ past its last item closes it and goes on, as the WAI-ARIA menu button does;
 `node_type()`, which rinch-web does not implement.
 
 Pins: `rinch/src/app/menu_sub_2214_tests.rs` (desktop, real layout, manual timer
-backend), `rinch-web/tests/menu_sub_2214.rs` (Chrome and Firefox),
+backend), `rinch-web/tests/it/components/menu_sub_2214.rs` (Chrome and Firefox),
 `dropdown_menu_sub::tests` (`decide`).
 
 ## Keyboard Shortcuts (built-in)
 
-- `Alt + I` - Toggle inspect mode (hover highlight for element info)
-- `F12` - Toggle DevTools window
+- `F12` - Toggle DevTools window (debug builds by default; `App::devtools`, `RINCH_DEVTOOLS`). The only app-level shortcut rinch claims for itself; inspect mode is the DevTools window's Inspect button (`Alt + I` was removed in #3062)
+
+Every other key rinch handles itself (field and editor keys, popups,
+components, the web backend), with its precedence against an app's handlers,
+is inventoried in `docs/design/keyboard-shortcuts-audit.md` (2026-11-24).

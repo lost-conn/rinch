@@ -839,6 +839,7 @@ fn closing_the_select_popup_releases_its_exemption() {
             .unwrap()
             .borrow()
             .tree
+            .scroll
             .scroll_lock_exempt
             .len(),
         1,
@@ -852,6 +853,7 @@ fn closing_the_select_popup_releases_its_exemption() {
             .unwrap()
             .borrow()
             .tree
+            .scroll
             .scroll_lock_exempt
             .is_empty(),
         "the exemption goes with the popup"
@@ -986,7 +988,7 @@ fn nodes_with_class(app: &RinchApp, class: &str) -> Vec<u64> {
             continue;
         };
         if node
-            .attributes
+            .attributes()
             .get("class")
             .is_some_and(|c| c.split_whitespace().any(|c| c == class))
         {

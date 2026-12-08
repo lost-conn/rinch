@@ -767,7 +767,7 @@ fn span_attr(tree: &NodeTree, id: RawNodeId, name: &str) -> Option<usize> {
     if !matches!(n.tag(), Some("td" | "th")) {
         return None;
     }
-    n.attributes.get(name)?.trim().parse().ok()
+    n.attributes().get(name)?.trim().parse().ok()
 }
 
 /// A cell's or column's contribution to its column: `width`, grown to the
@@ -869,7 +869,10 @@ impl RinchDocument {
         let cs = &self.tree.nodes[node_id].computed_style;
         if cs.table_part == TablePart::None {
             if qualifies_as_host(&self.tree, node_id) {
-                self.tree.nodes[node_id].computed_style.table_part = TablePart::Table;
+                self.tree.nodes[node_id]
+                    .computed_style
+                    .make_mut()
+                    .table_part = TablePart::Table;
                 self.owe_table(node_id);
                 // The table it stands in, if any, now holds it as a cell.
                 if let Some(p) = self.tree.nodes[node_id].parent {
@@ -895,7 +898,7 @@ impl RinchDocument {
         };
         let part = self.tree.nodes[block].computed_style.table_part;
         if part == TablePart::None && qualifies_as_host(&self.tree, block) {
-            self.tree.nodes[block].computed_style.table_part = TablePart::Table;
+            self.tree.nodes[block].computed_style.make_mut().table_part = TablePart::Table;
             self.owe_table(block);
         } else if is_host(&self.tree.nodes[block]) {
             self.owe_table(block);
@@ -903,10 +906,10 @@ impl RinchDocument {
     }
 
     fn owe_table(&mut self, table: RawNodeId) {
-        if self.tree.tables_owed.last() != Some(&table) {
-            self.tree.tables_owed.push(table);
+        if self.tree.blocks.tables_owed.last() != Some(&table) {
+            self.tree.blocks.tables_owed.push(table);
         }
-        self.tree.layout_dirty = true;
+        self.tree.invalidation.layout_dirty = true;
     }
 
     /// A block that stood for a table ([`Self::note_table_host`]) and no
@@ -920,10 +923,10 @@ impl RinchDocument {
                 DisplayValue::Block | DisplayValue::ListItem | DisplayValue::InlineBlock
             )
         {
-            node.computed_style.table_part = TablePart::None;
+            node.computed_style.make_mut().table_part = TablePart::None;
         }
         let placed = node.table_box.take().map(|b| b.placed).unwrap_or_default();
-        self.tree.tables.retain(|&t| t != host);
+        self.tree.blocks.tables.retain(|&t| t != host);
         self.show_blank_runs(host);
         for id in placed.into_iter().chain([host]) {
             let Some(n) = self.tree.nodes.get_mut(id) else {
@@ -932,7 +935,7 @@ impl RinchDocument {
             n.table_cell = None;
             self.rewrite_taffy_style(id);
         }
-        self.tree.layout_dirty = true;
+        self.tree.invalidation.layout_dirty = true;
         if let Some(p) = self.tree.nodes[host].parent {
             self.note_table_children_changed(p);
         }
@@ -956,10 +959,10 @@ impl RinchDocument {
             .then_some(parent)
         });
         if let Some(table) = owed
-            && self.tree.tables_owed.last() != Some(&table)
+            && self.tree.blocks.tables_owed.last() != Some(&table)
         {
-            self.tree.tables_owed.push(table);
-            self.tree.layout_dirty = true;
+            self.tree.blocks.tables_owed.push(table);
+            self.tree.invalidation.layout_dirty = true;
         }
     }
 
@@ -967,10 +970,10 @@ impl RinchDocument {
     /// every layout compute. A rebuild writes only the Taffy styles that
     /// moved, so a rebuild that changes nothing dirties nothing.
     pub(crate) fn resolve_tables(&mut self) {
-        if self.tree.tables_owed.is_empty() {
+        if self.tree.blocks.tables_owed.is_empty() {
             return;
         }
-        let mut owed = std::mem::take(&mut self.tree.tables_owed);
+        let mut owed = std::mem::take(&mut self.tree.blocks.tables_owed);
         owed.sort_unstable();
         owed.dedup();
         for id in owed {
@@ -986,7 +989,7 @@ impl RinchDocument {
                 if !qualifies_as_host(&self.tree, id) {
                     continue;
                 }
-                self.tree.nodes[id].computed_style.table_part = TablePart::Table;
+                self.tree.nodes[id].computed_style.make_mut().table_part = TablePart::Table;
                 if let Some(p) = self.tree.nodes[id].parent {
                     self.note_table_children_changed(p);
                 }
@@ -998,8 +1001,8 @@ impl RinchDocument {
     }
 
     fn rebuild_table(&mut self, table: RawNodeId) {
-        if !self.tree.tables.contains(&table) {
-            self.tree.tables.push(table);
+        if !self.tree.blocks.tables.contains(&table) {
+            self.tree.blocks.tables.push(table);
         }
         let s = structure_of(&self.tree, table);
         let rows: Vec<&Row> = s.head.iter().chain(&s.body).chain(&s.foot).collect();
@@ -1120,7 +1123,7 @@ impl RinchDocument {
             let elements: Vec<RawNodeId> = if kids.is_empty() { vec![c] } else { kids };
             for e in elements {
                 let n = self.tree.nodes[e]
-                    .attributes
+                    .attributes()
                     .get("span")
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(1usize)
@@ -1155,7 +1158,9 @@ impl RinchDocument {
             .as_mut()
             .and_then(|b| b.base.take())
         {
-            write_sides(&mut self.tree.nodes[table].computed_style, &base);
+            if sides_of(&self.tree.nodes[table].computed_style) != base {
+                write_sides(self.tree.nodes[table].computed_style.make_mut(), &base);
+            }
         }
 
         // Captions take the whole width, above or below every row.
@@ -1242,7 +1247,7 @@ impl RinchDocument {
                 let style = self.taffy_style_from_computed(id);
                 if let Some(t) = self.tree.nodes[id].taffy_id {
                     let _ = self.tree.taffy.set_style(t, style);
-                    self.tree.layout_dirty = true;
+                    self.tree.invalidation.layout_dirty = true;
                 }
             }
         }
@@ -1270,7 +1275,7 @@ impl RinchDocument {
             slot.shift = old.shift;
             slot.kids_shift = old.kids_shift;
             if old.under != slot.under {
-                self.tree.paint_dirty_nodes.push(id);
+                self.tree.damage.paint_dirty_nodes.push(id);
             }
         }
         self.tree.nodes[id].table_cell = Some(Box::new(slot));
@@ -1288,7 +1293,7 @@ impl RinchDocument {
         self.apply_table_style(id, &mut style);
         if style != old {
             let _ = self.tree.taffy.set_style(t, style);
-            self.tree.layout_dirty = true;
+            self.tree.invalidation.layout_dirty = true;
             self.mark_atomic_inline_dirty(id);
             self.tree.perf.bump(crate::perf::Counter::TaffyStyleChanges);
         }
@@ -1605,7 +1610,12 @@ impl RinchDocument {
             let bx = n.table_box.get_or_insert_with(Default::default);
             *bx.base.get_or_insert(cur)
         };
-        write_sides(&mut self.tree.nodes[table].computed_style, &[NO_SIDE; 4]);
+        if sides_of(&self.tree.nodes[table].computed_style) != [NO_SIDE; 4] {
+            write_sides(
+                self.tree.nodes[table].computed_style.make_mut(),
+                &[NO_SIDE; 4],
+            );
+        }
 
         // `h[y][x]`: the edge above row y of column x. `v[y][x]`: left of it.
         let mut h = vec![vec![NO_SIDE; nc]; nr + 1];
@@ -1687,9 +1697,9 @@ impl RinchDocument {
             let top = if y0 == 0 { hidden(h[0][x0]) } else { NO_SIDE };
             let left = if x0 == 0 { hidden(v[y0][0]) } else { NO_SIDE };
             let sides = [top, right, bottom, left];
-            let cs = &mut self.tree.nodes[*id].computed_style;
-            if sides_of(cs) != sides {
-                write_sides(cs, &sides);
+            // Compared before the write, which copies a shared style.
+            if sides_of(&self.tree.nodes[*id].computed_style) != sides {
+                write_sides(self.tree.nodes[*id].computed_style.make_mut(), &sides);
                 let px = |s: BorderSide| length(s.width.to_px());
                 if let Some(t) = self.tree.nodes[*id].taffy_id
                     && let Ok(old) = self.tree.taffy.style(t).cloned()
@@ -1702,9 +1712,9 @@ impl RinchDocument {
                         left: px(left),
                     };
                     let _ = self.tree.taffy.set_style(t, st);
-                    self.tree.layout_dirty = true;
+                    self.tree.invalidation.layout_dirty = true;
                 }
-                self.tree.paint_dirty_nodes.push(*id);
+                self.tree.damage.paint_dirty_nodes.push(*id);
             }
         }
         if let Some(t) = self.tree.nodes[table].taffy_id
@@ -1714,7 +1724,7 @@ impl RinchDocument {
             let mut st = old;
             st.border = taffy::Rect::length(0.0);
             let _ = self.tree.taffy.set_style(t, st);
-            self.tree.layout_dirty = true;
+            self.tree.invalidation.layout_dirty = true;
         }
     }
 
@@ -1722,17 +1732,17 @@ impl RinchDocument {
     /// runs between the rows and cells of the rest ([`Self::hide_blank_runs`]),
     /// before the root compute.
     pub(crate) fn tidy_tables(&mut self) {
-        if self.tree.tables.is_empty() {
+        if self.tree.blocks.tables.is_empty() {
             return;
         }
         let nodes = &self.tree.nodes;
-        self.tree.tables.retain(|&id| {
+        self.tree.blocks.tables.retain(|&id| {
             nodes
                 .get_live(id)
                 .is_some_and(|n| n.computed_style.table_part == TablePart::Table)
         });
-        for i in 0..self.tree.tables.len() {
-            let id = self.tree.tables[i];
+        for i in 0..self.tree.blocks.tables.len() {
+            let id = self.tree.blocks.tables[i];
             self.hide_blank_runs(id);
         }
     }
@@ -1755,7 +1765,7 @@ impl RinchDocument {
                 let mut st = old;
                 st.display = taffy::Display::Block;
                 let _ = self.tree.taffy.set_style(t, st);
-                self.tree.layout_dirty = true;
+                self.tree.invalidation.layout_dirty = true;
             }
         }
     }
@@ -1815,20 +1825,20 @@ impl RinchDocument {
         let shift = std::mem::take(shift);
         if shift != 0.0 {
             let top = node.computed_style.padding_top.to_px() - shift;
-            node.computed_style.padding_top = if top == 0.0 {
+            node.computed_style.make_mut().padding_top = if top == 0.0 {
                 LengthPercentageValue::Zero
             } else {
                 LengthPercentageValue::Length(top)
             };
         }
-        self.tree.cells_to_align.push(id);
+        self.tree.blocks.cells_to_align.push(id);
     }
 
     /// Apply `vertical-align` to every cell read back this layout. See the
     /// module docs.
     pub(crate) fn align_table_cells(&mut self) {
         let mut baseline_tables: Vec<RawNodeId> = Vec::new();
-        for id in std::mem::take(&mut self.tree.cells_to_align) {
+        for id in std::mem::take(&mut self.tree.blocks.cells_to_align) {
             if self.tree.contains(id)
                 && let Some(table) = self.align_table_cell(id)
                 && !baseline_tables.contains(&table)
@@ -1939,7 +1949,7 @@ impl RinchDocument {
                     if delta != 0.0 {
                         cell.kids_shift = shift;
                         node.layout.y += delta;
-                        self.tree.paint_dirty_nodes.push(id);
+                        self.tree.damage.paint_dirty_nodes.push(id);
                     }
                 }
             }
@@ -2010,13 +2020,7 @@ impl RinchDocument {
     /// The first line's baseline of an inline layout, from its top; `None`
     /// when it has no line box (CSS 2.1 §9.4.2: an IFC with no content).
     fn first_line_of(l: &crate::node::InlineLayout) -> Option<f32> {
-        if l.layout
-            .inline_boxes()
-            .any(|b| b.id == crate::ifc::EMPTY_IFC_BOX)
-        {
-            return None;
-        }
-        crate::ifc::first_line_baseline(&l.layout)
+        l.layout.first_baseline()
     }
 
     /// The first in-flow baseline among the boxes Taffy places in `id`, from
@@ -2242,7 +2246,7 @@ impl RinchDocument {
         }
         if plain {
             let top = base_top + shift;
-            node.computed_style.padding_top = if top == 0.0 {
+            node.computed_style.make_mut().padding_top = if top == 0.0 {
                 LengthPercentageValue::Zero
             } else {
                 LengthPercentageValue::Length(top)

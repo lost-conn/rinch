@@ -1,11 +1,11 @@
 //! #747, at the shell — which `Loader`s let the app go idle, and which do not.
 //!
 //! The rinch-dom half is
-//! `crates/rinch-dom/tests/display_none_animation_tests.rs`, which asserts on
+//! `crates/rinch-dom/tests/it/animation_and_transition/display_none_animation_tests.rs`, which asserts on
 //! `active_animations` and on `tick_animations`. This file asserts the thing
 //! those two decide, which is the reason the issue was filed: the desktop frame
 //! clock's `AboutToWait` arm schedules another frame whenever
-//! `tree.active_animations` holds a running (not paused, #763) animation
+//! `tree.animations.active_animations` holds a running (not paused, #763) animation
 //! (`app/event_dispatch.rs`), so an
 //! animation running on something nobody paints keeps a desktop app rendering
 //! at full rate, indefinitely, with nothing on screen moving.
@@ -98,7 +98,7 @@ fn node_with_class(app: &RinchApp, class: &str) -> u64 {
         .nodes
         .iter()
         .filter(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|one| one == class))
         })
@@ -118,6 +118,7 @@ fn animations(app: &RinchApp, node: u64) -> usize {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
     d.tree
+        .animations
         .active_animations
         .get(&node)
         .map(|v| v.len())
@@ -130,6 +131,7 @@ fn is_paused(app: &RinchApp, node: u64) -> bool {
     let d = doc.borrow();
     let running = d
         .tree
+        .animations
         .active_animations
         .get(&node)
         .expect("no animation is registered on this node");
@@ -160,7 +162,7 @@ fn window_origin(app: &RinchApp, node: u64) -> (f32, f32) {
 fn animation_specs(app: &RinchApp, node: u64) -> usize {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
-    d.tree.get(node).unwrap().animation_specs.len()
+    d.tree.get(node).unwrap().animation_specs().len()
 }
 
 fn display_of(app: &RinchApp, node: u64) -> rinch_dom::computed_style::DisplayValue {
@@ -443,7 +445,13 @@ fn opening_the_drawer_resumes_its_loader() {
 fn registered(app: &RinchApp) -> (usize, usize) {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
-    let all: Vec<_> = d.tree.active_animations.values().flatten().collect();
+    let all: Vec<_> = d
+        .tree
+        .animations
+        .active_animations
+        .values()
+        .flatten()
+        .collect();
     let paused = all
         .iter()
         .filter(|a| a.play_state == rinch_dom::animation::AnimationPlayState::Paused)

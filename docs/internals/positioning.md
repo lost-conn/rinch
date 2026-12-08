@@ -7,9 +7,11 @@ Moved verbatim from `CLAUDE.md` on 2026-10-22 (the index there points here). New
 **Absolute positioning.** Taffy resolves an out-of-flow box against its **direct
 parent**, always. CSS resolves an absolute box against the **padding box of the
 nearest ancestor that establishes a containing block**
-(`Node::establishes_abs_containing_block`: positioned, or transformed) — or,
+(`Node::establishes_abs_containing_block`: positioned, or a containing block
+for fixed boxes — see "A fixed box under a transformed ancestor" below — or
+`will-change: position`; Chrome 158 and Firefox 160 agree on that set, #3065) — or,
 when it has none, against the initial containing block. rinch corrects both
-(`crates/rinch-dom/src/out_of_flow.rs`, whose module doc has the detail):
+(`crates/rinch-dom/src/out_of_flow/`, whose `mod.rs` doc has the detail):
 
 - **No such ancestor** (#204, `OutOfFlowKind::IcbAbsolute`): the viewport.
   `inset: 0` inside an unpositioned 300x200 div gives an 800x600 box.
@@ -53,15 +55,15 @@ ordinary badges +12% per relayout). An absolute child of its own positioned
 parent — Taffy's own answer — is in no index and no pass on a scroll, and on
 a layout in none unless its width is `auto`/`fit-content` with no inline inset
 (a `top: 100%` dropdown) and its parent is not a grid (#2377): those are in
-`NodeTree::abs_static_fits` and visited once per
+`OutOfFlowState::abs_static_fits` and visited once per
 layout after the lines (#1404; one `abs_boxes_visited` each, no compute when
-nothing moved). `NodeTree::ancestor_absolutes` holds the ancestor-resolved boxes (kept
+nothing moved). `OutOfFlowState::ancestor_absolutes` holds the ancestor-resolved boxes (kept
 by the style sites; `read_layout_results` classifies every absolute box anyway,
 and one it finds the sites missed — a box *between* it and its containing block
 stopped being `display: contents` with no restyle of the absolute one — is
 added and the layout resolved again in the same pass,
 `out_of_flow::note_kind_at_read`); the size check after each compute iterates
-that. `NodeTree::placed_absolutes` holds what the read-back placed this layout
+that. `OutOfFlowState::placed_absolutes` holds what the read-back placed this layout
 (ancestor and ICB boxes); the second placement and a scroll iterate that. The
 counter is `abs_boxes_visited`, one per box per pass: 0 for a document of
 direct-child badges, 2 per layout per ancestor-resolved box (size check,
@@ -93,7 +95,7 @@ costs an ancestor case one compute (the pass after the compute puts the bake
 back) and loses the viewport cases until the next cascade.
 
 **The containing block's rules, for both absolute cases** (Chrome 153's numbers
-are in `crates/rinch-dom/tests/abs_containing_block_tests.rs`): insets and a
+are in `crates/rinch-dom/tests/it/positioning/abs_containing_block_tests.rs`): insets and a
 percentage `width`/`height`/`min-*`/`max-*` resolve against the padding box, a
 percentage `padding` or `margin` against its **width** on every side; margins
 come out of the space between two insets; `margin: auto` between two insets
@@ -112,7 +114,7 @@ padding box. `calc_layout` judged that basis by the in-flow rule
 until #1789/#1974, and such a dropdown came out at `top: 4px`, over its own
 trigger, while a plain `top: 100%` (Taffy's) was right; an absolute box sizes
 nothing above it, so its basis is definite whatever sizes the block
-(`tests/abs_calc_inset_auto_cb_1789_tests.rs`, Chrome 155's numbers). A real
+(`tests/it/positioning/abs_calc_inset_auto_cb_1789_tests.rs`, Chrome 155's numbers). A real
 0x0 box is placed; one in a `display: none`
 subtree is not (`out_of_flow::is_laid_out`).
 
@@ -144,7 +146,7 @@ jumped back to the viewport on the next layout while the page was scrolled.
 was written after the read-back: an anonymous block box's own read-back, the
 line position an inline formatting context gives an `inline-block`, a scroll
 offset the clamp pulled in. Each of those three writers sets
-`NodeTree::abs_late_moves` when it actually moved something, and a layout in
+`OutOfFlowState::abs_late_moves` when it actually moved something, and a layout in
 which none did skips the second placement. The `!layout_dirty` text-only path
 runs the second of them with no read-back at all — a `text-align` change moves
 an `inline-block` along its line there — so it calls `replace_all` too, after
@@ -158,7 +160,7 @@ for `absolute` and for `fixed` (which went to the viewport's origin until #633).
 Taffy's answer, after the preceding in-flow sibling in the layout parent, is
 that place except among **inline content**, which Taffy sees as one leaf. There
 the lines answer (Chrome 153, pinned with the bundled Inter in
-`tests/static_position_tests.rs`): a **block-level** box goes at the content
+`tests/it/positioning/static_position_tests.rs`): a **block-level** box goes at the content
 box's left edge (whatever the `text-align`) below the line holding the content
 before it, or at the first line's top when nothing precedes it; a box that was
 **inline-level before `position` blockified it** — a `<span style="position:
@@ -170,10 +172,10 @@ The mechanism: `walk_inline_children` notes each out-of-flow box it passes
 (`IfcText::note_out_of_flow`; a direct child standing inside an anonymous box's
 run — or before its first member, with no block between: an inline-level box
 there starts the first line, which `text-align` moves — joins no run, #406, so
-it is noted from `Node::run_out_of_flow`, recorded where the runs are
+it is noted from `RareLayout::run_out_of_flow`, recorded where the runs are
 grouped); `ifc::resolve_out_of_flow_marks` turns each note
 into both positions once the lines are broken (`InlineLayout::out_of_flow`; a
-`text-overflow: ellipsis` cut keeps the lines, #1100); `Node::static_ifc_root` names the root and
+`text-overflow: ellipsis` cut keeps the lines, #1100); `RareLayout::static_ifc_root` names the root and
 the note's index on the box, so `out_of_flow::static_location` costs one flag
 read for a box outside inline content and one indexed look for one inside
 (`abs_static_lookup_steps`: N looks for N boxes in one paragraph, pinned at two
@@ -240,7 +242,7 @@ the top-left of its first fragment to the bottom-right of its last, zero wide
 when that is left of the first (a wrapped span); for a right-to-left span
 (its own `direction`) from the top-right of its first to the bottom-left of
 its last, the sides its padding and border close (#2616, Chrome 157:
-`tests/inline_geom_2616_tests.rs`). The same two sides are where
+`tests/it/bidi_caret_and_selection/inline_geom_2616_tests.rs`). The same two sides are where
 `bounding_rect` grows the fragments by the padding and border; before #2616 a
 right-to-left span took them on the left of its first fragment and the right
 of its last. A fragment's left and right
@@ -252,7 +254,7 @@ stack resolves an `x` to, `out_of_flow::font_box`), moved by the span's **own**
 it added up and rounded, as parley places its text, #1357 — a shifted child at
 its start or end moves nothing); an empty span is a zero-width fragment where it sits
 (Chrome 153, pinned with the bundled Inter in
-`tests/abs_inline_containing_block_tests.rs` and `review_1434_tests.rs`).
+`tests/it/positioning/abs_inline_containing_block_tests.rs` and `review_1434_tests.rs`).
 **The spans of one context are measured together, once per set of lines**
 (`RinchDocument::measure_inline_containing_blocks` →
 `out_of_flow::measure_span_fragments`): one walk of the lines' clusters and one
@@ -272,7 +274,7 @@ pixel grid in that element's frame, since a fragment starts between pixels (a
 host that is itself an `inline-block` stands between pixels on its own line,
 and the box with it). **Lines are built after the read-back**, so both halves
 run late, and only when the read-back met such a box
-(`NodeTree::abs_inline_cb_seen`): after `build_ifc_layouts` the spans are
+(`OutOfFlowState::abs_inline_cb_seen`): after `build_ifc_layouts` the spans are
 measured, `replace_all` places the boxes (on the text-only path too, where a
 `text-align` change moves the span), and `resolve_ancestor_absolutes(true)`
 compares each bake with the fragment the new lines give — a rewrite sends
@@ -384,13 +386,13 @@ changed (Chrome 157: a row growing 100 → 200px moves `top: 10%` from 8 to
 18). A change of `position` of an inline element rebuilds the lines
 (`same_relative_offset_inputs`, part of `same_text_layout_inputs`); a change
 of its **insets alone** does not: the cascade names its IFC root in
-`NodeTree::relative_offset_roots`, which sends `resolve_layout` down the
+`Invalidation::relative_offset_roots`, which sends `resolve_layout` down the
 text-only path to that refresh — no reshape and no compute, since a
 `display: inline` element's Taffy style carries no inset
 (`taffy_style_from_computed`: Taffy lays out no box for it). A `position: sticky` inline is not moved, as before: where nothing
 scrolls it past its insets that is Chrome's answer too, and where a scroll
 would push it rinch's does not stick (sticky offsets are applied to boxes).
-Pinned in `tests/relative_inline_offset_2346_tests.rs`
+Pinned in `tests/it/positioning/relative_inline_offset_2346_tests.rs`
 (layout, paint, pixels, Chrome 156) and `rinch/src/app/relative_inline_hit_2346_tests.rs`.
 
 **A relative inline element paints as a positioned box** (#2819, CSS 2.1
@@ -420,7 +422,7 @@ the root's content origin is added to it. Hit testing walks the same entry:
 a point on the span's moved text (`text_query::layered_span_at`, its
 selection rects at its offset) answers the IFC root, as a hit on any of its
 text does, before the boxes below the span in the sequence. Pinned in
-`tests/positioned_inline_paint_2819_tests.rs` (Chrome 158 pixels, both clip
+`tests/it/positioning/positioned_inline_paint_2819_tests.rs` (Chrome 158 pixels, both clip
 routes; selection, highlight and drag-ghost twins) and
 `relative_inline_hit_2346_tests.rs`. **A static inline element
 that is a stacking context** (#2869: a `filter`, an `opacity` below 1, a
@@ -446,10 +448,10 @@ inline branch), grown by the span's own filter reach now and as it was painted
 the shadow past the root (review of #2895: a hover glow on a link in a
 shrink-wrapped label); a change inside the span is grown by the span's reach
 as an ancestor's (`filter::ancestor_reach`). Pinned in
-`tests/inline_filter_damage_2869_tests.rs` (partial frame against a fresh full
+`tests/it/clip_damage_and_culling/inline_filter_damage_2869_tests.rs` (partial frame against a fresh full
 paint, static and relative spans). The raster is not cached, and a
 positioned box inside a filtered span reaching past the span's lines is cut
-at the raster's edge. Pinned in `tests/inline_filter_gradient_2869_tests.rs`
+at the raster's edge. Pinned in `tests/it/paint_and_effects/inline_filter_gradient_2869_tests.rs`
 (Chrome 158 pixels: a shadow under a span's box and its text, `invert()`, a
 wrapped span, a relative one, Braynard's HUD numeral: a relative gold
 `background-clip: text` gradient under a `drop-shadow`) and
@@ -464,7 +466,7 @@ unbounded (its extent is its lines', which no box records).
 **Highlights:** the root draws its read-only selection and the editor's held
 highlight boxes (#2666) under its text, and the span's entry, drawn after,
 draws them again over its own opaque background, clipped to it
-(`paint::text::layered_background_path`, the boxes replayed from
+(`paint::text::backgrounds::layered_background_path`, the boxes replayed from
 `PAINTED_HIGHLIGHTS`), so a selection shows over a relative span's background
 as over a static one's. **Snapshots:** in a `paint_subtree` (a drag ghost) a
 span whose entry is held by a stacking context outside the snapshot (a plain
@@ -505,7 +507,7 @@ only when an inset or margin takes room, so a plain box keeps `auto` and one
 measure; an ancestor-resolved or ICB box is baked `fit-content(<px>)` with the
 room (`apply_out_of_flow_size_overrides`); and the anchor, which Taffy does not
 know before the compute, is measured after the lines are built
-(`RinchDocument::resolve_static_shrink_to_fit`, over `NodeTree::abs_static_fits`)
+(`RinchDocument::resolve_static_shrink_to_fit`, over `OutOfFlowState::abs_static_fits`)
 and read by every bake; an anchor away from the edge of a box's own parent
 takes a length from the parent's last layout, checked by the same pass.
 **A grid that is the box's containing block is left to Taffy** (#2377): the
@@ -517,7 +519,7 @@ area. An `auto` grid line is the padding edge on its side, so `grid-column:
 2` runs from line 2 to the padding edge, and an unplaced box has the whole
 padding box. It used to take a length from the whole grid's padding box: a
 box in `grid-column: 2` of `100px 200px` with `margin: 0 17px 0 23px` was 260
-wide where Chrome 153 has 160 (pins: `tests/abs_grid_area_2377_tests.rs`;
+wide where Chrome 153 has 160 (pins: `tests/it/positioning/abs_grid_area_2377_tests.rs`;
 a box placed by a line or area *name* is placed the same way since #2704).
 **Cost, in root computes**
 (pinned by `what_shrink_to_fit_costs_in_root_computes`): a box whose size does
@@ -539,7 +541,7 @@ width **rounded**, as its layout will be (`round(width)`) — the answer it give
 once laid out there — so a container sized from it does not move by the
 rounding between an incremental and a fresh layout, nor come out a pixel
 narrower than the box it holds. Pins:
-`tests/abs_shrink_to_fit_1404_tests.rs` (74 Chrome 155 rows) and
+`tests/it/positioning/abs_shrink_to_fit_1404_tests.rs` (74 Chrome 155 rows) and
 `review_1510_1010_fixtures.rs`. Content that wraps is as wide as the room
 (**#1276**, #2330): an IFC measured at a definite width with no width known
 answers `InlineLayout::fit_content_width`, CSS's `min(max-content,
@@ -601,7 +603,7 @@ percentages are Taffy's and right).
 **A fixed box under a transformed ancestor is contained by it** (#1372). A
 `transform` other than `none` (an identity included), `contain: paint` or
 `layout`, a `filter` or `backdrop-filter`, a `perspective`, or a `will-change`
-naming one of those or `transform` makes the element the containing block of
+naming one of those, `transform` or `contain` makes the element the containing block of
 its `position: fixed` descendants (CSS Transforms 1 §2;
 `Node::establishes_fixed_containing_block`, the non-transform ones read from
 `ComputedStyle::contains_fixed`). A positioned element does not, nor does a
@@ -639,7 +641,7 @@ damage clip walk, and paint's and hit testing's lift of the clips above the
 stacking context that paints it, `paint::absolute_containing_block_above`,
 #2815). It is still a stacking context
 (`creates_stacking_context` reads the computed `position`). Pins:
-`tests/fixed_in_transform_1372_tests.rs` (layout, scroll, toggles, Chrome 151),
+`tests/it/positioning/fixed_in_transform_1372_tests.rs` (layout, scroll, toggles, Chrome 151),
 `fixed_margins_2376_tests.rs`'s `t*` rows,
 `app/fixed_in_transform_1372_tests.rs` in `rinch` (clips, stacking, scale,
 rotate, a transformed scroller: hit testing against software paint). Components must keep their dismiss backdrops out of
@@ -659,7 +661,7 @@ on both axes, `max-width` the only cap (a tooltip was drawn at its
 `max-width`), and the read-back replaced a one-inset height by a sum of the
 children's heights (`compute_content_height`, removed), which dropped text
 lines, `aspect-ratio` and the replaced measure (#1569). Pins:
-`tests/fixed_shrink_to_fit_893_tests.rs` (Chrome 156),
+`tests/it/positioning/fixed_shrink_to_fit_893_tests.rs` (Chrome 156),
 `aspect_ratio_1286_tests::a_fixed_box_takes_the_ratio`. **A component whose overlay must cover its parent (e.g.
 `LoadingOverlay`) needs that parent to declare `position: relative`** — without
 it the overlay covers whatever positioned ancestor it does have, or the

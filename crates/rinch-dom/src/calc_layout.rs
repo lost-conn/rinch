@@ -46,7 +46,7 @@
 //! - An absolute box whose containing block is not its Taffy parent — the
 //!   initial containing block (#204) or a positioned ancestor further up
 //!   (#386) — has its own `width`/`height` `Calc` baked from that box by
-//!   `out_of_flow::apply_out_of_flow_size_overrides` exactly like a plain
+//!   `out_of_flow::size::apply_out_of_flow_size_overrides` exactly like a plain
 //!   `Percent` there, so this pass leaves those two fields alone for such
 //!   nodes.
 //! - Its other `Calc` values (min/max sizes, padding, margin, insets) resolve
@@ -407,7 +407,7 @@ impl RinchDocument {
         // no Taffy parent — the same fallback the rest of the engine uses for
         // the root's containing block. `content_box: false` keeps the padding
         // (the padding-box basis an absolute child resolves against).
-        let basis_box = |taffy: &taffy::TaffyTree<crate::node::NodeContext>,
+        let basis_box = |taffy: &crate::node::LayoutTree,
                          id: Option<taffy::NodeId>,
                          content_box: bool|
          -> (f32, f32) {

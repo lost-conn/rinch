@@ -5,7 +5,7 @@
 //! Elsewhere the later box is on top and answers.
 //!
 //! Each case is the markup the paint fixture
-//! (`rinch-dom/tests/paint_phases_2276_tests.rs`) draws, set in Inter at a
+//! (`rinch-dom/tests/it/paint_and_effects/paint_phases_2276_tests.rs`) draws, set in Inter at a
 //! declared `font: 16px/20px` in a `400px` host at the origin, and the
 //! answers are Chrome 158 headless at 1x on the same markup. The host is a
 //! plain block (its run is walked by `hit_test_node`'s in-flow branch) and,
@@ -13,7 +13,7 @@
 //! sequence's in-flow entries).
 
 use super::hit_test;
-use rinch_core::dom::DomDocument;
+use rinch_core::dom::{DomContent, DomTree};
 
 const FACE: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
 
@@ -81,7 +81,7 @@ fn id_of(doc: &rinch_dom::RinchDocument, host: u64, hit: Option<u64>) -> String 
         Some(h) => doc
             .tree
             .get(h)
-            .and_then(|n| n.attributes.get("id").cloned())
+            .and_then(|n| n.attributes().get("id").map(str::to_owned))
             .unwrap_or_else(|| format!("<node {h}>")),
         None => "<none>".into(),
     }

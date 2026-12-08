@@ -4,13 +4,17 @@
 //! 6.5 KB. A line is kept now only when a masked pass of a paragraph with
 //! passes per span list or per fragment draws it.
 //!
+//! **A program of its own**: its `#[global_allocator]` counts
+//! every thread of the process, so a test of another module running beside it
+//! would be in its numbers, and a program has one global allocator.
+//!
 //! One test in its own binary: the counting allocator counts every thread,
 //! so nothing else may run beside it.
 
 #![cfg(feature = "software-renderer")]
 
 use peniko::Brush;
-use rinch_core::dom::DomDocument;
+use rinch_core::dom::DomTree;
 use rinch_dom::RinchDocument;
 use rinch_dom::paint::skia_painter::TinySkiaPainter;
 use std::alloc::{GlobalAlloc, Layout, System};

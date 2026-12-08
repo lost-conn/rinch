@@ -92,10 +92,20 @@ rinch-android = { path = "crates/rinch-android" }
 # renderer keeps what each frame needed of its bump buffers beside the rules'
 # first sizes, which `examples/bump-calibration` reads to recalibrate them.
 # Merged with #11 at b800513d.
+# And its glyph sources (joeleaver/vello-fork#15, #3148): what
+# `DrawGlyphs::draw` draws a glyph from (COLR, a bitmap strike, the outline)
+# and a bitmap's decoded image are public functions `draw` itself calls, which
+# `rinch_dom::ink` asks to tell which glyphs Vello draws blank.
+# And its image atlas keeping no image (joeleaver/vello-fork#16): an atlas
+# entry is a blob id and a place, uploads take the pixels from the image the
+# scene draws, and the resolver lets go of its upload and pending lists after
+# each render, so a picture or frame rinch drops is freed with the renderer
+# alive (the atlas held up to 256 MiB of dead pixels per renderer).
+# Pinned at #16's head (433e3e6e), on top of #15's merge into `rinch-patch`.
 # A dependency, not a [patch], so an app on rinch gets it with nothing to
 # copy; apps use `rinch::vello`. Pinned by rev so a push to the fork's branch
 # never changes rinch.
-vello = { git = "https://github.com/joeleaver/vello-fork", rev = "b800513d819ab7e7d78f0ac0501893280b6394cc" }
+vello = { git = "https://github.com/joeleaver/vello-fork", rev = "433e3e6e5a325e05bebcfe0e4b12cda07216b205" }
 wgpu = "30"
 
 # Windowing and input: winit 0.31.0-beta.4 from joeleaver/winit-fork, branch
@@ -162,12 +172,12 @@ rinch-clipboard = { path = "crates/rinch-clipboard" }
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
-# Text layout. parley 0.12.0 from joeleaver/parley-fork, branch `rinch-patch` (fork PRs #6 to #14),
-# pinned to one commit: v0.12.0 plus the commits listed in
+# Text layout. parley 0.12.0 from joeleaver/parley-fork, branch
+# `rinch-patch` (fork PRs #6 to #19), pinned to one commit: v0.12.0 plus the commits listed in
 # docs/internals/dependencies.md "Parley Fork". A dependency, not a patch; its
 # workspace's `parlance` is the one `rinch` names too (crates/rinch/Cargo.toml),
 # so the two pins move together.
-parley = { version = "0.12.0", git = "https://github.com/joeleaver/parley-fork", rev = "a95d78063bc05502327e384d9fdac927016d877a", features = ["complex-scripts", "bytemuck"] }
+parley = { version = "0.12.0", git = "https://github.com/joeleaver/parley-fork", rev = "3f0748fb598fc40ed09a7447f960c22f992e41f9", features = ["complex-scripts", "bytemuck"] }
 
 # CSS engine (Stylo from Firefox/Servo)
 stylo = "0.22"

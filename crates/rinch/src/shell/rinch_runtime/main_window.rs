@@ -809,7 +809,7 @@ impl ShellWindow {
         }
         #[cfg(not(feature = "gpu-renderer"))]
         {
-            announce_software_renderer();
+            super::renderer::announce_software_only();
             if !hidden {
                 self.note_renderer_pacing();
             }
@@ -1853,22 +1853,6 @@ fn try_start_gpu_renderer(
     Ok((gpu, built))
 }
 
-/// A build without `gpu-renderer` has only the software renderer: say so, and say it
-/// louder when the app or `RINCH_RENDERER` asked for the GPU.
-#[cfg(not(feature = "gpu-renderer"))]
-fn announce_software_renderer() {
-    use super::renderer::{Renderer, resolved};
-    if resolved() == Renderer::Gpu {
-        tracing::warn!(
-            "rinch: the GPU renderer was requested, but this build has no GPU renderer \
-             (the `gpu` or `gpu-renderer` feature); \
-             presenting with the software renderer"
-        );
-    } else {
-        tracing::info!("rinch: presenting with the software renderer");
-    }
-}
-
 #[cfg(test)]
 mod layer_drag_tests {
     use super::*;
@@ -2416,7 +2400,7 @@ mod window_restore_tests {
 /// #2464: what the native events of a turn ask of a layer surface is staged,
 /// in the order asked, for the turn's one commit. The commit itself, in
 /// either order of the calls, is pinned live by
-/// `tests/layer_one_commit_2464.rs`.
+/// `tests/it/layer_one_commit_2464.rs`.
 #[cfg(test)]
 mod layer_commit_2464_tests {
     use super::*;

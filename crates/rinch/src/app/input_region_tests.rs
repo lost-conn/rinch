@@ -8,7 +8,7 @@
 
 use super::input_region::{self, InputRegionState, contains, to_pixels};
 use peniko::kurbo::Rect;
-use rinch_core::dom::{DomDocument, NodeId};
+use rinch_core::dom::{DomContent, DomScroll, DomTree, NodeId};
 use rinch_core::element::InputRegion;
 use rinch_dom::RinchDocument;
 
@@ -435,7 +435,7 @@ fn animated(css: &str, class: &str) -> (RinchDocument, NodeId) {
     let n = d.create_element("div");
     d.set_attribute(n, "class", class);
     d.append_child(body, n);
-    d.tree.transitions_enabled = true;
+    d.tree.animations.transitions_enabled = true;
     d.resolve_layout(VIEW.0, VIEW.1);
     (d, n)
 }

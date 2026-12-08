@@ -11,13 +11,22 @@ use style::media_queries::MediaType;
 use style::properties::style_structs::Font as StyloFont;
 use style::properties::{ComputedValues, PropertyDeclarationBlock};
 use style::queries::values::PrefersColorScheme;
+use style::shared_lock::Locked;
 use style::stylist::Stylist;
 // CSSPixel and DevicePixel are used via euclid::Size2D type parameters
 
 use crate::node::RawNodeId;
 use crate::node::{DirtyFlags, NodeTree};
 
-mod dom_document_impl;
+mod attach;
+mod content;
+mod create;
+mod focus;
+mod inline_style;
+mod layout;
+mod scroll;
+mod tree;
+mod window_rects;
 
 /// Parameters baked into the Stylo [`Device`] that must survive its rebuild.
 ///
@@ -139,7 +148,7 @@ pub(crate) fn clock_epoch_ms(at: rinch_core::timer::Instant) -> f64 {
 /// In later phases, this will integrate Taffy for layout,
 /// Parley for text, and Vello for painting.
 pub struct RinchDocument {
-    /// Process-unique document identity (see [`DomDocument::doc_key`](rinch_core::dom::DomDocument::doc_key)) — scopes
+    /// Process-unique document identity (see [`DomTree::doc_key`](rinch_core::dom::DomTree::doc_key)) — scopes
     /// per-node-id state in thread-local registries so two documents on one
     /// thread never collide (issue #134).
     pub(crate) doc_key: u64,
@@ -234,6 +243,9 @@ pub struct RinchDocument {
     /// memset on every hover and every insertion (#894's perf job:
     /// 800k instructions over a 200-row keyed reorder).
     pub(crate) style_bloom_filled: Vec<u32>,
+    /// The styles the cascade made, for the next node that computes an equal
+    /// one to share (`style_resolution::style_sharing`).
+    pub(crate) style_sharing: crate::style_resolution::StyleSharingCache,
 }
 
 impl Default for RinchDocument {
@@ -283,7 +295,7 @@ pub(crate) fn set_stylo_prefs() {
 
 impl RinchDocument {
     /// Process-unique document identity (see
-    /// [`DomDocument::doc_key`](rinch_core::dom::DomDocument::doc_key)) —
+    /// [`DomTree::doc_key`](rinch_core::dom::DomTree::doc_key)) —
     /// inherent accessor so callers holding a concrete `RinchDocument` don't
     /// need the trait in scope.
     pub fn doc_key(&self) -> u64 {
@@ -326,6 +338,7 @@ impl RinchDocument {
             snapshot_ids: Vec::new(),
             style_bloom: Box::default(),
             style_bloom_filled: Vec::new(),
+            style_sharing: Default::default(),
         };
 
         // `reload_image` reaches every live document that holds the source,
@@ -1068,15 +1081,23 @@ impl RinchDocument {
         if replaced && let Some(dims) = crate::replaced::dimension_hints_css(node) {
             css.push_str(&dims);
         }
-        self.tree.nodes[node_id].presentational_hints = (!css.is_empty())
-            .then(|| ServoArc::new(self.tree.guard.wrap(parse_inline_style(&css))));
+        let hints = (!css.is_empty()).then(|| {
+            self.tree
+                .declaration_blocks
+                .get_or_parse(&css, &self.tree.guard)
+        });
+        self.tree.nodes[node_id].presentational_hints = hints;
     }
 
     /// Cache a parsed inline `style` block on the node for Stylo's next
-    /// cascade of it. Pair with [`parse_inline_style`].
-    pub(crate) fn cache_inline_style(&mut self, node_id: RawNodeId, pdb: PropertyDeclarationBlock) {
-        self.tree.nodes[node_id].style_attribute_cache =
-            Some(ServoArc::new(self.tree.guard.wrap(pdb)));
+    /// cascade of it: the document's one block for that text
+    /// (`NodeTree::declaration_blocks`), so equal inline styles share it.
+    pub(crate) fn cache_inline_style(
+        &mut self,
+        node_id: RawNodeId,
+        block: ServoArc<Locked<PropertyDeclarationBlock>>,
+    ) {
+        self.tree.nodes[node_id].style_attribute_cache = Some(block);
         // The rule node the last match built names the old block (#2571).
         self.tree.nodes[node_id].inline_style_unmatched.set(true);
     }
@@ -1093,8 +1114,15 @@ impl RinchDocument {
         // dirty (`paint::bar_watch_scrollers`). Its root's parent only: the
         // boxes below leave with it.
         if let Some(parent) = self.tree.get(node_id).and_then(|n| n.parent) {
-            self.tree.bar_check_parents.push(parent);
+            self.tree.damage.bar_check_parents.push(parent);
         }
+        // The scroll ranges' kept walks drop what they recorded of it, and
+        // the walks of the scroll containers in it (#2054): put back, it is
+        // recorded again where it is.
+        self.tree
+            .out_of_flow
+            .deep_overflow
+            .forget_detached(&self.tree, node_id);
         self.mark_subtree_paint_dirty_below(node_id);
     }
 
@@ -1153,9 +1181,12 @@ impl RinchDocument {
                 && r.width() > 0.0
                 && r.height() > 0.0
             {
-                self.tree
-                    .paint_dirty_removed_rects
-                    .push((r.x0, r.y0, r.width(), r.height()));
+                self.tree.damage.paint_dirty_removed_rects.push((
+                    r.x0,
+                    r.y0,
+                    r.width(),
+                    r.height(),
+                ));
             }
             // Children first: their painted rects are summed through this
             // node's painted state, which is forgotten below.
@@ -1172,7 +1203,7 @@ impl RinchDocument {
             // Its own bars, if it is a scroll container, are forgotten with
             // the rest of its painted state.
             if node.scrolls_x() || node.scrolls_y() {
-                self.tree.painted_bars.remove(&node_id);
+                self.tree.damage.painted_bars.remove(&node_id);
             }
         }
     }
@@ -1218,7 +1249,7 @@ impl RinchDocument {
     /// this doesn't save absolute rects (the nodes haven't been laid out yet).
     pub(crate) fn mark_subtree_paint_dirty_ids(&mut self, node_id: RawNodeId) {
         if self.tree.contains(node_id) {
-            self.tree.paint_dirty_nodes.push(node_id);
+            self.tree.damage.paint_dirty_nodes.push(node_id);
             let children = self.tree.nodes[node_id].children.clone();
             for child_id in children {
                 self.mark_subtree_paint_dirty_ids(child_id);
@@ -1251,7 +1282,7 @@ impl RinchDocument {
                 // flag (set by the caller), so STYLE | PAINT suffices here.
                 node.dirty.insert(DirtyFlags::STYLE | DirtyFlags::PAINT);
             }
-            self.tree.dirty_nodes.insert(child_id);
+            self.tree.invalidation.dirty_nodes.insert(child_id);
             // No text layout is dropped here. Text colour and every other input
             // a Parley layout is built from are compared per node when the
             // descendant is re-cascaded (`apply_stylo_styles_to_taffy`, through
@@ -1295,7 +1326,7 @@ impl RinchDocument {
     /// does not re-measure (#679). A tick writes `computed_style` with no
     /// cascade, and a frame of a colour or an inline background needs no new
     /// layout: paint reads both from the style as it is
-    /// (`paint::text::LiveColours`, `ifc::inline_background_span`). What paint
+    /// (`paint::text::live_colours::LiveColours`, `ifc::inline_background_span`). What paint
     /// cannot do is:
     ///
     /// - **Draw a background the layout has no span for.** One is recorded
@@ -1407,6 +1438,7 @@ impl RinchDocument {
         // 40px text.
         let text_measure_nodes: Vec<RawNodeId> = self
             .tree
+            .animations
             .active_transitions
             .iter()
             .filter(|(id, props)| {
@@ -1440,6 +1472,7 @@ impl RinchDocument {
         // and a tick writes `computed_style` with no cascade.
         let transform_nodes: Vec<(RawNodeId, bool, bool)> = self
             .tree
+            .animations
             .active_transitions
             .iter()
             .filter(|(_, props)| {
@@ -1459,21 +1492,27 @@ impl RinchDocument {
         // `settle_ticked_text`. Read before the tick, like the rest.
         let colour_nodes: Vec<RawNodeId> = self
             .tree
+            .animations
             .active_transitions
             .iter()
             .filter(|(_, props)| props.contains_key(&crate::transition::TransitionProperty::Color))
             .map(|(id, _)| *id)
             .collect();
-        let bare_inlines = self.inlines_without_background(self.tree.active_transitions.keys());
+        let bare_inlines =
+            self.inlines_without_background(self.tree.animations.active_transitions.keys());
 
         let any_active = crate::transition::tick_transitions(&mut self.tree, current_time_ms);
 
         let colour_done: Vec<RawNodeId> = colour_nodes
             .into_iter()
             .filter(|id| {
-                self.tree.active_transitions.get(id).is_none_or(|props| {
-                    !props.contains_key(&crate::transition::TransitionProperty::Color)
-                })
+                self.tree
+                    .animations
+                    .active_transitions
+                    .get(id)
+                    .is_none_or(|props| {
+                        !props.contains_key(&crate::transition::TransitionProperty::Color)
+                    })
             })
             .collect();
         self.settle_ticked_text(colour_done, bare_inlines);
@@ -1501,15 +1540,18 @@ impl RinchDocument {
             // As in the cascade's twin — a
             // position-only box has the same Taffy style under either
             // containing block and is moved by the read-back alone.
-            self.tree.layout_dirty = true;
-            self.tree.style_dirty_nodes.extend(resync_absolutes);
+            self.tree.invalidation.layout_dirty = true;
+            self.tree
+                .invalidation
+                .style_dirty_nodes
+                .extend(resync_absolutes);
             self.apply_stylo_styles_to_taffy();
         }
 
         for node_id in text_measure_nodes {
             self.invalidate_text_measure_for_node(node_id);
             // The box has to be measured again, and no Taffy style changed.
-            self.tree.layout_dirty = true;
+            self.tree.invalidation.layout_dirty = true;
         }
 
         // For layout-affecting transitions, we need to re-sync Taffy styles
@@ -1517,12 +1559,13 @@ impl RinchDocument {
         // Collect nodes that had LAYOUT dirty set by tick_transitions.
         let layout_dirty: Vec<RawNodeId> = self
             .tree
+            .animations
             .active_transitions
             .keys()
             .copied()
             .chain(
                 // Also check nodes that just had transitions complete
-                self.tree.dirty_nodes.iter().copied(),
+                self.tree.invalidation.dirty_nodes.iter().copied(),
             )
             .collect();
 
@@ -1602,7 +1645,7 @@ impl RinchDocument {
                 };
                 if taffy_style_changed {
                     let _ = self.tree.taffy.set_style(taffy_id, taffy_style);
-                    self.tree.layout_dirty = true;
+                    self.tree.invalidation.layout_dirty = true;
                     // The twin of the cascade's call in
                     // `apply_stylo_styles_to_taffy`, and it has to be here for
                     // the same reason: a Taffy style change reaches this node's
@@ -1628,7 +1671,7 @@ impl RinchDocument {
                     &mut self.layout_cx,
                     node_id,
                 ) {
-                    self.tree.layout_dirty = true;
+                    self.tree.invalidation.layout_dirty = true;
                     self.mark_atomic_inline_dirty(node_id);
                 }
             }
@@ -1663,6 +1706,7 @@ impl RinchDocument {
         // below is the one that writes its fill.
         let text_measure_nodes: Vec<RawNodeId> = self
             .tree
+            .animations
             .active_animations
             .iter()
             .filter(|(id, anims)| {
@@ -1691,12 +1735,14 @@ impl RinchDocument {
         };
         let colour_nodes: Vec<RawNodeId> = self
             .tree
+            .animations
             .active_animations
             .iter()
             .filter(|(_, anims)| moving_colour(anims))
             .map(|(id, _)| *id)
             .collect();
-        let bare_inlines = self.inlines_without_background(self.tree.active_animations.keys());
+        let bare_inlines =
+            self.inlines_without_background(self.tree.animations.active_animations.keys());
 
         let any_active = crate::animation::tick_animations(&mut self.tree, current_time_ms);
 
@@ -1705,8 +1751,8 @@ impl RinchDocument {
         // cascaded values come back in the frame that shows the end. A
         // generated `::before`/`::after` box is styled by its originator's
         // cascade, so that is the one marked. The cascade clears the list.
-        for i in 0..self.tree.ended_animations.len() {
-            let id = self.tree.ended_animations[i];
+        for i in 0..self.tree.animations.ended_animations.len() {
+            let id = self.tree.animations.ended_animations[i];
             let Some(node) = self.tree.nodes.get(id) else {
                 continue;
             };
@@ -1724,6 +1770,7 @@ impl RinchDocument {
             .into_iter()
             .filter(|id| {
                 self.tree
+                    .animations
                     .active_animations
                     .get(id)
                     .is_none_or(|anims| !moving_colour(anims))
@@ -1733,16 +1780,17 @@ impl RinchDocument {
 
         for node_id in text_measure_nodes {
             self.invalidate_text_measure_for_node(node_id);
-            self.tree.layout_dirty = true;
+            self.tree.invalidation.layout_dirty = true;
         }
 
         // For layout-affecting animations, re-sync Taffy styles.
         let layout_dirty: Vec<RawNodeId> = self
             .tree
+            .animations
             .active_animations
             .keys()
             .copied()
-            .chain(self.tree.dirty_nodes.iter().copied())
+            .chain(self.tree.invalidation.dirty_nodes.iter().copied())
             .collect();
 
         for node_id in layout_dirty {
@@ -1797,7 +1845,7 @@ impl RinchDocument {
                 };
                 if taffy_style_changed {
                     let _ = self.tree.taffy.set_style(taffy_id, taffy_style);
-                    self.tree.layout_dirty = true;
+                    self.tree.invalidation.layout_dirty = true;
                     // Same atomic-inline hazard as `tick_transitions`, and the
                     // pre-pass above covers it no better here: an animated
                     // `width` on a box inside an `inline-block` leaves that box
@@ -1813,7 +1861,7 @@ impl RinchDocument {
                     &mut self.layout_cx,
                     node_id,
                 ) {
-                    self.tree.layout_dirty = true;
+                    self.tree.invalidation.layout_dirty = true;
                     self.mark_atomic_inline_dirty(node_id);
                 }
             }
@@ -1843,13 +1891,12 @@ impl RinchDocument {
         let Some(taffy_id) = node.taffy_id else {
             return false;
         };
-        let Some(crate::node::NodeContext::Image {
-            alt: have, natural, ..
-        }) = self.tree.taffy.get_node_context(taffy_id)
+        let Some(crate::node::NodeContext::Image(image)) =
+            self.tree.taffy.get_node_context(taffy_id)
         else {
             return false;
         };
-        let (have, has_natural) = (have.clone(), natural.is_some());
+        let (have, has_natural) = (image.alt.clone(), image.natural.is_some());
         let want = crate::img_placeholder::wanted_alt(
             &self.tree,
             node,
@@ -1859,7 +1906,7 @@ impl RinchDocument {
         );
         let stale = has_natural
             && node
-                .attributes
+                .attributes()
                 .get("src")
                 .is_none_or(|s| self.tree.image_cache.get(s).is_none());
         // Whether its Taffy style should drop its size (an alt placeholder
@@ -1882,17 +1929,17 @@ impl RinchDocument {
         if want == have && !stale && ignore == ignored {
             return false;
         }
-        let Some(crate::node::NodeContext::Image { natural, alt, .. }) =
+        let Some(crate::node::NodeContext::Image(image)) =
             self.tree.taffy.get_node_context_mut(taffy_id)
         else {
             return false;
         };
-        *alt = want;
+        image.alt = want;
         if stale {
-            *natural = None;
+            image.natural = None;
         }
         let _ = self.tree.taffy.mark_dirty(taffy_id);
-        self.tree.layout_dirty = true;
+        self.tree.invalidation.layout_dirty = true;
         // A default `<img>` is an atomic inline, measured detached from the
         // root tree, as `drain_pending_images` explains.
         self.tree
@@ -1967,12 +2014,14 @@ impl RinchDocument {
             if let Some(taffy_id) = self.tree.nodes[node_id].taffy_id {
                 let _ = self.tree.taffy.set_node_context(
                     taffy_id,
-                    Some(crate::node::NodeContext::Image {
-                        src: src.to_string(),
-                        natural: Some(natural),
-                        aspect,
-                        alt: None,
-                    }),
+                    Some(crate::node::NodeContext::Image(Box::new(
+                        crate::node::ImageMeasure {
+                            src: src.to_string(),
+                            natural: Some(natural),
+                            aspect,
+                            ..crate::node::ImageMeasure::new(node_id)
+                        },
+                    ))),
                 );
                 let _ = self.tree.taffy.mark_dirty(taffy_id);
             }
@@ -1980,7 +2029,7 @@ impl RinchDocument {
             // the root tree (`drain_pending_images`): without this a picture
             // written over an inline alt placeholder (#2309) kept the
             // placeholder's box, and at an unchanged viewport no layout ran.
-            self.tree.layout_dirty = true;
+            self.tree.invalidation.layout_dirty = true;
             self.tree
                 .seed_ifc(node_id, crate::ifc_scope::IfcSeed::Subtree);
             self.mark_atomic_inline_dirty(node_id);
@@ -2023,12 +2072,14 @@ impl RinchDocument {
         if let Some(taffy_id) = self.tree.nodes[node_id].taffy_id {
             let _ = self.tree.taffy.set_node_context(
                 taffy_id,
-                Some(crate::node::NodeContext::Image {
-                    src: src.to_string(),
-                    natural: None,
-                    aspect,
-                    alt: None,
-                }),
+                Some(crate::node::NodeContext::Image(Box::new(
+                    crate::node::ImageMeasure {
+                        src: src.to_string(),
+                        natural: None,
+                        aspect,
+                        ..crate::node::ImageMeasure::new(node_id)
+                    },
+                ))),
             );
         }
 
@@ -2073,7 +2124,10 @@ impl RinchDocument {
     /// recorded as failed, so it is not decoded again per element.
     fn decode_data_url_in_place(&mut self, src: &str) {
         match crate::image_cache::decode_data_url_image(src) {
-            Ok(img) => self.tree.image_cache.insert_decoded(src.to_string(), img),
+            Ok(img) => self
+                .tree
+                .image_cache
+                .insert_reloadable(src.to_string(), std::sync::Arc::new(img)),
             Err(e) => {
                 tracing::warn!("Failed to decode data URI image: {}", e);
                 self.tree.image_cache.mark_failed(src.to_string(), e);
@@ -2089,13 +2143,13 @@ impl RinchDocument {
     /// used to go to the document's loader, which read it as a file name).
     pub fn request_background_image_loads(&mut self) {
         // Only URLs a cascade produced since the last call (see
-        // `NodeTree::pending_background_urls`), never a walk of the slab.
-        if self.tree.pending_background_urls.is_empty() {
+        // `PendingImages::pending_background_urls`), never a walk of the slab.
+        if self.tree.images.pending_background_urls.is_empty() {
             return;
         }
         let loader = self.tree.image_loader.clone();
         let mut kept = Vec::new();
-        for url in std::mem::take(&mut self.tree.pending_background_urls) {
+        for url in std::mem::take(&mut self.tree.images.pending_background_urls) {
             // A URL two nodes share, or one that finished loading since it
             // was noted, is started once.
             if self.tree.image_cache.contains(&url) {
@@ -2128,7 +2182,7 @@ impl RinchDocument {
             }
             crate::image_cache::request_image_load(self.doc_key, url, loader);
         }
-        self.tree.pending_background_urls = kept;
+        self.tree.images.pending_background_urls = kept;
     }
 
     /// The `<img>` elements whose picture failed to load since the last call
@@ -2138,13 +2192,13 @@ impl RinchDocument {
     /// failed, or an empty `src` (which the browser fails too): one whose `src`
     /// was rewritten to a good picture since is left out.
     pub fn drain_img_errors(&mut self) -> Vec<rinch_core::dom::NodeId> {
-        let queued = std::mem::take(&mut self.tree.pending_img_errors);
+        let queued = std::mem::take(&mut self.tree.images.pending_img_errors);
         queued
             .into_iter()
             .filter(|&id| {
                 self.tree.nodes.get(id).is_some_and(|n| {
                     n.tag() == Some("img")
-                        && n.attributes
+                        && n.attributes()
                             .get("src")
                             .is_some_and(|s| s.is_empty() || self.tree.image_cache.shows_failure(s))
                 })
@@ -2207,8 +2261,7 @@ impl RinchDocument {
                 .nodes
                 .iter()
                 .filter(|(_, node)| {
-                    node.tag() == Some("img")
-                        && node.attributes.get("src").map(|s| s.as_str()) == Some(src.as_str())
+                    node.tag() == Some("img") && node.attributes().get("src") == Some(src.as_str())
                 })
                 .map(|(id, _)| id)
                 .collect();
@@ -2255,9 +2308,7 @@ impl RinchDocument {
                 .nodes
                 .iter()
                 .filter_map(|(id, node)| {
-                    if node.tag() == Some("img")
-                        && node.attributes.get("src").map(|s| s.as_str()) == Some(src)
-                    {
+                    if node.tag() == Some("img") && node.attributes().get("src") == Some(src) {
                         Some(id)
                     } else {
                         None
@@ -2270,12 +2321,14 @@ impl RinchDocument {
                 if let Some(taffy_id) = self.tree.nodes[node_id].taffy_id {
                     let _ = self.tree.taffy.set_node_context(
                         taffy_id,
-                        Some(crate::node::NodeContext::Image {
-                            src: src.clone(),
-                            natural: Some(natural),
-                            aspect,
-                            alt: None,
-                        }),
+                        Some(crate::node::NodeContext::Image(Box::new(
+                            crate::node::ImageMeasure {
+                                src: src.clone(),
+                                natural: Some(natural),
+                                aspect,
+                                ..crate::node::ImageMeasure::new(node_id)
+                            },
+                        ))),
                     );
                     let _ = self.tree.taffy.mark_dirty(taffy_id);
                 }

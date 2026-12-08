@@ -87,7 +87,7 @@ rest of `.window_props()` have no web effect. `.fonts()` exists on every target 
 from `parlance` directly — the very type fontique re-exports, so nothing
 changes for an `AppFont` user — and parlance builds for wasm with no
 dependencies. The GPU and desktop-only methods do not exist there.
-Pins: `rinch-web/tests/app_ext_1769.rs`, `app_ext_menu_1769.rs` (Chrome 155).
+Pins: `rinch-web/tests/it/document/app_ext_1769.rs`, `app_ext_menu_1769.rs` (Chrome 155).
 
 The seven `run_*` functions (`run`, `run_with_theme`, `run_with_menu`,
 `run_with_window_props`, `run_with_window_props_and_menu`, `run_with_gpu_config`,
@@ -147,21 +147,65 @@ registration is kept as a `PendingFont { font, fill_empty_generics }` so the
 mount replays the same policy onto the document's context that the hit-test
 context got.
 
-**Faces registered while the app runs: `rinch::font::register_font`.** The
-`RinchApp` that owns the font contexts belongs to the desktop shell, so
+**Faces registered while the app runs: `rinch::font::register_font`** (#3042).
+The `RinchApp` that owns the font contexts belongs to the desktop shell, so
 component code cannot call `register_app_font` itself. `register_font` (UI
-thread only, like `set_zoom`) pushes the face onto a thread-local queue
-(`font::RUNTIME_FONTS`) and sends `RinchNativeEvent::RegisterFonts`; the
-runtime's turn (`RinchRuntime::register_queued_fonts`) drains the queue,
-registers the faces on every open window's app (`roles()`: main, DevTools,
-others), asks each OS window for a redraw, and appends them to
-`RinchRuntime::fonts`, which `new_other_window` makes later windows with. The
-registration's root-dirty mark (#2749) is what makes that frame re-shape text
-already drawn in a fallback. Before a runtime exists the event is dropped
-(`send_native_event`'s `runtime_drains`), and `RinchRuntime::with_app` takes
-the queue after the build's own `.fonts()`, so a face registered in `main`
-reaches the first frame. Web, Android and embed builds compile it as a no-op
-(the embed has `RinchContext::register_app_font`).
+thread only, like `set_zoom`) hands the face to
+`shell/rinch_runtime/registered_fonts.rs`, which queues it on a thread-local
+and decides from what will drain the native event queue (`Drainer`, #3015)
+whether to wake anything:
+
+- **A runtime is running** (`Drainer::Runtime`), or a `TestApp` is live on the
+  thread: the face is queued, and the first face of a run sends
+  `RinchNativeEvent::RegisterFonts`; faces queued behind it ride the same
+  event, so a run of registrations costs one event. The runtime's turn
+  (`RinchRuntime::register_queued_fonts`) takes the queue, registers the faces
+  on every open window's app (`roles()`: main, DevTools, others), asks each OS
+  window for a redraw, and appends them to `RinchRuntime::fonts`, which
+  `new_other_window` makes later windows with. The registration's root-dirty
+  mark (#2749) is what makes that frame re-shape text already drawn in a
+  fallback. `TestApp` serves the event in `serve_window_requests`
+  (`testing/registered_fonts.rs`): its window and its open children register
+  the faces, and its `fonts` keep them for children opened later.
+  `TestApp::mount` takes the queue after the builder's `fonts`, as `with_app`
+  does, so a face registered before the mount reaches its window.
+- **The event is the app's, and only a wake.** `handle_native_event` serves
+  `RegisterFonts` before `role_for`, like `OpenWindow` and `Exit`, and
+  `TestApp` before its child routing: a windowless app's tray or menu callback
+  (`Sender(None)`), a call after the main window closed, or one from a window
+  that closed before the turn has no window to route to, and the event used to
+  be ignored ("not open") or handed to a child that dropped it. Since the next
+  face sends an event only when the queue goes from empty to one, that left
+  every later face queued for good. Now, besides, every turn
+  (`run_native_events`) and every `TestApp` serve takes the queue whatever
+  became of the event, so no lost or misrouted event can leave it stuck: the
+  next turn of any kind registers the faces and empties the queue, and the
+  face after that wakes the loop again.
+- **No runtime yet** (`Drainer::Coming`, an app's `main`): the face is queued
+  and no event is sent, so calls in `main` keep none of the queue's
+  `KEPT_BEFORE_RUN` places. `RinchRuntime::with_app` takes the queue after the
+  build's own `.fonts()`, so a face registered in `main` reaches the first
+  frame.
+- **An embed host** (`Drainer::EmbedHost`): nothing will ever take the face,
+  so it is dropped (debug log) rather than kept; the host registers with
+  `RinchContext::register_app_font`. Faces queued before the process turned
+  out to be one (in `main`, before its first `RinchContext`) are dropped when
+  it does (`wake::note_embed_host`), and so are any queued after the last turn
+  of a run that ends in one (`run_unless_exit_asked`'s `RunEnds`), as the
+  window requests kept for a runtime are. A run that ends with no
+  context made keeps them for the next run's runtime, which takes them as it
+  is made. When a desktop runtime is made after faces were dropped this way
+  (an app that made a `RinchContext` in `main` before `App::run`),
+  `RinchRuntime::with_app` logs one `warn` with the count
+  (`registered_fonts::warn_dropped`); a plain embed host never makes a
+  runtime, so it logs only the `debug` lines. A context's code calling it
+  while a desktop runtime runs in the same process registers with the
+  runtime's windows, not the context.
+
+A face identical to one already queued or registered (`AppFont::is_same_face`:
+the same bytes, generics and `script_fallback`) is skipped, at the queue and
+against `RinchRuntime::fonts` (a `TestApp`'s `fonts`), so asking for one face
+twice grows no font list. Web and Android builds compile it as a no-op.
 
 **Font bytes are `FontData`, owned or `'static`** (#2101). `AppFont::data` is a
 `FontData` (`&'static [u8]` or an `Arc<dyn AsRef<[u8]> + Send + Sync>`, from
@@ -455,7 +499,7 @@ launch's `XDG_ACTIVATION_TOKEN`, which `take_launch_activation_token()`
 since `std::env::remove_var` is unsound with another thread reading the
 environment). `TestApp` models it: a `Focus` or `ActivateWithToken` request
 shows a hidden window and focuses any window but a non-activating one. Live,
-on sway and KWin: `tests/activation_token_2501/raise_2817.rs` (below, "Activation
+on sway and KWin: `tests/it/activation_token_2501/raise_2817.rs` (below, "Activation
 Tokens").
 
 **Hide / show keeps the geometry** (#1546, `shell/window_geometry.rs`).
@@ -568,7 +612,7 @@ creation, `Moved`, `SurfaceResized`, `ScaleFactorChanged` and hide. The native
 menu bar is detached at hide (Windows: `remove_for_hwnd`, which also clears
 `NATIVE_ACCELERATOR_ATTACHED`) and attached to the re-created window (#1533).
 Pins: `shell::window_geometry::tests`, and the `#[ignore]`d live
-`crates/rinch/tests/hide_show_geometry.rs` (a windowed Xwayland on the
+`crates/rinch/tests/it/hide_show_geometry.rs` (a windowed Xwayland on the
 session's own headless KWin, or an Xvfb where one is installed, and for its
 `wm_` tests a headless KWin with Xwayland, each inside
 `scripts/isolated-session.sh`; the recipes are in the file). Its
@@ -732,7 +776,7 @@ a frame at it and then one at the real scale (115200 then 28800 px for the
 start at 1 painted one; a guess too low paints the frame the old start
 painted.
 Pins: `rinch_runtime/initial_scale_2652_tests.rs` (the guess and the
-attributes) and the live `tests/first_frame_scale_2652.rs` (`#[ignore]`d;
+attributes) and the live `tests/it/first_frame_scale_2652.rs` (`#[ignore]`d;
 sway in `scripts/isolated-session.sh`, the probe
 `examples/first_frame_scale_probe.rs`: toplevel, fractional 1.5, hidden start,
 re-show, layer surface, and a re-show after the output went from 2 to 1 while
@@ -852,8 +896,8 @@ document (#2789), from its mount to its close:
   handlers the unmarked listeners above run (a `data-onpointerup`, a wheel
   or scroll handler). With two islands, a key on the page's `<body>` (nothing focused) is
   no root's, so it is served the fallback only, not either island's own
-  interceptor. Pins: `rinch-web/tests/per_root_slots_2811.rs`,
-  `rinch-web/tests/doc_forget_2797.rs`.
+  interceptor. Pins: `rinch-web/tests/it/focus/per_root_slots_2811.rs`,
+  `rinch-web/tests/it/document/doc_forget_2797.rs`.
 
   The registries swept: `focus_registry` `TARGETS`, `CLAIMED`, `FREED`;
   `events` `LISTENERS` (app keys), `STACK` (dismiss), `CHANGES` (display
@@ -865,13 +909,15 @@ document (#2789), from its mount to its close:
   in `rinch-editor-view`, the registry's `EDITORS`, `DRAG`, `LINK_HOVER`,
   `IMAGE_HOVER` and `OVERLAY_PASSES_OWED`, the stylesheet guard `INJECTED`
   and the blink `CLOCKS`; in `rinch-components`, `dropdown_menu_sub`'s `SUBS`
-  and sortable's `LISTS`, `GHOST_WRAPPERS` and `PENDING_FOCUS` (one slot, its
+  and sortable's `LISTS`, `GHOST_WRAPPERS`, `LENT_TABINDEX` and `PENDING_FOCUS` (one slot, its
   own `ForgetDoc`). An entry whose document is otherwise read from a node
   (`SUBS`, `LISTS`) stores the key when it is made: once the document is gone
   a node's `doc_key()` reads 0, and the sweep runs after the disposal has
   dropped it. Pins: `doc_forget_tests.rs` (every kind, many windows, the
-  editor view's lookups) and `sortable_2154_tests.rs`
-  (`a_dropped_apps_preview_wrapper_and_focus_request_are_forgotten`).
+  editor view's lookups) and `sortable_2154_tests/review_round_2.rs`
+  (`a_dropped_apps_preview_wrapper_and_focus_request_are_forgotten`), and
+  `sortable_2091_tests/keyboard.rs` for `LENT_TABINDEX`
+  (`a_lent_tabindex_is_forgotten_with_its_document`, `..._with_its_item`).
   `rinch_core::doc_entries(doc)` (hidden) counts a document's entries in
   each, by name (its static's path, such as
   `rinch_core::events::app_key::LISTENERS`), for the tests that pin the
@@ -909,7 +955,7 @@ are this size too (#2786; see `paint-and-damage.md` "The software buffer is
 the surface"); they were round(round(W/s) × s), a pixel off the surface at a
 fractional scale off Wayland. Pins: `shell/rinch_runtime/physical_size_tests.rs`
 (1282 px at 1.25, whose recomputation is 1283; the software buffer at 1.75
-and 0.75), `tests/embed_scale_factor.rs`.
+and 0.75), `tests/main_thread/embed_scale_factor.rs`.
 
 Web (`cfg(wasm32)`, in `rinch` itself, no rinch-web code): the first read
 installs window `resize`, `focus`/`blur` (bubble phase, target must be the
@@ -930,7 +976,7 @@ included: `C:\…` would be run by `ShellExecuteW`) and
 reaps it on a thread; Windows `ShellExecuteW` (`Win32_UI_Shell`); web
 `window.open(url, "_blank")` then `opener = null` (`noopener` would make it
 answer null and hide a block). Pins: `window::tests`,
-`app/window_facts_1770_tests.rs`, `rinch-web/tests/window_facts_1770.rs`
+`app/window_facts_1770_tests.rs`, `rinch-web/tests/it/document/window_facts_1770.rs`
 (Chrome 155, Firefox). The browser's `resize` and resolution listeners have
 no fixture (a test cannot resize the page or change its scale).
 
@@ -1085,7 +1131,7 @@ harness's main window is sized by the shell's own `content_max_of`
 no layer position and no output chosen at run time: a copy in the harness
 drifted twice (the output, then a window whose compositor sizes both axes,
 which is not content-sized). Pins:
-`tests/test_app_outputs_2836.rs`,
+`tests/it/test_app_outputs_2836.rs`,
 `testing::children::tests::a_content_sized_childs_largest_size_follows_its_output`.
 
 Windows and macOS (in issue #2414): winit-win32's thread event-target window is
@@ -1302,7 +1348,7 @@ and gated, hide), `app/pointer_lock_2092_tests.rs` (motion to the surface and
 the handlers, focus loss, Escape consumed ahead of the dismiss stack and an app
 key listener, its repeats, another app's blur and Escape, a surface's and an
 element's unmount, confine reported), the runtime's held move restored,
-`rinch-web/tests/pointer_lock_2092.rs` (Chrome and Firefox),
+`rinch-web/tests/it/pointer/pointer_lock_2092.rs` (Chrome and Firefox),
 `rinch-web/tests/pointer_lock_real_2092.rs` (trusted input,
 `run_real_keys.sh`, which `real_keys.mjs`'s `RINCH-REAL-MOVE` serves).
 Live: `examples/pointer-lock` with `POINTER_LOCK_LOG=1 POINTER_LOCK_AUTO=1`.
@@ -1370,7 +1416,7 @@ later turn; inside a key press it reaches the shell as the asking document's
 request; a drag source's `onclick`, which comes on the release, asks and is
 not refused; a move handler is refused; an unmounted component is never
 called). Live, on a compositor:
-`tests/activation_token_2501/`.
+`tests/it/activation_token_2501/`.
 
 **Using a token given to the app** (#2817) is the other direction: a
 single-instance app's second launch takes the token it was started with
@@ -1378,8 +1424,8 @@ single-instance app's second launch takes the token it was started with
 calls `activate_current_window_with_token` (see "Focus" above for the
 shell's side). The protocol answers nothing to an `activate`, so there is no
 callback and no error: a token the compositor does not trust changes
-nothing. Live: `tests/activation_token_2501/raise_2817.rs`, a module of the
-2501 test binary (its sway, keyboard, waiter and probe): the probe
+nothing. Live: `tests/it/activation_token_2501/raise_2817.rs`, a submodule of the
+2501 test (its sway, keyboard, waiter and probe): the probe
 (`examples/activation_token_probe.rs`, with `PROBE_ACTIVATE_FILE`) is mapped
 first, the waiter maps over it and takes the keyboard, Enter is pressed into
 the waiter, which asks for a token naming that press, and the token goes to
@@ -1574,7 +1620,7 @@ winit cannot make at creation is created hidden, adjusted, and then shown:
 
 Tests: `app/input_region_tests.rs` (painted/marked/nested/transformed/
 scrolled/hidden/rounded/recompute/press filter) and the live
-`tests/input_region_2741/` on headless sway with a virtual pointer (a gap click
+`tests/it/input_region_2741/` on headless sway with a virtual pointer (a gap click
 reaches the window below with `Painted` and not with `All`; the region goes in
 the commit of the first buffer of the grown size; a click-through toggle needs
 no frame), driven by `examples/input_region_probe.rs`.
@@ -1816,7 +1862,7 @@ a dock, a wallpaper, kiosk or signage. Everything goes through
   is hidden (#2829). A
   move gesture still places the surface at once (`place_layer`), since it
   is not a native event. Pinned live (`#[ignore]`d) by
-  `crates/rinch/tests/layer_one_commit_2464.rs`, which counts the commits
+  `crates/rinch/tests/it/layer_one_commit_2464.rs`, which counts the commits
   that carry layer state in `WAYLAND_DEBUG=client` output, in both orders,
   for a panel and an overlay, and by `main_window::layer_commit_2464_tests`,
   which pin without a compositor that a turn's changes and size, in either
@@ -1853,10 +1899,10 @@ a dock, a wallpaper, kiosk or signage. Everything goes through
   window not made yet, hidden, waiting for an output after the compositor
   closed its surface (`layer_awaiting_output`), or a toplevel becoming a layer surface has no
   live surface, and is made with the namespace given. Pinned live
-  (`#[ignore]`d) by `crates/rinch/tests/layer_namespace_2821.rs`, which reads
+  (`#[ignore]`d) by `crates/rinch/tests/it/layer_namespace_2821.rs`, which reads
   the namespace from the probe's `get_layer_surface` request in
   `WAYLAND_DEBUG=client` output (the probe and its parsing are shared with
-  the 2464 test, `tests/support/layer_probe.rs`).
+  the 2464 test, `tests/it/support/layer_probe.rs`).
 - **GNOME.** No `zwlr_layer_shell_v1`: the fork makes an xdg-toplevel of
   `width` x `height`, `AfterCreate::CheckLayerShell` warns once, and
   `take_surface_kind(Toplevel)` keeps no layer state, so moves and resizes go
@@ -2873,11 +2919,18 @@ types from `rinch::wgpu`, which is now wgpu 30, and Vello types from
 
 **Carried since #1955** (Vello 0.11). The workspace depends on `vello` from
 https://github.com/joeleaver/vello-fork, pinned by rev
-(`b800513d819ab7e7d78f0ac0501893280b6394cc` on branch `rinch-patch`: joeleaver/vello-fork#11's
+(`433e3e6e5a325e05bebcfe0e4b12cda07216b205`, the head of joeleaver/vello-fork#16,
+the atlas keeping no image, on top of the merge of #15's glyph sources (#3148) into
+branch `rinch-patch` at `867255c7`, itself over `b800513d`: joeleaver/vello-fork#11's
 bilinear taps (#2528) merged with #13's bump reports and #14, over #10, #9 and #8):
 the vello `v0.11.0` tag plus the image atlas below, **Bump buffers**, the **Blend
 stack**, **Tinted alpha-mask images**, **Subpixel (LCD) mask images**, **Shaders
-from build-time naga IR** and **Bind groups reused** after it. The
+from build-time naga IR** and **Bind groups reused** after it, and the public
+**glyph sources**: `vello::GlyphSources::get` (a glyph's COLR glyph, else the
+bitmap `glyph_for_size` picks for the run's font size, else its outline) and
+`vello::bitmap_image` (a bitmap's decoded pixels, `None` where `draw` skips
+it), which `DrawGlyphs::draw` calls and `rinch_dom::ink` asks (see
+`platform.md`, "Which characters draw no ink"). The
 fork's `vello` takes `vello_encoding` and `vello_shaders` by path, so all three
 come from the fork.
 It is a dependency, not a `[patch.crates-io]` entry, so an app on rinch gets it
@@ -2889,7 +2942,7 @@ fork's branch never changes rinch; moving it is a commit here.
 
 Vello 0.9 made the image atlas persistent: an image stays resident across
 renders, keyed on its blob's id, and is uploaded again only when new or marked
-dirty. Two parts of that broke rinch, and neither has a cheap rinch-side fix:
+dirty. Three parts of that broke rinch, and none has a cheap rinch-side fix:
 
 1. **A render of a scene with no late-bound resources wiped the atlas.**
    `Resolver::resolve` returned `Images::default()` (size 0) for a scene with
@@ -2905,6 +2958,22 @@ dirty. Two parts of that broke rinch, and neither has a cheap rinch-side fix:
    paint, live frames, and a resized `RenderSurface`'s old texture beside its
    new one (#1861 item 2) went undrawn. The patch sets it to 0: when an image
    does not fit, any image the current render does not draw gives up its space.
+3. **The atlas kept every image it drew alive** (joeleaver/vello-fork#16). A
+   resident entry held the image's `ImageData`, so its pixel buffer, for as
+   long as the image stayed resident (it leaves only when a new image does not
+   fit, so up to the 8192x8192 atlas, about 256 MiB of pixels per renderer),
+   to repack the atlas from when it grew; and the upload and pending lists
+   held the last uploads until the next render that had images. A picture
+   rinch's image cache dropped, or a `RenderSurface` frame after unmount,
+   stayed in memory until then or until the renderer was dropped (a frame's
+   buffer was still held three times after unmount and another render). The
+   patch keeps a blob id and a place per entry; an upload, new or marked
+   dirty, takes the pixels from the image the scene draws (the same bytes: a
+   `Blob` is immutable and its id never reused); a grown atlas starts empty,
+   since its new texture is empty and every image was uploaded again anyway
+   (the current scene's at once, any other when next drawn); and the resolver
+   drops its pending images after each resolve and its uploads when the
+   renderer has recorded them (`Resolver::release_uploads`).
 
 **Why 0 is safe.** A render's atlas writes are `Queue::write_texture` for CPU
 images and `copy_texture_to_texture` for override textures, recorded in that
@@ -2924,12 +2993,23 @@ it created a new atlas texture every render.)
 Pins: `compositor::gpu_alpha_tests::gpu_alpha_vello_image_survives_a_solid_only_render`
 (1), `gpu_alpha_vello_repaints_keep_every_large_image` and
 `render_surface::compositor_routing_tests::gpu_render_callback_atlas_share_holds_for_idle_surfaces`
-(2); each fails with stock `vello_encoding`. The fork carries two unit tests in
-`image_cache.rs`.
+(2); each fails with stock `vello_encoding`.
+`render_surface::frame_release_tests::gpu_an_unmounted_surface_frame_is_held_by_its_handle_alone`
+and `gpu_vello_keeps_no_image_it_drew` (3), on a real device with the renderer
+alive; each fails at the fork's `867255c7`. The fork carries unit tests in
+`image_cache.rs` and `resolve.rs`.
 
 rinch also hands Vello one blob per image (`DecodedImage::blob`, and
-`vello_painter::frame_blob` for a live frame's shared buffer), so an image
-repainted unchanged stays resident and is not uploaded again, and keeps a
+`paint::frame_blob::frame_blob` for a live frame's shared buffer), so an image
+repainted unchanged stays resident and is not uploaded again. Since the atlas
+keeps no blob, the id has to last between paints without anything holding the
+pixels for it: a picture's blob lives in its `DecodedImage`, and a frame's is
+the frame's own `Arc` (the `Arc<Vec<u8>>` becomes the blob's
+`Arc<dyn AsRef<[u8]>>`, one allocation), so the weak blob `frame_blob` keeps
+upgrades, same id, for as long as anything holds the buffer, the surface's
+`SurfaceBuffer` between paints, and keeps nothing alive itself. Its weak
+reference also makes `submit_frame`'s `Arc::get_mut` fail, so a new frame goes
+into a new buffer, a new id. rinch keeps a
 `RenderSurface` texture it draws into in place fresh with
 `mark_override_image_dirty` (`SurfaceImages::sync`).
 
@@ -3061,7 +3141,7 @@ gives #2466's figures for these scenes exactly (curves at 4K: 27.58 tiles and
 64.5 ptcl words a target tile; ui-zoo at 720p: 5.90 and 81.0). The calibration's
 other examples (markdown-editor, node-graph-demo, tree-demo, todo-app,
 floating-panels-demo) are not in it: their component functions are not
-exported. Pinned by `tests/embed_bump_reports_2466.rs` (off until asked, a
+exported. Pinned by `tests/main_thread/embed_bump_reports_2466.rs` (off until asked, a
 frame's needs beside its sizes, drained by a take, stopped by 0).
 
 **Blend stack (#2103).** `fine.wgsl` keeps the backdrop of each open clip or
@@ -3189,7 +3269,7 @@ and rerun the pins.
 ### Bounds signals on the web (#1781)
 
 `NodeHandle::bounds_signal()` registers in `rinch_core::reactive::bounds`
-and, for a new entry, calls `DomDocument::watch_bounds` (default no-op: desktop
+and, for a new entry, calls `DomLayout::watch_bounds` (default no-op: desktop
 refreshes every registered node after each layout, `RinchApp::refresh_bounds_signals`).
 `WebDocument::watch_bounds` hands the element to `rinch-web/src/bounds.rs`, which
 while anything is watched holds one `ResizeObserver` over the watched elements,
@@ -3215,13 +3295,13 @@ happens (the observers report after layout; the refresh is the next frame),
 where desktop's refresh lands in the frame that paints it. While anything is
 watched, every DOM write in the page makes a mutation record and asks for a
 refresh (at most one per frame). Pins:
-`rinch-web/tests/bounds_signal_1781.rs` (Chrome 155, Firefox 155).
+`rinch-web/tests/it/document/bounds_signal_1781.rs` (Chrome 155, Firefox 155).
 
 **On desktop a subscriber's write is laid out in the frame that woke it**
 (#1764). `RinchApp::resolve_and_repaint` and `resize_layout` follow
 `refresh_bounds_signals` with `settle_bounds_writes`: while the document has a
 change its layout does not show (`dirty_nodes`, `styles_dirty`,
-`DomDocument::layout_pending`), it lays out again and publishes the bounds
+`DomLayout::layout_pending`), it lays out again and publishes the bounds
 again, at most `BOUNDS_SETTLE_PASSES` (3) times (a `debug!` line says when the
 cap is hit); a subscriber that never settles carries on next frame, as every
 one did before. Each pass runs the frame's own post-layout work

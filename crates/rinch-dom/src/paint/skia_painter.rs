@@ -16,6 +16,9 @@ use super::glyph_atlas::{
 };
 use super::painter::{BlendMode, GlyphSynthesis, PaintGlyph, PaintImage, PaintShape, Painter};
 
+mod resize;
+mod try_new;
+
 // ── Conversion helpers ────────────────────────────────────────────────────
 
 /// Convert a kurbo `Affine` to a tiny-skia `Transform`.
@@ -1112,25 +1115,6 @@ impl TinySkiaPainter {
         (self.mask_pool.len(), self.layer_pool.len())
     }
 
-    /// Resize the painting surface, clearing all content.
-    pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        if width != self.pixmap.width() || height != self.pixmap.height() {
-            self.pixmap = Pixmap::new(width, height).expect("invalid pixmap dimensions");
-            self.clip_mask = None;
-            self.layer_stack.clear();
-            self.lifted.clear();
-            self.layer_marks.clear();
-            self.touched = None;
-            self.mask_pool.clear();
-            self.layer_pool.clear();
-            self.mask_use.live = 0;
-            self.layer_use.live = 0;
-        }
-    }
-
     /// Get the raw RGBA pixel data (straight alpha, 4 bytes per pixel).
     ///
     /// Note: tiny-skia stores premultiplied alpha internally. This method
@@ -2026,6 +2010,9 @@ impl Painter for TinySkiaPainter {
             } else {
                 None
             },
+            // A COLR glyph's foreground layers (#3151); the alpha is the
+            // blit's.
+            foreground: [rgba[0], rgba[1], rgba[2]],
         };
         let mut keys = std::mem::take(&mut self.glyph_keys);
         keys.clear();
@@ -3218,7 +3205,7 @@ impl TinySkiaPainter {
 /// have. (COLR is the whole of it: a colour bitmap strike — CBDT/CBLC, sbix —
 /// is premultiplied before it is scaled (#804, `scale_strike`) and drawn
 /// without this blitter; `strike_scale_tests` and
-/// `tests/color_bitmap_glyph_804_tests.rs` cover it.)
+/// `tests/it/text_and_fonts/color_bitmap_glyph_804_tests.rs` cover it.)
 ///
 /// The two blitters are tested through their own private methods rather than
 /// through `draw_glyphs`, for the same reason: a synthetic mask is the only way

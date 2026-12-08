@@ -22,9 +22,23 @@ Signal.set() → Effect runs → NodeHandle.set_text() → Minimal re-layout
 |-----------|----------|---------|
 | `NodeHandle` | `rinch-core/src/dom/` | Stable reference to a DOM node for surgical updates |
 | `RenderScope` | `rinch-core/src/dom/` | Context for building DOM trees with effect tracking |
-| `DomDocument` | `rinch-core/src/dom/` | Trait abstracting DOM mutation operations |
+| `DomDocument` | `rinch-core/src/dom/traits/` | Trait abstracting DOM operations: the five supertraits `DomTree`, `DomContent`, `DomFocus`, `DomLayout`, `DomScroll` |
 | `RinchDocument` | `rinch-dom/src/lib.rs` | DOM implementation using Taffy + Parley + Vello |
 | `rsx!` | `rinch-macros/src/lib.rs` | Macro generating DOM construction code |
+
+**`DomDocument` is five supertraits** (#2999). It declares no methods: each
+lives in the supertrait for its responsibility, one file each under
+`rinch-core/src/dom/traits/` (`tree.rs`, `content.rs`, `focus.rs`,
+`layout.rs`, `scroll.rs`), and a blanket impl makes any type that implements
+all five a `DomDocument`. The implementors follow the same seams, one `impl`
+per supertrait in one file each: `rinch-core/src/dom/mock/`,
+`rinch-dom/src/dom_impl/` (where `create.rs`, `attach.rs`, `inline_style.rs`
+and `window_rects.rs` hold the helpers those impls call) and
+`rinch-web/src/web_document/`. A new method goes in the supertrait whose file
+names its responsibility, and in the matching impl file of each backend.
+`dyn DomDocument` and `D: DomDocument` reach every method without imports; a
+call on a concrete document, or by path, imports the supertrait
+(`docs/src/architecture/render-scope.md`, "Naming the trait").
 
 ### Taking a node out: `remove()` vs `discard()`
 
@@ -102,7 +116,7 @@ stays checked. The paint geometry queries
 family) check the caller's id once at the entry and walk the ancestors
 unchecked: a stale id answers the origin with the identity transform (an empty
 box, `None` from `point_in_painted_box`), never the slot's live node — pinned by
-`crates/rinch-dom/tests/stale_node_id_paint_tests.rs`. The debug assert in
+`crates/rinch-dom/tests/it/paint_and_effects/stale_node_id_paint_tests.rs`. The debug assert in
 `get_live`/`get_live_mut` is pinned by `node_slab`'s
 `get_live_*_with_a_stale_generation_panics_in_debug` tests. A table indexed by slot (the hit-test cache's extents) takes
 `node_slab::slot_of(id)`. The browser backend's ids are its monotonic counter
@@ -125,13 +139,13 @@ slot gets an id no handle holds: a stale handle's verbs are no-ops and its
 reads answer nothing, as on `rinch-web` and `MockDomDocument`, and
 `is_retired` answers `true`. A 1000-row keyed `for` churned 100 times keeps the
 slab at 3005 entries and the Taffy tree at 3004 nodes (303005 and 303004
-before), pinned by `crates/rinch-dom/tests/discard_reclaims_tests.rs`.
+before), pinned by `crates/rinch-dom/tests/it/dom_lifecycle/discard_reclaims_tests.rs`.
 
 What every free does, because the tree's unchecked readers lean on it:
 
 - **It drops the hit cache.** `hit_testing`'s stacking-root probe reads the
   cached paint order's ids with `get_live`.
-- **It removes the Taffy node and its `taffy_map` entry** (`set_inner_html`
+- **It removes the Taffy node** (with its context; `set_inner_html`
   leaked one Taffy node per freed node until then), the IFC measure leaf of a
   freed root, and the container's anonymous block boxes (`run_boxes`), which
   no `children` list names.
@@ -155,7 +169,7 @@ What every free does, because the tree's unchecked readers lean on it:
   through `depth_if_connected`, `apply_stylo_styles_to_taffy`) look ids up
   with the generation-checked `NodeSlab::get`, so a freed id is skipped even
   after a new node has taken its slot (`discard_churn_tests`).
-  `NodeTree::free_prune_steps` counts what the prune still scans.
+  `Invalidation::free_prune_steps` counts what the prune still scans.
 
 **Wire ids stay below 2^53.** The debug protocol and the MCP server carry ids
 as JSON integers, and a JavaScript client (the MCP host among them) parses
@@ -277,20 +291,20 @@ Cost: one ancestry lookup per `remove()`. Pins: `node_lifetime_tests`
 captured-child fixtures, `a_dropped_cache_of_pairs_no_longer_leaks_its_rows`),
 `cache_scope_733_tests::r4_a_dropped_cache_leaks_no_cached_node`.
 Pins: `reinsertion_tests::text_over_children_1487`,
-`rinch-macros/tests/text_over_handed_children_1487.rs`,
-`rinch-dom/tests/text_over_children_1487_tests.rs`,
-`rinch-web/tests/text_over_children_1487.rs`. Cost: one
+`rinch-macros/tests/it/text_over_handed_children_1487.rs`,
+`rinch-dom/tests/it/bidi_caret_and_selection/text_over_children_1487_tests.rs`,
+`rinch-web/tests/it/document/text_over_children_1487.rs`. Cost: one
 hash insert per minted node, and the sweep per hide — and every plain
 `NodeHandle::discard()` sweeps its subtree too (`sweep_for_discard(self, None,
 ..)`), including the editor's `ViewDesc` discards; on web each `get_children`
 there is a JS call. Measured: +9.8% instructions on a 1000-row hide (`shell::branch_hide` in
 `rinch-bench`). Pins: `reinsertion_tests` (the `*_nested_*`, `*_later_*`,
 `virtual_list_*`, `a_late_child_*`, `depth_three_*` and table-growth fixtures),
-`render_scope::ancestry_tests`, `rinch-core/tests/raw_minted_nodes_732.rs`,
-`rinch-editor-view/tests/editor_in_branch_732.rs`,
-`rinch-components/tests/list_in_branch_732.rs`,
+`render_scope::ancestry_tests`, `rinch-core/tests/it/raw_minted_nodes_732.rs`,
+`rinch-editor-view/tests/it/editor_in_branch_732.rs`,
+`rinch-components/tests/it/list_in_branch_732.rs`,
 `rinch-web/tests/{reinsertion,branch_reclaim_732,editor_in_branch_732}.rs`,
-`rinch/tests/embed_drop_minting_732.rs`.
+`rinch/tests/main_thread/embed_drop_minting_732.rs`.
 
 **A cache filled from inside the closure builds with `build_cached` (#733,
 #1454).** A `view` closure that builds *lazily through the row's own scope* and
@@ -315,7 +329,7 @@ move |id: u32, s: &mut RenderScope| {
 
 In `rsx!` that closure is the `for` body, where `__scope` is the row's scope:
 `for id in ids.get() { {cached_tab(__scope, &cache, id)} }`
-(`rinch-macros/tests/rsx_for_cache_scope_733.rs`).
+(`rinch-macros/tests/it/rsx_for_cache_scope_733.rs`).
 
 `RenderScope::build_cached(&self, f) -> Cached` is `cache_scope()` plus
 `build(f)` with both results kept in one value. `cache_scope()` is
@@ -346,7 +360,7 @@ warning is emitted for it** (#1456; before, only the node a helper closure
 *returned* was asked). `NodeHandle::append_child`, `insert_before`,
 `insert_after` (asked before it looks for the anchor's parent, so a cached row
 after a retired one is still seen) and `replace_with` call
-`render_scope::note_retired_insertion`, which asks `DomDocument::is_retired`,
+`render_scope::note_retired_insertion`, which asks `DomTree::is_retired`,
 bumps a per-thread counter (`dom::__retired_insertions() -> (insertions,
 warnings)`) and logs one `tracing::warn!` per node, for at most 32 nodes **per
 document** — the set lives in the document's `Ancestry` and goes with it; a
@@ -363,9 +377,9 @@ is seen as well as a returned root. Limits:
   map lookup on web and the mock).
 
 Pins: `reinsertion_tests::lazy_memo_733`, `cache_scope_733_tests` and
-`node_lifetime_tests` (mock), `rinch-web/tests/for_memo_733.rs`,
+`node_lifetime_tests` (mock), `rinch-web/tests/it/document/for_memo_733.rs`,
 `for_memo_733_shapes.rs` and `node_lifetime.rs` (Chrome),
-`rinch-macros/tests/rsx_for_cache_scope_733.rs` (the guide's recipe, compiled).
+`rinch-macros/tests/it/rsx_for_cache_scope_733.rs` (the guide's recipe, compiled).
 
 Every other release site says the verb outright, because it knows: the editor's
 `ViewDesc` diff (popped children, kind-changed blocks, placeholder, selection
@@ -409,7 +423,7 @@ with the board green.
 This divergence is what #719 was. `rinch-web`'s `remove_node` used to prune both
 maps, so on that backend alone the first hide retired the id and every later show
 inserted nothing — reproduced in Chrome 150, silent, no error anywhere.
-`crates/rinch-core/src/dom/mock.rs` is the host-runnable oracle for both verbs
+`crates/rinch-core/src/dom/mock/` is the host-runnable oracle for both verbs
 (it retires a discard and keeps a remove), which is why a `remove`/`discard`
 mistake now fails `cargo test` rather than only a browser.
 
@@ -465,7 +479,7 @@ ambient owner already is the caller's.
 - No live owner at creation, or a creator that has unmounted since: the
   callback runs under the dispatch-time owner, rather than pushing "no owner",
   so what it creates still ends with a live component.
-- `untracked_handler` (observer stack) and the owner push (owner stack) are
+- `untracked_handler` (current observer) and the owner push (owner stack) are
   independent; batching is unchanged.
 
 **The caller-owned region (#3030).** The same holds for handlers written among
@@ -511,13 +525,13 @@ conversion to a callback runs under the caller's owner.
   `rsx!`, and its handlers are that render's, as is everything else the helper
   made while running inside it.
 
-Pins: `rinch-macros/tests/rsx_handler_task_owner_3027.rs` (the repro, unmount,
-a `for` row), `rinch-macros/tests/rsx_handler_task_owner_3030.rs` (an element
+Pins: `rinch-macros/tests/it/rsx_handler_task_owner_3027.rs` (the repro, unmount,
+a `for` row), `rinch-macros/tests/it/rsx_handler_task_owner_3030.rs` (an element
 handler, a plain and a re-rendering component, each in a re-rendering parent
 and two deep; an `oninput`; a `for` row; a handler whose expression creates a
 signal; no per-render signal on the caller), `handler_owner::tests` (the
 codegen), `reactive::caller_owner_tests` (every callback kind's capture, the
-dead-creator fallback), `rinch-web/tests/handler_task_owner_3027.rs` (Chrome,
+dead-creator fallback), `rinch-web/tests/it/document/handler_task_owner_3027.rs` (Chrome,
 Firefox).
 
 ### Usage
@@ -567,7 +581,7 @@ Without the closure, expressions like `{count.get()}` are captured once at initi
 **Execution order is a contract** (#154): effects observing the same signal run in **registration order** (the order their `Effect`/`Memo` was created), and the pending queue drains FIFO — so an effect registered *after* an `rsx!` tree sees the post-patch DOM in the same flush ("run me last"), and a signal written from inside an effect queues its observers *behind* the current flush rather than preempting it. **The one exception is the running effect itself** (#343): a write flushed while its own body is on the stack — any write made with no batch open, and every flush runs with the batch closed — skips that effect rather than queueing it, so a cleanup of a scope the body disposes cannot re-run the disposing effect (that is what keeps `for_each_dom`'s reconcile from re-running for a row's cleanup write). A body running inside an **open** batch (`Effect::new`/`Effect::run` in a handler) queues its writes, and does re-run for them. Deliberate, not a bug: queued, a body that disposes a fresh scope each run would never settle. Pinned by `reactive::effect::self_wake_tests`. Enforced by `BTreeSet<ObserverId>` subscriber sets (ids are monotonic and never reused, so ascending id *is* registration order) plus `pop_front` in `flush_effects`. Don't swap either for a `HashSet`/LIFO. See `docs/src/guide/reactivity.md#execution-order`.
 
 **A node outside the document is not styled** (#651, #668). `set_attribute` /
-`remove_attribute` / `set_style` record the node in `tree.style_roots`, and
+`remove_attribute` / `set_style` record the node in `tree.invalidation.style_roots`, and
 `resolve_styles` **drops** an entry whose node is not connected to the document
 before cascading anything — "what is this element's style?" is a question CSS
 answers only for elements in a document. It used to answer anyway, against no
@@ -611,14 +625,14 @@ old ≠ new on an already-styled node, and the box **animated in from a style th
 user never saw**. `RinchDocument::detach_subtree_styles` now clears the flag and
 cancels any running transition **and animation** for the **whole removed
 subtree**. Cancelling the transition is not optional — `tick_transitions` walks
-`tree.active_transitions`, not the document, so one left behind would go on
+`tree.animations.active_transitions`, not the document, so one left behind would go on
 writing interpolated values straight through the re-insertion. Cancelling the
 *animation* is a separate repair riding along: an animation has no declared
 duration to expire, and the desktop shell keeps asking for frames while
-`tree.active_animations` holds a running (not paused) animation, so a removed
+`tree.animations.active_animations` holds a running (not paused) animation, so a removed
 `Loader` kept an app rendering forever.
 
-**Five places in `dom_impl/dom_document_impl.rs` write `parent = None`; four
+**Five places in `dom_impl/` (`tree.rs`, `content.rs`) write `parent = None`; four
 call the helper.** `remove_node` (every reactive removal funnels through
 `NodeHandle::remove`), `remove_child`, `replace_node`'s displaced `old`, and —
 least obviously — **`set_text_content` on an element with children**, which
@@ -722,7 +736,7 @@ Three things it deliberately does not do.
   slides out frozen — what a browser does with the same CSS.
 - **A `@keyframes` animation on a hidden element does not run either**
   (**#747**), and that one is not only a paint question: the desktop frame clock
-  schedules another frame whenever `tree.active_animations` holds a running
+  schedules another frame whenever `tree.animations.active_animations` holds a running
   (not paused) animation (`app/event_dispatch.rs`), so a `Loader` in a
   `display: none` panel kept an app rendering at full rate with nothing on
   screen moving. css-animations-1 §3 is
@@ -782,7 +796,7 @@ Three things it deliberately does not do.
   no entry of that name and starting the still-declared animation again from
   t=0, which Chrome does not do. Its finishing tick cannot restore the cascaded
   values (`computed_style` holds only the last sample), so it pushes the node
-  onto `NodeTree::ended_animations` and `RinchDocument::tick_animations` calls
+  onto `Animations::ended_animations` and `RinchDocument::tick_animations` calls
   `mark_restyle` on it — on the **originator** for a generated box, which
   `mark_restyle` refuses and whose cascade styles the box (#1023). That cascade
   drops the marker's properties from its transition diff, so the way back is
@@ -792,7 +806,7 @@ Three things it deliberately does not do.
   frozen elapsed time, so pausing and resuming a finished one costs no frame),
   so more iterations run it again; a new `animation-name`, taking the animation
   away, or `display: none` and back (#747, which drops the marker), starts a new
-  one. **The marker lives in `NodeTree::finished_animations`, not in
+  one. **The marker lives in `Animations::finished_animations`, not in
   `active_animations`** (review of #2000): a list of rows with a one-shot
   entrance animation keeps one per row for the rows' lives, and in
   `active_animations` every frame of an unrelated spinner cloned all of them
@@ -805,7 +819,7 @@ Three things it deliberately does not do.
   property in the same frame as the end (a class moving `width` on the
   finishing tick) starts no transition and jumps; the previous cascaded value
   it would start from is not kept anywhere.
-  `tests/finished_animation_no_fill_783_tests.rs` is the pin, and
+  `tests/it/animation_and_transition/finished_animation_no_fill_783_tests.rs` is the pin, and
   `perf_counter_baselines::transform_animation_tick_beside_finished_one_shots`
   pins the frame. A caller of `animation::tick_animations` alone (several
   tests do) gets the marker but owns the restyle. **The component library declares the pause itself** (#912):
@@ -888,7 +902,7 @@ fixtures drive the `DomDocument` API directly.
 
 Deleting the method was safe because every one of the five call sites was
 `clear_animations(); remove();`, and `NodeHandle::remove` is
-`DomDocument::remove_node` — the first of the five routes listed above. The cheapest
+`DomTree::remove_node` — the first of the five routes listed above. The cheapest
 evidence was already in the tree: `for_each_dom_typed`'s **`Changed` arm** never
 called it, and had no defect. On `rinch-web` the browser cancels a removed
 element's transitions itself and treats a re-insertion as a first style, so the
@@ -896,7 +910,7 @@ inline write there was redundant at best. (A CSS *animation* does restart on
 re-insertion in a browser — that is spec behaviour, not something the stamp was
 guarding.) **Do not add a `set_style` of any kind to a removal path**: the node
 survives the removal, so anything written there is permanent.
-`crates/rinch-dom/tests/branch_helper_transition_tests.rs` is the pin: seven
+`crates/rinch-dom/tests/it/animation_and_transition/branch_helper_transition_tests.rs` is the pin: seven
 fixtures over four of the five sites, three of them on `show_dom`.
 `reclaim_displaced` is the fifth and has none — a
 `debug_assert!(clobbered.is_none())` sits one line above the call, so a debug
@@ -909,10 +923,10 @@ style, and `clear_animations` called it **twice per node** over the subtree.
 Measured on a 500-row list unmounted one row at a time, best of 200 alternated
 rounds in one release binary: 340us without the stamp, 5541us with it —
 **16x**, about 3.5us per node against the ~11ns per node #699's reset costs
-(`crates/rinch-dom/tests/detach_reset_bench.rs`, both harnesses `#[ignore]`d).
+(`crates/rinch-dom/tests/it/detach_reset_bench.rs`, both harnesses `#[ignore]`d).
 
 **Nothing transitions on load, and everything animates on load** (**#762**).
-`NodeTree::transitions_enabled` is set at the *end* of the first
+`Animations::transitions_enabled` is set at the *end* of the first
 `resolve_layout`, so a freshly mounted tree cannot transition into existence —
 and `recompute_all_styles_full` forces it off again for its own re-cascade, so a
 theme change applies instantly instead of every element sliding from the old
@@ -926,7 +940,7 @@ a dead spinner for good), and a theme change stopped **every** animation in the
 document permanently, so toggling dark mode killed every `Loader`, `Skeleton`
 and `Progress` stripe in the app. The animation half of
 `apply_stylo_styles_to_taffy` now reads no flag at all, and
-`recompute_all_styles_full` no longer clears `tree.active_animations`: the
+`recompute_all_styles_full` no longer clears `tree.animations.active_animations`: the
 re-cascade matches each running animation by name and **keeps its clock**
 (`start_time_ms`, `paused_elapsed_ms`, `play_state`). Measured in Chrome, replacing
 a `<style>` element's text under a running animation leaves `currentTime`
@@ -971,7 +985,7 @@ sample in it (#2059; css-transitions-1 §3 includes animations in the before-
 and after-change styles). An animated `font-size` or `color` also reaches the
 node's *other* `em` lengths and its descendants' inherited values, through the
 cascade (#787, #777: "Animated `color` and `font-size` go through the cascade",
-at the end of this page). Pins: `crates/rinch-dom/tests/keyframe_stop_basis_tests.rs`.
+at the end of this page). Pins: `crates/rinch-dom/tests/it/animation_and_transition/keyframe_stop_basis_tests.rs`.
 Otherwise it keeps the stops and re-reads only their **implicit** values
 (`keyframes::refresh_implicit_values`): a 0%/100% stop holds the element's base
 value for each property the rule animates and that stop does not author (Web
@@ -1003,7 +1017,7 @@ descendants' and mints their entries from their pre-restyle styles, so an
 `em`-sized spinner under a theme that also changed the font-size starts on the
 old basis. Each descendant's own cascade runs after the walk on that pass (and
 on a class write that restyles it), and the refresh there re-extracts the stops.
-`crates/rinch-dom/tests/animation_start_gating_tests.rs`,
+`crates/rinch-dom/tests/it/animation_and_transition/animation_start_gating_tests.rs`,
 `full_restyle_animation_refresh_tests.rs` and
 `animation_restyle_refresh_tests.rs` are the pins, with the Chrome
 measurements and mutant-by-fixture tables in their module docs.
@@ -1023,7 +1037,7 @@ base against a length stop interpolates as a `calc()`
 (`AnimatableValue::interpolate`, the mixed arms); an `auto` base or margin, or a
 sizing keyword, does not interpolate and flips at the midpoint, which is
 Chrome 156's answer with `interpolate-size` at its default. Pins:
-`crates/rinch-dom/tests/keyframe_implicit_base_767_tests.rs` (Chrome 156 table
+`crates/rinch-dom/tests/it/animation_and_transition/keyframe_implicit_base_767_tests.rs` (Chrome 156 table
 in its module doc). The implicit stop is re-read on every cascade of the node
 (#781, above), so a base width changed mid-animation is followed
 (`a_base_width_changed_mid_animation_is_re_read`).
@@ -1038,9 +1052,9 @@ functions, and decomposes the unmatched remainder the way Chromium does
 its size mid-turn, `rotate(0deg)` → `rotate(360deg)` is a change that spins,
 and `none` → `rotate(0deg)` starts a transition, as in Chrome: the padding is
 how two lists interpolate, and lists of different lengths are different values
-(`lists_equivalent`, #2724; `tests/transform_none_2724_tests.rs` pins Chrome
+(`lists_equivalent`, #2724; `tests/it/scroll_and_transforms/transform_none_2724_tests.rs` pins Chrome
 157). `@keyframes` stops use the same
-path; `crates/rinch-dom/tests/transform_interpolation_tests.rs` pins Chrome
+path; `crates/rinch-dom/tests/it/scroll_and_transforms/transform_interpolation_tests.rs` pins Chrome
 153's numbers. Guide: `docs/src/architecture/rendering-pipeline.md`.
 
 **Every easing function eases** (#1564): `steps()`, `step-start`/`step-end`
@@ -1053,7 +1067,7 @@ at 0 with the flag, not always `from`), and an iteration's start and end
 are eased at interval distance 0 and 1 (`ActiveAnimation::interval`), not
 snapped to the keyframe. `TimingFunction` is not `Copy` (a `linear()` holds an
 `Arc`). The `jump-*` positions parse since stylo 0.21 (with 0.11 such a
-declaration was dropped, #1581). Pins: `crates/rinch-dom/tests/easing_steps_linear_1564_tests.rs`
+declaration was dropped, #1581). Pins: `crates/rinch-dom/tests/it/animation_and_transition/easing_steps_linear_1564_tests.rs`
 (Chrome 155).
 
 **One clock, which a test can pin** (#2267). Every time a transition or an
@@ -1081,7 +1095,7 @@ exactly the time between their instants. In an app that is the wall clock, now
 monotonic (a system clock set back no longer jumps a transition); under
 `TestApp` it is the virtual clock, so `advance_time` moves transitions,
 animations and the wheel glide (`smooth_wheel` reads the same clock) and
-nothing else does. Pin: `rinch/tests/ui_clock_2842.rs`.
+nothing else does. Pin: `rinch/tests/it/ui_clock_2842.rs`.
 
 **The 3D transform functions are drawn flat** (#405; they used to compute to the
 identity, `translate3d` aside). A list holding any of them is composed as 4×4
@@ -1117,7 +1131,7 @@ hidden` on a box whose **own** transform turns its back to the viewer (Chrome's
 `TransformValue::back_facing`) composes it to the zero matrix, so it and its
 subtree are neither drawn nor hit, a `position: fixed` descendant included:
 the transformed box is its containing block (#997, #1372).
-`crates/rinch-dom/tests/transform_3d_tests.rs` pins Chrome 153.
+`crates/rinch-dom/tests/it/scroll_and_transforms/transform_3d_tests.rs` pins Chrome 153.
 
 ### Animated `color` and `font-size` go through the cascade (#777, #787)
 
@@ -1127,7 +1141,7 @@ CSS inherits the *animated* value; `font-size` is also the basis of every `em`
 length on the node. Stylo had resolved all of those against the unanimated
 value, so a `transition: color` on a button snapped its label span to the end
 colour, and a `font-size` animation moved neither the node's `width: 6em` nor
-its children's text. Measured in Chrome 157 (`tests/animated_cascade_tests.rs`'s
+its children's text. Measured in Chrome 157 (`tests/it/animation_and_transition/animated_cascade_tests.rs`'s
 module doc): a child span inherits the parent's interpolated colour frame by
 frame with no animation of its own, and a 32px → 48px `font-size` animation at
 its midpoint gives `width: 6em` 240px and a child 40px.
@@ -1141,11 +1155,11 @@ what its children inherit, what `ComputedStyle` is built from. Everything in
 the transition diff, the transition and animation specs, an animation's
 implicit stops (#2059). Each tick that moves such a sample — the raw
 `transition::tick_transitions` / `animation::tick_animations` included — puts
-its node on `NodeTree::animated_recascade` (`transition_cascade_nodes` /
+its node on `Animations::animated_recascade` (`transition_cascade_nodes` /
 `animation_cascade_nodes`, including the tick that finishes it, whose restyle
 drops the samples), the next `resolve_layout` restyles it, and Stylo's
 child-cascade rule carries the change down. A transition or animation the
-cascade itself starts or ends is put on `NodeTree::animated_recascade`, and
+cascade itself starts or ends is put on `Animations::animated_recascade`, and
 `resolve_layout` cascades those once more in the same frame — so the frame a
 `color` transition starts in hands its children the *start* colour, not one
 frame of the end colour.

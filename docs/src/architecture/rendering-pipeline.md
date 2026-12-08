@@ -110,14 +110,15 @@ glyphs and moves nothing, and keeping it out of the first list is what keeps the
 cheap path cheap.
 
 A transition or an animation writes `computed_style` directly rather than through
-the cascade, so a `transition: font-size` frame reaches none of that gating on
+the cascade (through `SharedComputedStyle::make_mut`, which first copies a style
+other nodes share, so a frame of one node's transition reaches no other node), so a `transition: font-size` frame reaches none of that gating on
 its own; both ticks invalidate the text measure of the nodes they are
 interpolating.
 
 A `color` frame needs no new layout at all, and gets none (issue #679). The
 colour of each run is a brush inside the shaped layout, so paint asks every text
 range what colour its element computes now and draws the ranges that answer
-differently from the build in the new colour (`paint::text::LiveColours`); an
+differently from the build in the new colour (`paint::text::live_colours::LiveColours`); an
 underline follows where it was `currentcolor`, and a wavy underline and an
 inline element's background are read from their element's style on every paint.
 The layout is rebuilt once, with no Taffy compute, on the frame the colour stops
@@ -161,7 +162,7 @@ whenever it sits beside text rather than inside a `Stack`.
 Taffy lays an out-of-flow box out against its **direct parent**. CSS lays a
 `position: absolute` box out against its *containing block*: the padding box of
 the nearest positioned or transformed ancestor, or the viewport when there is
-none. `crates/rinch-dom/src/out_of_flow.rs` closes the gap in two halves.
+none. `crates/rinch-dom/src/out_of_flow/` closes the gap in two halves.
 
 The **size** is baked into the box's Taffy style before the compute, so the
 box's own children — a percentage child, wrapping content — are laid out inside
@@ -211,6 +212,16 @@ Mozilla's CSS engine (from Firefox) provides:
 - Media query handling
 - CSS custom properties
 
+rinch converts each element's Stylo style into a typed `ComputedStyle`, which
+layout and paint read. A node holds it as a `SharedComputedStyle` in
+`Node::computed_style`: nodes whose styles are equal share one allocation (the
+paragraphs of a page, the items of a list, every text node), so the field is
+read like a `ComputedStyle` (`node.computed_style.display`) and written through
+`node.computed_style.make_mut()`, which copies a shared style before changing
+it, or replaced with `node.computed_style = style.into()`.
+`RinchDocument::computed_style_sharing()` counts the nodes and the distinct
+styles they hold.
+
 ### Taffy
 
 A flexbox/grid layout engine that computes:
@@ -243,7 +254,7 @@ is inherited, so an IFC's text casts its root's list unless an inline element on
 the way down declared another (`none` included). When every run casts the
 root's list the text is drawn exactly as one list; otherwise each distinct list
 is drawn through a mask that keeps it to the text casting it
-(`paint::text::ShadowGroup`, the #829 visibility mask's per-range rule), every
+(`paint::text::fragments::ShadowGroup`, the #829 visibility mask's per-range rule), every
 shadow before any text, as for one list.
 
 **Chrome paints shadow-then-text per text fragment** (#1060) — one text node's
@@ -256,11 +267,11 @@ inline formatting context's rule; a flex or grid item's own text (a text leaf)
 is still painted in one pass however many lines it has. Chrome also splits a
 fragment at a bidi boundary inside one text node and paints a line's fragments
 in visual order; rinch does neither (#1675, pinned in
-`tests/review_1673_fixtures.rs`).
+`tests/it/review_fixtures/review_1673_fixtures.rs`).
 
 rinch keeps the one-pass order wherever drawing in Chrome's order would change
 no pixel by more than 2 levels of 255 (`ORDER_TOLERANCE_LEVELS`), decided on
-boxes (`paint::text::TextFragment::in_paint_order`). That covers the *order*
+boxes (`paint::text::fragments::TextFragment::in_paint_order`). That covers the *order*
 only: the one-pass path blurs all fragments of one shadow list as one mask,
 the per-fragment path one mask a fragment, and where two adjacent fragments'
 blurs overlap the two composites differ by up to about 10 levels whichever
@@ -364,12 +375,18 @@ A CPU-based rasterizer, carried by every `desktop` (or `windowing`) build: the o
 Your `Cargo.toml` decides which backends the build carries:
 
 ```toml
-# GPU, with software as the fallback (recommended for most apps):
-rinch = { workspace = true, features = ["desktop", "gpu"] }
+# GPU, with software as the fallback (the default, recommended for most apps):
+rinch = { version = "…" }
+rinch = { workspace = true, features = ["desktop", "gpu"] }  # in this workspace
 
-# Software only (no GPU required, smaller build):
-rinch = { workspace = true, features = ["desktop"] }
+# Software only (no GPU required; a smaller binary and a shorter build than
+# the GPU one: 31.4 MB against 39.3 MB, about 276 s less release build time):
+rinch = { version = "…", default-features = false, features = ["desktop"] }
+rinch = { workspace = true, features = ["desktop"] }  # in this workspace
 ```
+
+`gpu` is one of `rinch`'s default features; the workspace dependency is
+declared `default-features = false`, so a member lists it.
 
 A `gpu` (or `gpu-renderer`) build then chooses when the window opens (`crates/rinch/src/shell/renderer.rs`): `App::renderer(Renderer::Auto)`, the default, tries the GPU and presents with software when it will not start; `Renderer::Gpu` panics instead; `Renderer::Software` skips the GPU. The `RINCH_RENDERER` environment variable (`auto`, `gpu`, `software`, `cpu`) overrides the app's choice. An app that configured the GPU device itself (`gpu_config` / `external_gpu`) always presents on the GPU. The details are in [Rendering Backends](../guide/windows.md#rendering-backends).
 
@@ -551,7 +568,7 @@ they interpolate, not a sign they are equal. Chrome starts an invisible
 transition there, and so does rinch since #2724, so `rotate(0deg)` → `none`
 stays a stacking context until its run ends. `@keyframes` stops go through the
 same code.
-`tests/transform_interpolation_tests.rs` pins it against Chrome 153's
+`tests/it/scroll_and_transforms/transform_interpolation_tests.rs` pins it against Chrome 153's
 `getComputedStyle` numbers.
 
 **The 3D transform functions are drawn flat** (#405). rinch paints in 2D, and
@@ -578,7 +595,7 @@ the identity, where flattening each function would draw a line. For
 interpolation every `rotate*` is one primitive (a common axis lerps the angle,
 two axes slerp a quaternion the shorter way), `perspective(d)` interpolates
 `1/d`, and `matrix3d()` pairs with `matrix3d()` but not with `matrix()`.
-`tests/transform_3d_tests.rs` pins all of it against Chrome 153. What is **not**
+`tests/it/scroll_and_transforms/transform_3d_tests.rs` pins all of it against Chrome 153. What is **not**
 Chrome's: the `perspective` and `transform-style` *properties* are not
 implemented at all, so a parent's `perspective` does nothing; a transform whose
 `w` depends on x or y (`perspective(200px) rotateY(30deg)`, a trapezoid in
@@ -639,7 +656,7 @@ ends:
 - **A subtree that leaves the document loses the flag**, and any transition or
   animation running on it is cancelled (#699).
   `RinchDocument::detach_subtree_styles` does all three, for the whole removed
-  subtree. Five places in `dom_impl/dom_document_impl.rs` write `parent = None`
+  subtree. Five places in `dom_impl/` (`tree.rs`, `content.rs`) write `parent = None`
   and four call it: `remove_node`, `remove_child`, `replace_node`'s displaced
   `old`, and `set_text_content` on an element with children, which orphans every
   one of them without freeing the slab. The fifth, `set_inner_html`, is safe by
@@ -783,7 +800,7 @@ never animate again (issue #704). It also hid the detach reset: through one of
 those helpers, deleting `detach_subtree_styles` changed nothing observable. The
 method and all five call sites are gone. Every one of them was
 `clear_animations(); remove();` and `NodeHandle::remove` is
-`DomDocument::remove_node`, the first of the five routes listed above; on
+`DomTree::remove_node`, the first of the five routes listed above; on
 `rinch-web` the browser already cancels a removed element's transitions and
 treats re-insertion as a first style. **A removal path must not write styles**:
 the node outlives the removal, so anything stamped there is permanent.
@@ -791,7 +808,7 @@ the node outlives the removal, so anything stamped there is permanent.
 ### The page-load guard arms transitions, and only transitions
 
 `has_been_styled` is per node. There is a second, whole-document suppressor
-beside it: `NodeTree::transitions_enabled`, false at construction and set at the
+beside it: `Animations::transitions_enabled`, false at construction and set at the
 very end of the first `resolve_layout` ("Enable transitions after first layout
 completes", `layout_engine.rs`). `has_been_styled` alone would not do the job,
 because a tree is cascaded more than once before its first layout — appending a
@@ -817,7 +834,7 @@ and two faults followed:
   which is why this went unnoticed; an embedded `RinchContext` at a fixed size
   gets no such event and kept a dead spinner for the life of the context.
 - **A theme change stopped every animation in the document, permanently.**
-  `recompute_all_styles_full` cleared `tree.active_animations` and re-registered
+  `recompute_all_styles_full` cleared `tree.animations.active_animations` and re-registered
   none, because the flag it had just forced off was the gate. Toggling dark mode
   killed every `Loader`, `Skeleton`, `Progress` stripe and spinner in the app.
 
@@ -904,12 +921,12 @@ colour, transform), so a `to`-only
 `transform` spin pinned the element's `color` at the value it had when the spin
 started, and a `to { background-color }` fade kept fading from the background
 the element no longer had.
-`crates/rinch-dom/tests/animation_restyle_refresh_tests.rs` pins those routes;
-`crates/rinch-dom/tests/full_restyle_animation_refresh_tests.rs` pins every row.
+`crates/rinch-dom/tests/it/animation_and_transition/animation_restyle_refresh_tests.rs` pins those routes;
+`crates/rinch-dom/tests/it/animation_and_transition/full_restyle_animation_refresh_tests.rs` pins every row.
 
 **A finished one-shot animation does not replay on a theme toggle** (issue
 **#783**). Until #783, an animation with a finite iteration count and no
-`forwards` fill was removed from `tree.active_animations` once it completed, so
+`forwards` fill was removed from `tree.animations.active_animations` once it completed, so
 the full restyle — or any later cascade of the node — found no entry of that
 name and minted a new one from t=0. Chrome does not replay it. The finished
 entry is now kept as a settled marker (below, beside #782's fill), which the
@@ -927,7 +944,7 @@ appended element, which can run long before the frame — leaves it **pending**
 cascade, so the first frame was already some milliseconds in, and under load a
 short animation could finish before the frame that should have been its first.
 
-`crates/rinch-dom/tests/animation_start_gating_tests.rs` is the pin, and its
+`crates/rinch-dom/tests/it/animation_and_transition/animation_start_gating_tests.rs` is the pin, and its
 module doc carries the measurement above plus a table of which fixture kills
 which mutant — including the two results that are easy to get wrong by
 reasoning: no animation fixture moves when the flag is removed from the
@@ -949,7 +966,7 @@ way back.
 
 The second consumer is the frame clock. A transition self-limits — it has a
 declared duration and dies after it — but `animation: … infinite` does not, and
-`AboutToWait` schedules another frame whenever `tree.active_animations` holds an
+`AboutToWait` schedules another frame whenever `tree.animations.active_animations` holds an
 animation that is not paused. An animation left running on something nobody
 paints therefore keeps a desktop app rendering at full rate indefinitely: a `Loader` in a closed panel
 or an inactive tab, with nothing on screen moving. That is why parking the
@@ -1064,9 +1081,9 @@ effect at all once its active duration ends, so the animated properties go back
 to their cascaded values (issue **#783**). The tick cannot write those itself —
 `computed_style` holds the last sample and nothing beneath it — so the tick that
 finishes such an animation keeps the entry, settled, in
-`NodeTree::finished_animations` — a map of its own, which no tick walks, so a
+`Animations::finished_animations` — a map of its own, which no tick walks, so a
 list of rows that each finished an entrance animation costs a running spinner's
-frames nothing — and pushes its node onto `NodeTree::ended_animations`; `RinchDocument::tick_animations` restyles the node
+frames nothing — and pushes its node onto `Animations::ended_animations`; `RinchDocument::tick_animations` restyles the node
 (its originator, for a `::before`/`::after` box), and that cascade applies no
 sample for it. The way back from the last sample is not a transition start: the
 cascade drops those properties from its transition diff, because the
@@ -1080,14 +1097,14 @@ more iterations runs it again, as with a fill (`start_animations` keeps
 as un-ending it). One known gap: a real change of an animated property in the
 same frame as the end starts no transition, because the diff drops that
 property whole. Pinned by
-`crates/rinch-dom/tests/finished_animation_no_fill_783_tests.rs`.
+`crates/rinch-dom/tests/it/animation_and_transition/finished_animation_no_fill_783_tests.rs`.
 
 The fill is the value at the end of the active duration (`duration × count`):
 iteration `floor(count)` at progress `fract(count)`, in that iteration's
 direction, so `2.5 forwards` over `40px → 100px` holds 70px and
 `1.25 alternate forwards` 85px; a whole count holds the end of its last
 iteration and a count of 0 its start (issue **#785**,
-`tests/fractional_iteration_fill_tests.rs`, Chrome 155's values).
+`tests/it/animation_and_transition/fractional_iteration_fill_tests.rs`, Chrome 155's values).
 
 The component library declares the pause itself (issue **#912**). `Drawer`'s
 closed rule, and the closed states of `Popover`'s and `HoverCard`'s dropdowns —

@@ -677,7 +677,7 @@ impl RinchApp {
     pub(crate) fn is_text_like_field(node: &rinch_dom::Node) -> bool {
         match node.tag() {
             Some("textarea") => true,
-            Some("input") => node.attributes.get("type").is_none_or(|t| {
+            Some("input") => node.attributes().get("type").is_none_or(|t| {
                 matches!(
                     t.to_ascii_lowercase().as_str(),
                     "" | "text" | "search" | "url" | "tel" | "email" | "password" | "number"
@@ -688,7 +688,7 @@ impl RinchApp {
     }
 
     fn is_password_field(node: &rinch_dom::Node) -> bool {
-        node.attributes
+        node.attributes()
             .get("type")
             .is_some_and(|t| t.eq_ignore_ascii_case("password"))
     }
@@ -708,11 +708,15 @@ impl RinchApp {
             // Past a node view's host from inside its component: the press is the
             // component's, not the editor's.
             #[cfg(feature = "windowing")]
-            if Some(nid) != hit && node.attributes.contains_key(crate::editor::NODE_VIEW_ATTR) {
+            if Some(nid) != hit
+                && node
+                    .attributes()
+                    .contains_key(crate::editor::NODE_VIEW_ATTR)
+            {
                 return None;
             }
             #[cfg(feature = "windowing")]
-            if node.attributes.get("data-pm-editor").map(String::as_str) == Some("true") {
+            if node.attributes().get("data-pm-editor") == Some("true") {
                 return Some(TextTarget::Editor(nid));
             }
             cur = node.parent;
@@ -1294,7 +1298,7 @@ impl RinchApp {
         let mut row = None;
         while let Some(nid) = cur {
             let Some(node) = d.tree.get(nid) else { break };
-            if row.is_none() && node.attributes.contains_key("data-tcm-item") {
+            if row.is_none() && node.attributes().contains_key("data-tcm-item") {
                 row = Some(nid);
             }
             if nid == open.panel_id {
@@ -1430,8 +1434,9 @@ impl RinchApp {
 
     /// Keys while the menu is open. Every key is consumed, as by the `<select>`
     /// popup: Up/Down/Home/End move the highlight over the enabled items,
-    /// Enter/Space run it. Escape normally never reaches here — the dismiss
-    /// stack answers it first — but closes the menu if it does.
+    /// Enter/Space run it, Escape closes it. Asked ahead of the app's key hooks
+    /// (#3062), as a native menu takes the keyboard before the page; the
+    /// menu's dismiss entry answers a `dispatch_dismiss` from app code.
     pub(crate) fn handle_text_menu_key(&mut self, key: KeyCode, vp_w: f32, vp_h: f32) -> bool {
         let Some(open) = self.open_text_menu.as_ref() else {
             return false;

@@ -6,11 +6,11 @@
 //! applying. Chrome 155's `elementFromPoint`
 //! answers each probe below the same way (headless, the same markup).
 //!
-//! Paint's half is `rinch-dom/tests/fixed_escape_549_tests.rs`; the shapes and
+//! Paint's half is `rinch-dom/tests/it/positioning/fixed_escape_549_tests.rs`; the shapes and
 //! the probe points are the same.
 
 use super::hit_test;
-use rinch_core::dom::{DomDocument, NodeId};
+use rinch_core::dom::{DomContent, DomTree, NodeId};
 use rinch_dom::RinchDocument;
 
 const FIXED: &str = "position: fixed; left: 130px; top: 110px; width: 270px; height: 290px";

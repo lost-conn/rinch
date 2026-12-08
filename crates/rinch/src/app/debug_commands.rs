@@ -1018,6 +1018,7 @@ mod tests {
             .unwrap()
             .borrow_mut()
             .tree
+            .damage
             .paint_dirty_nodes
             .clear();
 
@@ -1029,6 +1030,7 @@ mod tests {
             .unwrap()
             .borrow()
             .tree
+            .damage
             .paint_dirty_nodes
             .clone();
         assert!(
@@ -1054,8 +1056,8 @@ mod tests {
         {
             let doc = app.doc.as_ref().unwrap();
             let mut d = doc.borrow_mut();
-            d.tree.paint_dirty_nodes.clear();
-            d.tree.paint_dirty_nodes.push(bystander);
+            d.tree.damage.paint_dirty_nodes.clear();
+            d.tree.damage.paint_dirty_nodes.push(bystander);
             let alone = rinch_dom::paint::compute_dirty_region(&d.tree, 1.0, 800.0, 600.0)
                 .expect("the bystander is dirty");
             assert!(
@@ -1753,7 +1755,7 @@ mod text_geometry_units_tests {
             let doc = app.doc.clone().unwrap();
             let mut d = doc.borrow_mut();
             let n = d.tree.nodes.get_mut(input).unwrap();
-            n.attributes.remove("data-focused");
+            n.erase_attribute("data-focused");
             d.tree.mark_paint_dirty(input);
         }
         app.resolve_and_repaint(800.0, 600.0);
@@ -1768,11 +1770,9 @@ mod text_geometry_units_tests {
             let doc = app.doc.clone().unwrap();
             let mut d = doc.borrow_mut();
             let n = d.tree.nodes.get_mut(input).unwrap();
-            n.attributes.insert("data-focused".into(), "true".into());
-            n.attributes
-                .insert("data-cursor-pos".into(), byte.to_string());
-            n.attributes
-                .insert("data-selection-start".into(), byte.to_string());
+            n.write_attribute("data-focused", "true");
+            n.write_attribute("data-cursor-pos", &byte.to_string());
+            n.write_attribute("data-selection-start", &byte.to_string());
             d.tree.mark_paint_dirty(input);
         }
         app.resolve_and_repaint(800.0, 600.0);
@@ -1988,7 +1988,7 @@ mod text_geometry_units_tests {
 #[cfg(test)]
 mod key_press_menu_shortcut_533_tests {
     //! Issue #533: the real winit `WindowEvent::KeyboardInput` arm in
-    //! `shell/rinch_runtime.rs` checks menu shortcuts *before* ever building a
+    //! `shell/rinch_runtime/window_events.rs` checks menu shortcuts *before* ever building a
     //! `PlatformEvent::KeyDown`, but the debug `KeyPress` command used to build
     //! one directly and hand it to `handle_event`, entering the pipeline
     //! downstream of that check. A debug-injected `key_press` for a registered

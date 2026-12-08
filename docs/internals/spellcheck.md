@@ -49,7 +49,7 @@ The trait checks single words; segmentation is `words()`'s job.
 
 `spellbook::Dictionary` (0.4.2) is `Send + Sync`: the type that holds a raw pointer,
 `UmbraSlice`, has `unsafe impl Send/Sync`, and the rest is `hashbrown` maps
-and vectors. `tests/hunspell.rs` `checker_is_send_and_sync` asserts it for
+and vectors. `tests/it/hunspell.rs` `checker_is_send_and_sync` asserts it for
 every public type and checks from a spawned thread. The platform backends
 meet the bound by forwarding every native call to the one thread that may
 make it ("Platform backends" below).
@@ -279,7 +279,7 @@ paint-dirty mark (`spelling_mark_writes` counts it). Paint
 control shows exactly `text` (so an app's `value` write never shows a mark
 under the wrong letters before the next check), never on the placeholder or
 a password, only while focused for an `<input>`, and shifted past an IME
-preedit. The wave is `paint/text.rs` `paint_layout_mark`, the
+preedit. The wave is `paint/text/decorations.rs` `paint_layout_mark`, the
 `text-decoration-style: wavy` geometry (`wavy_wave_in`, `push_wave`) over
 the control's device-px layout. Colour and line come from the inherited
 custom properties `--rinch-spellcheck-color` (default `#ff0000`) and
@@ -457,13 +457,13 @@ targets (#812), and that menu knows nothing of rinch's marks. Recorded on
 ### Tests
 
 `crates/rinch-spell/src/runtime.rs` (states, inheritance, types, edit
-mapping), `crates/rinch-dom/tests/spelling_marks_tests.rs` (the wave under
+mapping), `crates/rinch-dom/tests/it/text_and_fonts/spelling_marks_tests.rs` (the wave under
 the named words, colour/style properties, hidden on a blurred input, stale
 text not drawn), `crates/rinch/src/app/spellcheck_tests.rs` (press / Tab /
 script focus, inheritance, types, the switch, an edit re-checking only its
 word, an unconfigured app doing nothing),
-`crates/rinch-components/tests/spellcheck_prop_2862.rs`,
-`crates/rinch-web/tests/spellcheck_2862.rs` (the browser's resolved
+`crates/rinch-components/tests/it/spellcheck_prop_2862.rs`,
+`crates/rinch-web/tests/it/document/spellcheck_2862.rs` (the browser's resolved
 `HTMLElement.spellcheck`), `crates/rinch-editor-view/src/spellcheck.rs`
 tests (marks through unrelated edits, a stale result dropped, the container's
 inherited attribute; on the web's path: a long document in slices ending
@@ -471,7 +471,7 @@ with the desktop's marks, an edit between slices, dictionaries arriving
 later), `crates/rinch/src/app/editor_spellcheck_tests.rs`
 (a press marks the words as red waves over the right IFC bytes, a script
 focus marks nothing, the custom properties, the prop) and
-`crates/rinch-web/tests/editor_spellcheck_2862.rs` (in the browser: a
+`crates/rinch-web/tests/it/editor/editor_spellcheck_2862.rs` (in the browser: a
 genuine press marks the words after the press, the computed wavy red
 underline and the custom properties, read-only and the switch clearing,
 `spellcheck="false"`, no dictionaries no slices, a late `configure`, and
@@ -775,7 +775,7 @@ misspelled only when every language reports an error whose
   four threads at once, `Add` reaching the system dictionary as seen by a
   second checker and `Remove` taking it out, the default configuration
   marking through `Session::check_ranges`), plus every other unit test and
-  `tests/hunspell.rs`. (`tests/system.rs` fails there only because its
+  `tests/it/hunspell.rs`. (`tests/it/system.rs` fails there only because its
   fixtures path is the Linux one, `CARGO_MANIFEST_DIR` baked at build time.)
 - The Windows run was repeated after the review fixes (`ComprehensiveCheck`,
   unwaited `Add`/`Remove`).

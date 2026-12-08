@@ -302,6 +302,7 @@ Excluded, as the brief says: SortableItem drag ghost, preview and gap-reflow (#2
   - *Can the app change it today?* Partly. `handle_key` can consume PageUp and PageDown and move the cursor with `TreeController::set_cursor`.
   - *Proposed option:* `page_rows: usize`, **default `0`, meaning "by the visible height"** (Chrome). `10` gives today's behaviour.
   - *Likelihood:* Low-Medium. In a tall tree, a 10-row page feels wrong.
+  - *Since #3062:* the tree no longer takes PageUp or PageDown at all (they are not in the WAI-ARIA tree pattern), so the item is moot; an app that wants paging binds it in `handle_key`.
 
 - **Differs from Chrome:** the buffer here is 700 ms, where Chromium's is 1 s. **`tree.rs:2247`: type-ahead has a fixed 700 ms buffer (`TYPE_AHEAD_MS`, timer at `tree.rs:2826`) and cannot be switched off.**
   - *Chrome:* a native `<select>` / listbox has type-ahead find. Chromium's `TypeAhead` resets the buffer after 1 second without a key. That is from memory of the Chromium source; confirm before changing.
@@ -464,7 +465,7 @@ Findings marked **Differs from Chrome** are behaviour gaps, separate from whethe
   - *Chrome:* **`showModal()`** focuses the first `autofocus` descendant. Failing that it focuses the first focusable descendant, and failing that the dialog itself. Everything outside the dialog becomes inert. On close, focus goes back to the element that had it before `showModal()`.
   - *Chrome:* **`popover="auto"`** moves focus only to an `autofocus` descendant. It traps nothing. On hide, it restores focus to the previously focused element, but only if focus was inside the popover.
   - *Chrome:* So Chrome **does** decouple restore from containment: a popover restores focus without trapping it. rinch's Popover, with its default `trap_focus: false`, neither moves focus to an `autofocus` child nor restores it. That is a behaviour gap; see Popover below.
-  - *Chrome:* rinch's Modal/Drawer `FirstFocusable` skips the "prefer `autofocus`" step. Chrome: unsure whether rinch's `focus_into(FirstFocusable)` honours `autofocus` first. traits.rs:800 says FirstFocusable "falls back to the first stop", which suggests it does try autofocus first, so this probably matches.
+  - *Chrome:* rinch's Modal/Drawer `FirstFocusable` skips the "prefer `autofocus`" step. Chrome: unsure whether rinch's `focus_into(FirstFocusable)` honours `autofocus` first. `rinch-core/src/dom/traits/focus.rs` (`focus_into`) says FirstFocusable "falls back to the first stop", which suggests it does try autofocus first, so this probably matches.
   - Can the app change it? **Partially.** `trap_focus: false` turns off all three behaviours together. `autofocus` on a child picks the target only under `AutofocusOnly`.
   - Proposal: `return_focus: bool` (default true for Modal/Drawer/Popover, as Chrome does for both dialog and popover), `initial_focus: String` ("auto" = Chrome's dialog/popover rule for the component, "first", "none"), and optionally `initial_focus_fn: Option<Rc<dyn Fn() -> Option<NodeHandle>>>`.
   - Likelihood: **High**. "Focus the Cancel/primary button, not the first input", and "don't steal focus back to the opener after a destructive action" are common requests.
@@ -1133,7 +1134,7 @@ Two things cut across several components:
 
 ### Fieldset (fieldset.rs)
 
-- **Differs from Chrome** — **fieldset.rs:184-186 (`disabled` doesn't reach rinch components).** `disabled` is static and only sets the attribute. rinch-dom itself does apply HTML's rule: `node_is_disabled` in `rinch-dom/src/node.rs:4477-4500` disables descendant native controls, exempting the first legend. But the rinch components inside don't read it, so their `--disabled` classes and styling don't follow. Unverified: whether handlers registered on component roots via `data-rid` (e.g. Checkbox's label `onchange`) still fire. A reactive prop re-renders the whole fieldset.
+- **Differs from Chrome** — **fieldset.rs:184-186 (`disabled` doesn't reach rinch components).** `disabled` is static and only sets the attribute. rinch-dom itself does apply HTML's rule: `node_is_disabled` in `rinch-dom/src/node/form_state.rs` disables descendant native controls, exempting the first legend. But the rinch components inside don't read it, so their `--disabled` classes and styling don't follow. Unverified: whether handlers registered on component roots via `data-rid` (e.g. Checkbox's label `onchange`) still fire. A reactive prop re-renders the whole fieldset.
   - *Chrome:* `<fieldset disabled>` disables every descendant form control (except those inside its first `<legend>`), live as the attribute toggles. They match `:disabled`, can't be focused or activated, and fire no events.
   - Proposal: `disabled_fn: Option<ReactiveBool>`, plus a context the input components read, so styling and handlers follow, as in Chrome.
   - Likelihood: **Low/Medium**.
@@ -1934,14 +1935,14 @@ are left to the app, which has the seams it needs (`on_image_hover` + overlay;
   - Likelihood: **Medium.** Apps with their own undo stack, or collaboration
     hosts, want to turn it off or tune it.
 
-### Default keymap (rinch-editor-core `commands/mod.rs`, `keymap.rs`)
+### Default keymap (rinch-editor-core `commands/base_plugin.rs`, `keymap.rs`)
 
 - **Differs from Chrome:** in an editable editor, Tab and Shift+Tab are kept
-  inside it. **`crates/rinch-editor-core/src/commands/mod.rs:1702-1703`**
+  inside it. **`crates/rinch-editor-core/src/commands/base_plugin.rs:119-120`**
   (`Tab` → `sinkListItem`, `Shift-Tab` → `liftListItem`), plus the view's table
   cell navigation. `docs/src/guide/contenteditable.md:1016-1022` says an
   editable editor "keeps them for table cells and list indentation". Outside a
-  list, `sink_list_item_any` returns `None` (Tab is a no-op, line 520-521).
+  list, `sink_list_item_any` returns `None` (Tab is a no-op, `commands/wrapping.rs:231-232`).
   The guide's wording and the old audit note ("consumed always") say focus
   still does not move on. I have not re-verified that at runtime.
   - *Chrome:* in a `contenteditable`, Tab and Shift+Tab move focus to the
@@ -1961,7 +1962,7 @@ are left to the app, which has the seams it needs (`on_image_hover` + overlay;
     Tab to reach the Submit button.
 
 - **Differs from Chrome:** many chords beyond Chrome's three.
-  **`crates/rinch-editor-core/src/commands/mod.rs:1692-1751`** — Fixed chords:
+  **`crates/rinch-editor-core/src/commands/base_plugin.rs:105-126`** — Fixed chords:
   Mod+B/I/U/E, Mod+Shift+S/7/8/9/B/0, Mod+Shift+L/E/R/J (alignment), Mod+Alt+1–6,
   and Mod/Alt+Backspace/Delete.
   - *Chrome:* a `contenteditable` binds Ctrl/Cmd+B, I and U to bold, italic and
@@ -1994,7 +1995,7 @@ are left to the app, which has the seams it needs (`on_image_hover` + overlay;
 - **Differs from Chrome:** the caret is a fixed blue, where Chrome uses the
   text colour. **`crates/rinch-editor-view/src/view.rs:3527-3539`** — Caret
   colour `#1a73e8` inline (`background-color`, line 3535) and width
-  `CARET_WIDTH` = 2px (`crates/rinch-core/src/dom/traits.rs:136`) inline. The
+  `CARET_WIDTH` = 2px (`crates/rinch-core/src/dom/traits/types.rs`) inline. The
   same blue applies in `set_dark_mode(true)`.
   - *Chrome:* `caret-color: auto`, which is effectively `currentColor` (the
     text colour, so it follows dark themes for free). The app can set

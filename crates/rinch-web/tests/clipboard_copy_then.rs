@@ -19,6 +19,10 @@
 //! in CI's Chrome job). Each case waits for its callback to have run (the
 //! positive control), since an `on_done` never called would otherwise read as
 //! no answer at all.
+//!
+//! **A program of its own**, not a module of a merged one: it is built with
+//! `RINCH_REAL_KEYS` and run by `support/run_real_keys.sh`, whose helper drives
+//! the page that asks through its title, the top-level one.
 #![cfg(target_arch = "wasm32")]
 
 use rinch::prelude::*;
@@ -30,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_test::*;
 
-#[path = "support/engine.rs"]
+#[path = "it/support/engine.rs"]
 mod engine;
 #[path = "support/real_input.rs"]
 mod real_input;

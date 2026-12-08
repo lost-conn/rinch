@@ -12,7 +12,7 @@
 //! (rinch's body).
 
 use super::{event_target_at, hit_test};
-use rinch_core::dom::DomDocument;
+use rinch_core::dom::{DomContent, DomTree};
 
 const FACE: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
 
@@ -149,7 +149,7 @@ fn name(doc: &rinch_dom::RinchDocument, host: u64, hit: Option<u64>) -> String {
         Some(h) => doc
             .tree
             .get(h)
-            .and_then(|n| n.attributes.get("id").cloned())
+            .and_then(|n| n.attributes().get("id").map(str::to_owned))
             .unwrap_or_else(|| format!("<node {h}>")),
     }
 }

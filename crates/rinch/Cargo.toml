@@ -25,7 +25,7 @@ log = "0.4"
 # named here directly so `rinch::font` builds without the desktop text stack —
 # on wasm32 too. Already in Cargo.lock through parley; no dependencies of its own.
 # From parley's fork at parley's rev (the workspace Cargo.toml), or it is a second copy.
-parlance = { version = "0.1", git = "https://github.com/joeleaver/parley-fork", rev = "a95d78063bc05502327e384d9fdac927016d877a", default-features = false }
+parlance = { version = "0.1", git = "https://github.com/joeleaver/parley-fork", rev = "3f0748fb598fc40ed09a7447f960c22f992e41f9", default-features = false }
 
 # Spellchecking (#2862): the configuration `App::spellcheck` takes on every
 # target, and on the desktop the engine that marks text fields. Pure Rust; a
@@ -48,7 +48,6 @@ rinch-renderer = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 muda = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
 pollster = { version = "0.4", optional = true }
 futures-util = { version = "0.3", optional = true }
 tracing-subscriber = { workspace = true, optional = true }
@@ -94,7 +93,7 @@ softbuffer = { git = "https://github.com/rust-windowing/softbuffer", rev = "672d
 [dev-dependencies]
 # Test-only: the headless DomDocument double, used by the new editor view's tests.
 rinch-core = { workspace = true, features = ["test-util"] }
-# Test-only: direct tree/text queries against RinchDocument (tests/multi_context.rs).
+# Test-only: direct tree/text queries against RinchDocument (tests/main_thread/multi_context.rs).
 rinch-dom = { workspace = true }
 # Test-only: `app::component_radius_tests` loads the real theme variables, without
 # which every `var(--rinch-radius-*)` in the component CSS is invalid at
@@ -126,7 +125,7 @@ png = "0.17"
 # Test-only: `gpu_encoder_pool_2688_tests` counts wgpu-hal's command encoders
 # (`Device::get_internal_counters`), which only the `counters` feature keeps.
 wgpu = { workspace = true, features = ["counters"] }
-# Test-only: `tests/testing_harness.rs` drives the public harness, so this
+# Test-only: `tests/it/testing_harness.rs` drives the public harness, so this
 # crate's own tests turn its `testing` feature on (and nothing else: default
 # features off, so the `--no-default-features` CI jobs stay what they are).
 rinch = { path = ".", default-features = false, features = ["testing"] }
@@ -182,8 +181,8 @@ x11rb = { version = "0.13", default-features = false, features = ["xfixes", "sha
 # hotkey/backend/portal.rs) and the freedesktop notification service
 # (`notifications`, #1522, see notification/backend/freedesktop.rs), each run
 # inside a current-thread tokio runtime on its own thread (right whether zbus
-# ends up in async-io or tokio mode). None adds a package to Cargo.lock. (tokio is the crate-wide optional
-# dependency, so the feature builds it on every platform; a Linux-only rename
+# ends up in async-io or tokio mode). None adds a package to Cargo.lock. (tokio is the native optional
+# dependency beside rfd, so the feature builds it on every native platform; a Linux-only rename
 # of it does not survive a build that also has `gpu`: "depends on crate tokio
 # multiple times with different names".)
 zbus = { version = "5", default-features = false, features = ["async-io"], optional = true }
@@ -194,6 +193,11 @@ futures-lite = { version = "2", optional = true }
 # path (#1773).
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 rfd = { workspace = true, optional = true }
+# The GPU renderer, the notification and hotkey backends, and the runtime rfd's
+# portal dialogs run inside (`dialogs::portal_runtime`, #1526). Native only:
+# the workspace's tokio has `rt-multi-thread`, which tokio refuses on wasm, and
+# nothing in the browser build uses it, so `file-dialogs` still builds there.
+tokio = { workspace = true, optional = true }
 
 # The browser: `wasm32-unknown-unknown`, not every `wasm32`. A WASI guest
 # (`wasm32-wasip1`) that embeds rinch's components runs inside a host that is
@@ -240,7 +244,7 @@ wasm-bindgen-futures = "0.4"
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Test-only: the live X11 hotkey test types through XTEST (`hotkey::backend::x11`).
 x11rb = { version = "0.13", features = ["xinput", "xtest"] }
-# Test-only: the live activation-token test (`tests/activation_token_2501/`)
+# Test-only: the live activation-token test (`tests/it/activation_token_2501/`)
 # presses a key on a nested compositor, through wlroots' virtual keyboard
 # (`zwp_virtual_keyboard_v1`, protocols-misc) or KWin's fake input
 # (`org_kde_kwin_fake_input`, protocols-plasma), and runs a plain toplevel
@@ -250,7 +254,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
-# Test-only: the live input-region test (`tests/input_region_2741/`) clicks
+# Test-only: the live input-region test (`tests/it/input_region_2741/`) clicks
 # on headless sway through wlroots' virtual pointer (`zwlr_virtual_pointer_v1`),
 # already in the graph through winit's sctk.
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
@@ -258,6 +262,11 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # #2773) opens libfontconfig at run time to read the settings the way rinch
 # did before, from a configuration of its own. Already in Cargo.lock.
 libloading = "0.8"
+# Test-only: `dialogs::portal_runtime`'s live test makes the zbus call rfd's
+# portal backend makes, blocked on with pollster as rfd does (#1526). Both are
+# already in Cargo.lock.
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+pollster = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -291,7 +300,16 @@ android_logger = { version = "0.14", optional = true }
 rinch-android = { workspace = true, optional = true }
 
 [features]
-default = ["desktop"]
+# A desktop app gets both renderers: the GPU one (Vello on wgpu) presents, and
+# the software one (tiny-skia) takes over when the GPU will not start
+# (`Renderer::Auto`). To build without the GPU renderer, take
+# `default-features = false, features = ["desktop"]` (or `["windowing"]`):
+# a smaller binary and a shorter build than the GPU one (hello-rinch-dom,
+# release, stripped: 31.4 MB against 39.3 MB, and about 276 s less to build),
+# and no GPU device or its memory, which
+# suits a small tool. At run time `RINCH_RENDERER=software` (or `cpu`) and
+# `App::renderer(Renderer::Software)` keep a GPU build off the GPU.
+default = ["desktop", "gpu"]
 # Windows, input, the software and DOM renderers, the DOM menu bar: everything
 # a window needs, without the native menus. A layer-shell surface, a borderless
 # overlay or a game takes this one (with `gpu-renderer` for the GPU renderer),
@@ -364,7 +382,7 @@ gpu-renderer = [
     "dep:rinch-renderer",
     "dep:tokio", "dep:pollster", "dep:futures-util",
 ]
-# The GPU renderer on the full `desktop` build.
+# The GPU renderer on the full `desktop` build: the default.
 gpu = ["desktop", "gpu-renderer"]
 android-gpu = [
     "android",
@@ -400,10 +418,17 @@ embed = [
     # ICC-tagged pictures converted to sRGB at decode (#2779).
     "rinch-dom/color-management",
 ]
-file-dialogs = ["rfd"]
+# On Linux and the BSDs rfd's dialogs run inside a tokio runtime of rinch's own,
+# so they work whichever mode zbus is in (#1526, `dialogs::portal_runtime`).
+file-dialogs = ["rfd", "dep:tokio", "tokio/rt-multi-thread"]
 clipboard = ["dep:rinch-clipboard"]
 # The tray's menus are muda's, so the tray brings the native menus with it.
-system-tray = ["native-menus", "tray-icon", "gtk", "ksni"]
+# zbus, tokio and futures-lite follow the tray's names on Linux (#3114,
+# `tray::availability`); ksni already brings zbus and tokio there.
+system-tray = [
+    "native-menus", "tray-icon", "gtk", "ksni",
+    "dep:zbus", "dep:futures-lite", "dep:tokio", "tokio/rt", "tokio/sync",
+]
 memory-profile = ["memory-stats"]
 theme = ["dep:rinch-theme", "rinch-core/theme"]
 components = ["theme", "dep:rinch-components"]
@@ -477,7 +502,7 @@ name = "start_without_display_2761"
 harness = false
 required-features = ["windowing"]
 
-# Probe app for the ignored e2e test tests/debug_event_latency.rs (issue #153).
+# Probe app for the ignored e2e test tests/it/debug_event_latency.rs (issue #153).
 [[example]]
 name = "debug_click_latency"
 required-features = ["windowing", "debug"]
@@ -511,7 +536,7 @@ required-features = ["windowing"]
 name = "idle_trim_probe"
 required-features = ["windowing"]
 
-# Probe for the ignored live test tests/focus_race_2731 (issue #2731).
+# Probe for the ignored live test tests/it/focus_race_2731 (issue #2731).
 [[example]]
 name = "focus_race_probe"
 required-features = ["windowing"]
@@ -535,3 +560,37 @@ required-features = ["windowing"]
 [[example]]
 name = "display_loss_probe"
 required-features = ["windowing"]
+
+# What this package's sources read beyond its own directory, so that a pull
+# request changing those files runs this package's tests (`test-changed`,
+# docs/internals/ci.md "Tests of what changed"). `changed_crates.py` fails
+# the job when a source reads outside the package without an entry here.
+[package.metadata.ci.reads]
+"src/app/editor_spellcheck_tests.rs" = ["crates/rinch-spell/tests/fixtures/"]
+"src/app/inline_box_hit_2618_tests.rs" = ["crates/rinch-dom/tests/support/inline_geom_2616.rs"]
+"src/app/spellcheck_menu_tests.rs" = ["crates/rinch-spell/tests/fixtures/"]
+"src/app/spellcheck_tests.rs" = ["crates/rinch-spell/tests/fixtures/"]
+"src/font/ink/tests.rs" = ["crates/rinch-dom/assets/fonts/ink-test/"]
+"src/hotkey/tests.rs" = ["Cargo.lock"]
+# The test binary's own target directory, where it finds its probe.
+"tests/it/activation_token_2501/mod.rs" = ["target/"]
+"tests/it/first_frame_scale_2652.rs" = ["target/"]
+"tests/it/focus_race_2731/mod.rs" = ["target/"]
+"tests/it/input_region_2741/mod.rs" = ["target/"]
+"tests/it/support/layer_probe.rs" = ["target/"]
+# rinch-dom's shared test tables and fonts, run here on the GPU.
+"tests/it/gpu_backdrop_2719.rs" = ["crates/rinch-dom/tests/support/backdrop_2719_chrome.rs"]
+"tests/it/gpu_border_dashes_2371.rs" = ["crates/rinch-dom/tests/support/border_dashes_2371.rs"]
+"tests/it/gpu_border_edges_2344.rs" = ["crates/rinch-dom/tests/support/border_edges_2344.rs"]
+"tests/it/gpu_box_snap_2368.rs" = ["crates/rinch-dom/tests/support/box_snap_2368.rs"]
+"tests/it/gpu_conic_gradient_2719.rs" = ["crates/rinch-dom/tests/support/conic_gradient_2719.rs"]
+"tests/it/gpu_faux_bold_2296.rs" = ["crates/rinch-dom/assets/fonts/Inter-Regular.ttf"]
+"tests/it/gpu_glyph_atlas_2286.rs" = ["crates/rinch-dom/assets/fonts/Inter-Regular.ttf", "crates/rinch-dom/assets/fonts/NotoColorEmoji-U1F600.ttf"]
+"tests/it/gpu_highlight_owner_2666.rs" = ["crates/rinch-dom/tests/support/highlight_owner_2666.rs"]
+"tests/it/gpu_inline_fragments_2597.rs" = ["crates/rinch-dom/tests/support/inline_fragments_2597.rs"]
+"tests/it/gpu_paint_decorations_2396.rs" = ["crates/rinch-dom/tests/support/paint_decorations_2396.rs"]
+"tests/it/gpu_soft_hyphen_2614.rs" = ["crates/rinch-dom/assets/fonts/Inter-Regular.ttf"]
+"tests/it/gpu_subpixel_text_2286.rs" = ["crates/rinch-dom/assets/fonts/Inter-Regular.ttf"]
+"tests/it/gpu_text_clip_stroke_2719.rs" = ["crates/rinch-dom/tests/support/text_clip_stroke_2719.rs"]
+"tests/it/support/mod.rs" = ["crates/rinch-dom/tests/support/filter_2719_chrome.rs"]
+"tests/system_font_refresh_2486.rs" = ["crates/rinch-dom/assets/fonts/SpaceGrotesk-VariableFont_wght.ttf"]

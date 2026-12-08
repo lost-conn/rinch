@@ -20,7 +20,7 @@
 //!   is not entered: its marker's baseline is its first row's content bottom.
 //!   An item with no line box at all puts the marker's own line at the top
 //!   of its content box, and is made at least that line high
-//!   (`Node::marker_line_floor`); an atomic inline around the item (an
+//!   (`RareLayout::marker_line_floor`); an atomic inline around the item (an
 //!   `inline-block` list) is queued to be sized again with it.
 //! - **horizontally**, outside the item's border box on its inline-start
 //!   side, in the list's padding, whatever the item's own padding and
@@ -86,24 +86,27 @@ fn is_content(text: &str) -> bool {
 /// other than collapsible white space, or an inline box with a size (an
 /// atomic inline or an image; an out-of-flow box's placeholder has none).
 /// A no-break space is content, as in a browser.
-fn has_line_content(text: &str, layout: &parley::layout::Layout<peniko::Brush>) -> bool {
+fn has_line_content(text: &str, layout: &crate::shaped_text::ShapedText) -> bool {
     if is_content(text) {
         return true;
     }
-    layout.lines().any(|line| {
-        line.items().any(|item| match item {
-            parley::layout::PositionedLayoutItem::InlineBox(b) => b.width > 0.0 || b.height > 0.0,
-            _ => false,
+    // An evicted layout holds no inline box (`crate::text_residency`).
+    layout.resident().is_some_and(|layout| {
+        layout.lines().any(|line| {
+            line.items().any(|item| match item {
+                parley::layout::PositionedLayoutItem::InlineBox(b) => {
+                    b.width > 0.0 || b.height > 0.0
+                }
+                _ => false,
+            })
         })
     })
 }
 
-fn first_line_of(layout: &parley::layout::Layout<peniko::Brush>, top: f32) -> Option<Line> {
-    let baseline = layout.lines().next()?.metrics().baseline;
+fn first_line_of(layout: &crate::shaped_text::ShapedText, top: f32) -> Option<Line> {
+    let baseline = layout.line_metrics(0)?.baseline;
     // The root span's first available font, as Blink sizes a symbol by.
-    let (ascent, descent) = layout
-        .root_span_metrics()
-        .map_or((0.0, 0.0), |m| (m.ascent, m.descent));
+    let (ascent, descent) = layout.root_span_metrics().unwrap_or((0.0, 0.0));
     Some(Line {
         baseline: top + baseline,
         ascent,
@@ -145,12 +148,12 @@ fn first_line(
         }
         Some(NodeContext::Text(text)) => {
             let strut = strut?;
-            if !is_content(&text.content) {
+            if !is_content(crate::node::TextMeasure::of(&tree.nodes, *text)?.content) {
                 return None;
             }
             let style = tree
                 .nodes
-                .get(text.node_id)
+                .get(*text)
                 .and_then(|n| n.parent)
                 .and_then(|p| tree.nodes.get(p))
                 .map(|p| &p.computed_style)?;
@@ -163,11 +166,11 @@ fn first_line(
                 descent,
             });
         }
-        Some(NodeContext::Element) | None => {}
+        Some(NodeContext::Element(_)) | None => {}
         // A replaced element or a form control has no line box to give.
         Some(_) => return None,
     }
-    if let Some(&dom) = tree.taffy_map.get(&taffy_id)
+    if let Some(dom) = tree.dom_node_of(taffy_id)
         && tree
             .nodes
             .get(dom)
@@ -179,13 +182,12 @@ fn first_line(
         // however it is aligned: `vertical-align: top` in a 60px cell puts it
         // at 60. Rows generate no box here, so the first cell stands for its
         // row.
-        let count = taffy::TraversePartialTree::child_count(taffy, taffy_id);
+        let count = taffy.child_count(taffy_id);
         for i in 0..count {
             let child = taffy.child_at_index(taffy_id, i).ok()?;
             let is_cell = tree
-                .taffy_map
-                .get(&child)
-                .and_then(|&c| tree.nodes.get(c))
+                .dom_node_of(child)
+                .and_then(|c| tree.nodes.get(c))
                 .is_some_and(|n| n.table_cell.is_some());
             if is_cell {
                 let cl = taffy.layout(child).ok()?;
@@ -198,7 +200,7 @@ fn first_line(
         }
         return None;
     }
-    let count = taffy::TraversePartialTree::child_count(taffy, taffy_id);
+    let count = taffy.child_count(taffy_id);
     for i in 0..count {
         let Ok(child) = taffy.child_at_index(taffy_id, i) else {
             continue;
@@ -227,26 +229,26 @@ fn first_line(
 
 impl RinchDocument {
     /// Place every outside list marker (module doc). Answers whether an
-    /// item's [`Node::marker_line_floor`](crate::node::Node) changed, which
+    /// item's `RareLayout::marker_line_floor` changed, which
     /// changes its Taffy style: the caller lays the document out again.
     ///
     /// Only the markers that can have moved are placed (review of #2271):
     /// the ones generated since the last pass, and those of the items above a
     /// box the read-back saw move or resize, or an IFC root that got new
-    /// lines (`NodeTree::marker_moves`). A marker's place is relative to its
+    /// lines (`BlockStructure::marker_moves`). A marker's place is relative to its
     /// item and depends only on what is inside it, so a box that only moved
     /// counts from its parent up, and only a resize counts the box itself: a
     /// list pushed down by a box above it places none.
     pub(crate) fn place_list_markers(&mut self) -> bool {
         let tree = &mut self.tree;
-        if tree.outside_markers.is_empty() && tree.marker_moves.is_empty() {
+        if tree.blocks.outside_markers.is_empty() && tree.blocks.marker_moves.is_empty() {
             return false;
         }
-        let mut markers = std::mem::take(&mut tree.outside_markers);
-        let moves = std::mem::take(&mut tree.marker_moves);
+        let mut markers = std::mem::take(&mut tree.blocks.outside_markers);
+        let moves = std::mem::take(&mut tree.blocks.marker_moves);
         if !moves.is_empty() {
-            tree.marker_walk_stamp += 1;
-            let stamp = tree.marker_walk_stamp;
+            tree.blocks.marker_walk_stamp += 1;
+            let stamp = tree.blocks.marker_walk_stamp;
             for (id, resized) in moves {
                 let mut at = if resized {
                     Some(id)
@@ -309,7 +311,7 @@ impl RinchDocument {
         {
             return false;
         }
-        let Ok(li_layout) = tree.taffy.layout(li_taffy).copied() else {
+        let Ok(li_layout) = tree.taffy.layout(li_taffy) else {
             return false;
         };
         let (width, height) = (marker.layout.width, marker.layout.height);
@@ -356,10 +358,10 @@ impl RinchDocument {
         if node.layout.x != x || node.layout.y != y {
             node.layout.x = x;
             node.layout.y = y;
-            self.tree.paint_dirty_nodes.push(marker_id);
+            self.tree.damage.paint_dirty_nodes.push(marker_id);
         }
-        if self.tree.nodes[li_id].marker_line_floor != floor {
-            self.tree.nodes[li_id].marker_line_floor = floor;
+        if self.tree.nodes[li_id].rare_layout().marker_line_floor != floor {
+            self.tree.nodes[li_id].set_rare_layout(|r| &mut r.marker_line_floor, floor);
             self.rewrite_taffy_style(li_id);
             // An atomic inline around the item is sized by a compute of its
             // own, which the layout this asks for does not run unless the box

@@ -5,7 +5,10 @@
 //! **Kept.** Each box holds at most one filter raster and one backdrop
 //! ([`RasterCache`] in `Node::raster_cache`), with the [`CacheKey`] it was
 //! drawn under. A paint whose key matches draws the kept image (on the GPU,
-//! the image Vello already holds: the pixels are a shared blob).
+//! the image Vello already holds: the pixels are a shared blob). A filter
+//! raster also keeps the IFC roots drawn into it and where: drawing it again
+//! shows that text again without walking to it, and counts as reading it
+//! (`paint::drawn_text`, `crate::text_residency`).
 //!
 //! **Stale.** [`invalidate`] clears what a change may have made stale. It runs
 //! where the change lists are drained, at the start of
@@ -29,6 +32,7 @@ use std::cell::Cell;
 
 use crate::node::{Node, NodeTree, RawNodeId};
 
+use super::drawn_text::DrawnText;
 use super::painter::RasterImage;
 
 /// What all kept rasters together may hold: 48 MiB. A 300x100 glass panel at
@@ -65,20 +69,29 @@ pub(crate) struct CacheKey {
     pub(super) tag: RawNodeId,
 }
 
+/// A raster to keep: its image, where its top-left texel goes, and the IFC
+/// roots drawn into it with where on the frame each was drawn (empty for a
+/// backdrop, whose text the frame paints itself, beneath it).
+#[derive(Debug)]
+pub(crate) struct Kept {
+    pub(super) image: RasterImage,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) texts: Box<[DrawnText]>,
+}
+
 /// One kept raster.
 #[derive(Debug)]
 pub(crate) struct CacheEntry {
     key: CacheKey,
-    image: RasterImage,
-    x: i32,
-    y: i32,
-    /// The paint that last drew it ([`NodeTree::raster_serial`]).
+    kept: Kept,
+    /// The paint that last drew it ([`PaintDamage::raster_serial`](crate::PaintDamage::raster_serial)).
     used: Cell<u64>,
 }
 
 impl CacheEntry {
     fn bytes(&self) -> usize {
-        self.image.width as usize * self.image.height as usize * 4
+        self.kept.image.width as usize * self.kept.image.height as usize * 4
     }
 }
 
@@ -104,7 +117,8 @@ impl RasterCache {
 }
 
 /// The kept raster of `kind` for `node` when it was drawn under `key`: its
-/// image and where its top-left texel goes.
+/// image and where its top-left texel goes. The paint is about to draw it,
+/// so the text drawn into it is read again ([`super::drawn_text::drawn_again`]).
 pub(super) fn lookup(
     tree: &NodeTree,
     node: &Node,
@@ -116,29 +130,25 @@ pub(super) fn lookup(
     if e.key != *key {
         return None;
     }
-    e.used.set(tree.raster_serial.get());
-    Some((e.image.clone(), e.x, e.y))
+    e.used.set(tree.damage.raster_serial.get());
+    super::drawn_text::drawn_again(tree, &e.kept.texts);
+    Some((e.kept.image.clone(), e.kept.x, e.kept.y))
 }
 
-/// Keep `image` as `node_id`'s raster of `kind`, then drop the least recently
+/// Keep `kept` as `node_id`'s raster of `kind`, then drop the least recently
 /// drawn rasters until all of them fit [`BUDGET_BYTES`].
-#[allow(clippy::too_many_arguments)]
 pub(super) fn store(
     tree: &NodeTree,
     node_id: RawNodeId,
     node: &Node,
     kind: Kind,
     key: CacheKey,
-    image: RasterImage,
-    x: i32,
-    y: i32,
+    kept: Kept,
 ) {
     let entry = CacheEntry {
         key,
-        image,
-        x,
-        y,
-        used: Cell::new(tree.raster_serial.get()),
+        kept,
+        used: Cell::new(tree.damage.raster_serial.get()),
     };
     let added = entry.bytes();
     if added > BUDGET_BYTES {
@@ -147,17 +157,18 @@ pub(super) fn store(
     {
         let mut slot = node.raster_cache.borrow_mut();
         if slot.is_none() {
-            tree.raster_cached.borrow_mut().push(node_id);
+            tree.damage.raster_cached.borrow_mut().push(node_id);
         }
         let old = slot
             .get_or_insert_with(Default::default)
             .slot(kind)
             .replace(entry);
         let freed = old.map_or(0, |o| o.bytes());
-        tree.raster_cache_bytes
-            .set(tree.raster_cache_bytes.get() + added - freed);
+        tree.damage
+            .raster_cache_bytes
+            .set(tree.damage.raster_cache_bytes.get() + added - freed);
     }
-    if tree.raster_cache_bytes.get() > BUDGET_BYTES {
+    if tree.damage.raster_cache_bytes.get() > BUDGET_BYTES {
         evict(tree, (node_id, kind));
     }
 }
@@ -165,7 +176,7 @@ pub(super) fn store(
 /// Drop the least recently drawn rasters, `keep` aside, until all fit.
 fn evict(tree: &NodeTree, keep: (RawNodeId, Kind)) {
     let mut all: Vec<(u64, RawNodeId, Kind)> = Vec::new();
-    for &id in tree.raster_cached.borrow().iter() {
+    for &id in tree.damage.raster_cached.borrow().iter() {
         let Some(n) = tree.get(id) else { continue };
         let c = n.raster_cache.borrow();
         let Some(c) = c.as_ref() else { continue };
@@ -179,7 +190,7 @@ fn evict(tree: &NodeTree, keep: (RawNodeId, Kind)) {
     }
     all.sort_unstable_by_key(|&(used, ..)| used);
     for (_, id, kind) in all {
-        if tree.raster_cache_bytes.get() <= BUDGET_BYTES {
+        if tree.damage.raster_cache_bytes.get() <= BUDGET_BYTES {
             break;
         }
         clear(tree, id, kind);
@@ -196,8 +207,12 @@ pub(super) fn clear(tree: &NodeTree, id: RawNodeId, kind: Kind) {
         .as_mut()
         .and_then(|c| c.slot(kind).take())
     {
-        tree.raster_cache_bytes
-            .set(tree.raster_cache_bytes.get().saturating_sub(e.bytes()));
+        tree.damage.raster_cache_bytes.set(
+            tree.damage
+                .raster_cache_bytes
+                .get()
+                .saturating_sub(e.bytes()),
+        );
     }
 }
 
@@ -209,7 +224,7 @@ fn clear_both(tree: &NodeTree, id: RawNodeId) {
 /// Drop the holders that hold nothing, and the ones whose node is gone (a
 /// freed node's bytes were counted: forget them with it).
 fn prune(tree: &NodeTree) {
-    tree.raster_cached.borrow_mut().retain(|&id| {
+    tree.damage.raster_cached.borrow_mut().retain(|&id| {
         let Some(n) = tree.get(id) else {
             return false;
         };
@@ -224,7 +239,7 @@ fn prune(tree: &NodeTree) {
     });
     // Recount: a node freed with its raster took its bytes with it.
     let mut total = 0;
-    for &id in tree.raster_cached.borrow().iter() {
+    for &id in tree.damage.raster_cached.borrow().iter() {
         if let Some(c) = tree.get(id).and_then(|n| {
             n.raster_cache.borrow().as_ref().map(|c| {
                 [&c.filter, &c.backdrop]
@@ -237,21 +252,21 @@ fn prune(tree: &NodeTree) {
             total += c;
         }
     }
-    tree.raster_cache_bytes.set(total);
+    tree.damage.raster_cache_bytes.set(total);
 }
 
 /// Clear what the changes since the last drain may have made stale (the
 /// module doc). Free while nothing is kept.
 pub(crate) fn invalidate(tree: &NodeTree) {
-    if tree.raster_cached.borrow().is_empty() {
+    if tree.damage.raster_cached.borrow().is_empty() {
         return;
     }
-    let held: Vec<RawNodeId> = tree.raster_cached.borrow().clone();
-    if tree.whole_document_damaged {
+    let held: Vec<RawNodeId> = tree.damage.raster_cached.borrow().clone();
+    if tree.damage.whole_document_damaged {
         held.iter().for_each(|&id| clear_both(tree, id));
     } else {
         // A filter raster: the box itself or anything inside it changed.
-        for &d in &tree.paint_dirty_nodes {
+        for &d in &tree.damage.paint_dirty_nodes {
             let mut cur = Some(d);
             while let Some(id) = cur {
                 let Some(n) = tree.get(id) else { break };
@@ -281,7 +296,7 @@ pub(crate) fn invalidate(tree: &NodeTree) {
 /// a filter or behind a backdrop may now shape with another face, with no
 /// node pushed paint-dirty for it on every path (the embed overlay's).
 pub(crate) fn clear_all(tree: &NodeTree) {
-    let held: Vec<RawNodeId> = tree.raster_cached.borrow().clone();
+    let held: Vec<RawNodeId> = tree.damage.raster_cached.borrow().clone();
     for id in held {
         clear_both(tree, id);
     }
@@ -291,11 +306,11 @@ pub(crate) fn clear_all(tree: &NodeTree) {
 /// Drop the rasters of boxes more than one window away from the window
 /// (`target`, device px), at the end of a paint.
 pub(super) fn sweep(tree: &NodeTree, scale: f64, target: peniko::kurbo::Rect) {
-    if tree.raster_cached.borrow().is_empty() {
+    if tree.damage.raster_cached.borrow().is_empty() {
         return;
     }
     let near = target.inflate(target.width(), target.height());
-    let held: Vec<RawNodeId> = tree.raster_cached.borrow().clone();
+    let held: Vec<RawNodeId> = tree.damage.raster_cached.borrow().clone();
     for id in held {
         if tree.get(id).is_none() {
             continue;

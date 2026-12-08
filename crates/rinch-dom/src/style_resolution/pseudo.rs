@@ -8,7 +8,7 @@ use crate::RinchDocument;
 use crate::computed_style::ComputedStyle;
 use crate::node::RawNodeId;
 
-use super::resolve::style_is_flex_or_grid_container;
+use super::child_cascade::style_is_flex_or_grid_container;
 
 impl RinchDocument {
     /// Resolve a pseudo-element (::before or ::after) for a given parent node.
@@ -218,7 +218,7 @@ impl RinchDocument {
         }
 
         // Create a wrapper span element for the pseudo-element
-        use rinch_core::dom::DomDocument;
+        use rinch_core::dom::DomTree;
         let span_id = self.create_element("span");
 
         // Append a text child only when there is text to show it — an empty
@@ -227,7 +227,7 @@ impl RinchDocument {
         if !text.is_empty() {
             let text_node_id = self.create_text(&text);
             // Append the text node to the span (using raw tree manipulation
-            // to avoid triggering style recomputation via DomDocument::append_child)
+            // to avoid triggering style recomputation via DomTree::append_child)
             let span_raw = span_id.0;
             let text_raw = text_node_id.0;
             self.tree.nodes[text_raw].parent = Some(span_raw);
@@ -252,9 +252,9 @@ impl RinchDocument {
             let span_raw = span_id.0;
             // #542 (perf review): read before `pseudo_style` moves into the
             // node below — the cached filter check, same reasoning as the
-            // main cascade in `style_resolution/mod.rs`.
+            // main cascade in `style_resolution/taffy_sync/cascade.rs`.
             let filter_creates_stacking_context = pseudo_style.has_filter();
-            self.tree.nodes[span_raw].computed_style = pseudo_style;
+            self.tree.nodes[span_raw].computed_style = pseudo_style.into();
             self.tree.nodes[span_raw].is_pseudo_element = true;
             self.tree.nodes[span_raw].is_generated_after = !is_before;
             // #542: the same layout parent that blockified this generated box
@@ -269,7 +269,7 @@ impl RinchDocument {
             let mut data = style::data::ElementData::default();
             data.styles.primary = Some(pseudo_computed);
             self.tree.nodes[span_raw].stylo_element_data.set(data);
-            self.tree.style_dirty_nodes.push(span_raw);
+            self.tree.invalidation.style_dirty_nodes.push(span_raw);
         }
 
         // Insert as first child (::before) or last child (::after) of parent
@@ -315,7 +315,7 @@ impl RinchDocument {
         text: &str,
         layout_parent_is_flex_or_grid: bool,
     ) -> bool {
-        use rinch_core::dom::DomDocument;
+        use rinch_core::dom::DomTree;
 
         self.tree.nodes[span_raw]
             .is_flex_or_grid_item
@@ -327,7 +327,7 @@ impl RinchDocument {
         {
             data.styles.primary = Some(pseudo_computed);
         }
-        self.tree.style_dirty_nodes.push(span_raw);
+        self.tree.invalidation.style_dirty_nodes.push(span_raw);
         self.mark_restyled_for_paint(span_raw);
 
         // The text child, when there is one, is the box's only child.
@@ -478,9 +478,9 @@ impl RinchDocument {
         // Check start attribute on parent <ol>
         let start = if parent.tag() == Some("ol") {
             parent
-                .attributes
+                .attributes()
                 .get("start")
-                .and_then(|s| rinch_core::dom::parse_html_integer(s))
+                .and_then(rinch_core::dom::parse_html_integer)
                 .unwrap_or(1)
         } else {
             1
@@ -495,7 +495,7 @@ impl RinchDocument {
             if let Some(sibling) = self.tree.nodes.get_live(sibling_id) {
                 if sibling.tag() == Some("li") {
                     // Check for value attribute override
-                    if let Some(val) = sibling.attributes.get("value") {
+                    if let Some(val) = sibling.attributes().get("value") {
                         if let Some(v) = rinch_core::dom::parse_html_integer(val) {
                             count = v.saturating_add(1);
                             continue;
@@ -507,7 +507,7 @@ impl RinchDocument {
         }
 
         // Check if this <li> has a value attribute
-        if let Some(val) = node.attributes.get("value") {
+        if let Some(val) = node.attributes().get("value") {
             if let Some(v) = rinch_core::dom::parse_html_integer(val) {
                 count = v;
             }
@@ -675,7 +675,7 @@ impl RinchDocument {
         // it inherit its font and colour from the item whatever a universal
         // rule says. The attribute is what the UA sheet keys the marker's own
         // rules on (#1356).
-        use rinch_core::dom::DomDocument;
+        use rinch_core::dom::{DomContent, DomTree};
         let span_id = self.create_element("rinch-marker");
         self.set_attribute(
             span_id,
@@ -704,14 +704,14 @@ impl RinchDocument {
             self.tree.nodes[span_raw].computed_style =
                 self.tree.nodes[node_id].computed_style.clone();
             self.tree.nodes[span_raw].is_pseudo_element = true;
-            self.tree.style_dirty_nodes.push(span_raw);
+            self.tree.invalidation.style_dirty_nodes.push(span_raw);
             if !inside {
                 self.tree.nodes[span_raw].outside_marker =
                     Some(crate::list_marker::OutsideMarker {
                         symbol: symbol.is_some(),
                     });
-                self.tree.outside_markers.push(span_raw);
-                self.tree.has_outside_markers = true;
+                self.tree.blocks.outside_markers.push(span_raw);
+                self.tree.blocks.has_outside_markers = true;
             }
         }
 

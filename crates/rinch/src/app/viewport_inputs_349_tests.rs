@@ -7,8 +7,9 @@
 //! something unrelated repainted that area. Each fixture changes the set and
 //! nothing else, then reads the pixels a full repaint would give.
 //!
-//! Gated on `software_shell`: run under `cargo test -p rinch --features
-//! embed,theme,clipboard`, like `game_viewport_inline_tests`.
+//! Gated on `software_shell`, which every `windowing` build sets, with the GPU
+//! renderer or without it (`build.rs`), so these run under `cargo test
+//! --workspace` and in CI's software-only `feature-gated` lines alike.
 
 use super::*;
 use crate::render_surface::{
@@ -109,6 +110,7 @@ fn dirty(app: &mut RinchApp, label: u64) {
         .unwrap()
         .borrow_mut()
         .tree
+        .damage
         .paint_dirty_nodes
         .push(label);
     app.request_repaint();
@@ -361,10 +363,10 @@ mod scene {
 
     fn viewport_is_dirty(app: &RinchApp) -> bool {
         let d = app.doc.as_ref().unwrap().borrow();
-        d.tree.paint_dirty_nodes.iter().any(|&id| {
+        d.tree.damage.paint_dirty_nodes.iter().any(|&id| {
             d.tree
                 .get(id)
-                .is_some_and(|n| n.attributes.contains_key("data-viewport"))
+                .is_some_and(|n| n.attributes().contains_key("data-viewport"))
         })
     }
 

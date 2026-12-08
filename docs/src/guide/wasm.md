@@ -206,6 +206,33 @@ listeners once — so any number can coexist without interfering. Dropping a
 `RootHandle` keeps the root mounted; only `unmount()` tears it down. See
 `examples/islands-web` for a runnable demo.
 
+**An island on a page you did not style.** The theme `<style>` goes into
+`<head>` after the page's own stylesheets, and by default it carries rinch's
+base styles: element rules for `html`, `body`, `h1`–`h6`, `a`, `code`, form
+controls, `*` and focus, a `prefers-reduced-motion` rule over every element,
+and a `color-scheme` on `:root`. They replace the page's own rules of the same
+specificity: its body colour and font, its heading margins, its link look, and
+its colour scheme (a light island turns a dark page's form controls and
+scrollbars light). An island hydrated into a page that
+has its own theme turns them off, and the component sheet too if it uses none
+of the components:
+
+```rust
+let theme = ThemeProviderProps {
+    base_styles: BaseStyles::Off,            // only the `--rinch-*` variables
+    component_styles: ComponentStyles::Off,  // and `.rinch-*` chrome rules
+    ..Default::default()
+};
+```
+
+Then the theme `<style>` declares nothing on an element outside rinch's own
+classes: its `:root` block holds only custom properties, and the theme's
+`color-scheme` goes on the elements with a `rinch-…` class (so the components'
+scrollbars and fields match their colours) rather than on the page. The
+island's content inherits the page's font and colour. The
+theme `<style>` is shared by every island on the page, so give each island the
+same `ThemeProviderProps`.
+
 **Each island is its own document**, as each desktop window is. What an
 island's code installs in a per-document slot — `set_keyboard_interceptor`,
 `set_paste_interceptor`, `set_selection_callback`,
@@ -426,17 +453,30 @@ wasm-bindgen target/wasm32-unknown-unknown/release/my_app_web.wasm --out-dir pkg
 
 The browser backend is tested in **Chrome and Firefox**: CI runs
 `crates/rinch-web`'s browser tests (and `rinch-storage`'s IndexedDB tests) in
-both, headless, on every pull request (`test-wasm` in
-`.github/workflows/ci.yml`). Safari is not run anywhere.
+both, headless, on every push to `develop` and on every pull request into `main`
+(`test-wasm` in `.github/workflows/landing.yml`). Safari is not run anywhere.
 
-The tests are ordinary `wasm-bindgen-test` files under `crates/rinch-web/tests/`.
+The tests are `wasm-bindgen-test` tests under `crates/rinch-web/tests/`. They
+are modules of one program, `it` (`tests/it/main.rs`), grouped by area
+(`focus`, `pointer`, `components`, `document`, `editor_caret`, `editor`),
+because each program costs a link, a wasm-bindgen pass and a browser start. A
+module's tests are marked `#[page_test]`, and run in an iframe with a fresh
+document and a fresh instance of the wasm, which no other module touches
+(`tests/it/support/page_frame.rs`). A new test file goes in an area's directory
+with a `mod` line in its `mod.rs`; a test on the host fails for a file no
+program names. The few files at the top of `tests/` are programs of their own
+because they need the top-level document (their headers say why).
+
 `wasm-bindgen-test-runner` loads each in a real browser through that browser's
 WebDriver, and which driver it finds decides the browser:
 
 ```bash
 # Once: the runner, at the wasm-bindgen version Cargo.lock pins.
 cargo install wasm-bindgen-cli --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | grep -o '[0-9.]*')" --locked
-export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner
+# The cargo runner CI uses, around it (below). An absolute path.
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="$PWD/crates/rinch-web/tests/support/wasm_test_runner.sh"
+# Only if that wasm-bindgen-test-runner is not the one on PATH:
+export WASM_BINDGEN_TEST_RUNNER=/path/to/wasm-bindgen-test-runner
 
 # Chrome: a chromedriver of the same version as the installed Chrome.
 CHROMEDRIVER=/path/to/chromedriver \
@@ -447,41 +487,71 @@ CHROMEDRIVER=/path/to/chromedriver \
 GECKODRIVER=/path/to/geckodriver \
   cargo test -p rinch-web --target wasm32-unknown-unknown
 
-# One file, and the tests behind the `collaboration` feature:
+# One module (the runner takes one filter):
 GECKODRIVER=/path/to/geckodriver \
-  cargo test -p rinch-web --target wasm32-unknown-unknown --features collaboration --test editor_read_only
+  cargo test -p rinch-web --target wasm32-unknown-unknown --test it -- focus::trap_focus::
+
+# The tests behind the `collaboration` feature (CI runs every such test:
+# `crates/rinch-web-test-macro/tests/rinch_web_programs` fails for a test no
+# command of landing.yml runs, in either browser):
+GECKODRIVER=/path/to/geckodriver \
+  cargo test -p rinch-web --target wasm32-unknown-unknown --features collaboration --test it -- editor_read_only::
+GECKODRIVER=/path/to/geckodriver \
+  cargo test -p rinch-web --target wasm32-unknown-unknown --features collaboration --test it -- editor::editor_scroll_into_view::
 
 # And the half of the editor's word-segmentation test behind `word-dictionary`:
 GECKODRIVER=/path/to/geckodriver \
-  cargo test -p rinch-web --target wasm32-unknown-unknown --features word-dictionary --test editor_word_dictionary
+  cargo test -p rinch-web --target wasm32-unknown-unknown --features word-dictionary --test it -- editor_word_dictionary::
 ```
 
 When both variables are set, `GECKODRIVER` wins. To use a Firefox that is not
-on `PATH`, put a `webdriver.json` in `crates/rinch-web/` (do not commit it):
+on `PATH`, put its directory first on `PATH`
+(`PATH=/path/to/firefox-dir:$PATH`), or add `"binary": "/path/to/firefox"` to
+`moz:firefoxOptions` in `crates/rinch-web/webdriver.json` without committing
+that line.
 
-```json
-{ "moz:firefoxOptions": { "binary": "/path/to/firefox", "args": ["-headless"] } }
-```
+`crates/rinch-web/webdriver.json` is committed, and it pins Firefox's
+scrollbars to the classic kind (`ui.useOverlayScrollbars: 0`). The runner reads
+it from the directory cargo runs the tests in, so it applies locally and in CI.
+Headless Firefox 161 (the ubuntu-24.04 runner image of 2026-11-29) draws
+overlay scrollbars by default, and they take no width. Firefox 160's are
+12 px wide, and headless Chrome's take width too. Several tests depend on that
+width. In `menu_sub_2214`, a page scrollbar narrows `clientWidth`. In
+`sortable_2091`, a point a few pixels inside a scrolled strip's bottom edge
+lands on its content, where an overlay scrollbar would take the hit. In
+`caret_oracle`, caret-from-point never lands on a scrollbar inside a textarea's
+client box. Under overlay scrollbars all three fail on every run (#3125 was
+this failure), so before the pin a CI run passed or failed depending on which
+runner image it got. Keep the pin when you edit the file. Without it, the
+result depends on the Firefox version and the desktop's settings, not on rinch.
 
-Set `WASM_BINDGEN_TEST_TIMEOUT=180` (seconds) as CI does. The test runner
-(wasm-bindgen 0.2.127 and later) gives each test binary that long in all, and
-each poll of the page waits for its main thread: a binary that keeps the thread
-busy past the default 20 s (`review_1449_caret_point` takes about 40 s in
-Firefox) is killed with `webdriver POST …/execute/sync timed out`, which reads
-like a hang and is not one.
+`crates/rinch-web/tests/support/wasm_test_runner.sh` is
+`wasm-bindgen-test-runner`, except that when a program hangs it runs that
+program's modules one by one, each with the tests the run chose in it (a name
+filter, `--skip` and `--exact` included), so the others report.
+
+It also sets `WASM_BINDGEN_TEST_TIMEOUT=900` (seconds) when the variable is
+unset, as CI does on the `it` lines; set it yourself if you call
+`wasm-bindgen-test-runner` directly. The test runner (wasm-bindgen 0.2.127 and
+later) gives each test binary that long in all, and each poll of the page waits
+for its main thread: a binary that runs past it (`it` took 261 s in Firefox on
+a desktop, far past the runner's default 20 s) is killed with
+`webdriver POST …/execute/sync timed out`, which reads like a hang and is not
+one. That default is also under the 60 s after which a merged program's test
+that waits for ever fails by name (`tests/support/page_frame.js`).
 
 Two things to know when a test passes in one engine only:
 
 - **A synthetic `ClipboardEvent` does not carry its `clipboardData` in
   Firefox.** `new ClipboardEvent("paste", { clipboardData })` hands the
   listeners an empty transfer there. Build clipboard events with
-  `tests/support/clipboard.rs`.
+  `tests/it/support/clipboard.rs`.
 - **The engines answer geometry questions differently**, which is often why the
   code under test exists: after a preserved newline Chrome gives a collapsed
   range no rect and Firefox gives it the line above; a `<br>` on an empty line
   is the glyph box in Chrome and the line box in Firefox. A positive control
   that pins the browser's own answer states each engine's
-  (`tests/support/engine.rs`, `is_gecko()`), never one engine's for both.
+  (`tests/it/support/engine.rs`, `is_gecko()`), never one engine's for both.
 
 Two tests need input only the browser can make — a real Tab (focus moves) and a
 real finger (a pan, and the compatibility mouse events after a tap):

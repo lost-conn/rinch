@@ -63,7 +63,9 @@ fn typed(app: &mut RinchApp, t: &str) {
 
 fn attr(app: &RinchApp, id: u64, name: &str) -> Option<String> {
     let d = app.doc.as_ref().unwrap().borrow();
-    d.tree.get(id).and_then(|n| n.attributes.get(name).cloned())
+    d.tree
+        .get(id)
+        .and_then(|n| n.attributes().get(name).map(str::to_owned))
 }
 
 fn set_value(app: &RinchApp, id: u64, v: &str) {
@@ -141,7 +143,7 @@ fn an_inputs_line_breaks_are_not_painted_below_its_box() {
     // given room below 30px its second and third lines are painted there. (In
     // its 30px box they are clipped to it and scrolled to, #827.)
     let (mut app, id, _log) = page("textarea", "ab\ncd\nef");
-    rinch_core::dom::DomDocument::set_attribute(
+    rinch_core::dom::DomContent::set_attribute(
         &mut *app.doc.as_ref().unwrap().borrow_mut(),
         rinch_core::dom::NodeId(id),
         "style",

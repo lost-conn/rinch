@@ -157,10 +157,10 @@ pub(crate) fn reach_css(node: &Node) -> f32 {
 /// rect that meets one's box (grown by its reach) adds itself grown by the
 /// reach, cut to the box. One pass, in tree order.
 pub(super) fn grow_damage(tree: &NodeTree, scale: f64, region: &mut super::DamageRegion) {
-    if !tree.backdrop_filters || region.is_full() || region.is_empty() {
+    if !tree.paint_features.backdrop_filters || region.is_full() || region.is_empty() {
         return;
     }
-    for &id in &tree.backdrop_nodes {
+    for &id in &tree.damage.backdrop_nodes {
         let Some(node) = tree.get(id) else {
             continue;
         };
@@ -289,6 +289,10 @@ pub(super) fn draw(
     let mut raster = TinySkiaPainter::new(rw, rh);
     raster.set_subpixel_text(false);
     {
+        // What is painted again behind the element is seen through what of
+        // it shows; the repaint opens no clip cull of the frame's.
+        let cut = super::drawn_text::cut_now(scale).map_or(wanted, |c| c.intersect(wanted));
+        let _cut = super::drawn_text::FrameCut::enter(Some(cut));
         let _state = Repaint::enter(node_id, root.node, region);
         let mut shifted = super::filter::Shifted {
             inner: &mut raster,
@@ -344,15 +348,21 @@ pub(super) fn draw(
     painter.draw_raster(&image, kx0, ky0, 1.0);
     painter.pop_layer();
     if keep_it {
+        // No text with it: what is behind the element, the frame paints
+        // itself, beneath it, whether or not this raster is reused.
+        let kept = super::raster_cache::Kept {
+            image,
+            x: kx0,
+            y: ky0,
+            texts: Box::default(),
+        };
         super::raster_cache::store(
             tree,
             node_id,
             node,
             super::raster_cache::Kind::Backdrop,
             key,
-            image,
-            kx0,
-            ky0,
+            kept,
         );
     }
 }
@@ -409,10 +419,11 @@ fn paints_after(tree: &NodeTree, d: RawNodeId, e: RawNodeId) -> bool {
 /// element or painted after it ([`paints_after`]). A change damage cannot
 /// bound (a full region) clears them all.
 pub(super) fn invalidate(tree: &NodeTree) {
-    if !tree.backdrop_filters {
+    if !tree.paint_features.backdrop_filters {
         return;
     }
     let cached: Vec<RawNodeId> = tree
+        .damage
         .raster_cached
         .borrow()
         .iter()
@@ -430,11 +441,12 @@ pub(super) fn invalidate(tree: &NodeTree) {
         return;
     }
     let clear = |id| super::raster_cache::clear(tree, id, super::raster_cache::Kind::Backdrop);
-    if tree.whole_document_damaged {
+    if tree.damage.whole_document_damaged {
         cached.iter().for_each(|&id| clear(id));
         return;
     }
-    if tree.paint_dirty_nodes.is_empty() && tree.paint_dirty_removed_rects.is_empty() {
+    if tree.damage.paint_dirty_nodes.is_empty() && tree.damage.paint_dirty_removed_rects.is_empty()
+    {
         return;
     }
     // A surface too large to fill: nothing is cut to it, and no area makes

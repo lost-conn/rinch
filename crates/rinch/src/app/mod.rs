@@ -49,6 +49,8 @@ mod scroll_into_view;
 mod sortable_2091_tests;
 #[cfg(all(test, feature = "windowing"))]
 mod sortable_2154_tests;
+#[cfg(all(test, feature = "windowing"))]
+mod sortable_slot_tests;
 #[cfg(test)]
 mod tree_drop_tests;
 #[cfg(test)]
@@ -59,6 +61,8 @@ mod tree_key_tests;
 mod tree_multiselect_tests;
 #[cfg(test)]
 mod tree_row_lists_tests;
+#[cfg(test)]
+mod tree_virtual_tests;
 
 /// Serializes the tests that install a timer backend
 /// ([`rinch_core::set_timer_backend`] writes a process-global static).
@@ -105,8 +109,16 @@ mod detach_damage_966_tests;
 mod devtools_keys;
 #[cfg(test)]
 mod devtools_keys_2689_tests;
+#[cfg(all(test, software_shell))]
+mod drag_ghost_pixmap_3065_tests;
+#[cfg(software_shell)]
+mod drag_ghost_software;
 #[cfg(all(test, feature = "windowing"))]
 mod img_error_2202_tests;
+#[cfg(test)]
+mod key_down_unused_3062_tests;
+#[cfg(test)]
+mod key_down_unused_review_3072_tests;
 mod spellcheck;
 #[cfg(test)]
 mod spellcheck_tests;
@@ -166,6 +178,8 @@ mod editor_hanging_space_caret_1041_tests;
 #[cfg(all(test, feature = "windowing"))]
 mod editor_home_end_image_1116_tests;
 #[cfg(all(test, feature = "windowing"))]
+mod editor_host_keymap_3062_tests;
+#[cfg(all(test, feature = "windowing"))]
 mod editor_image_drop_review_tests;
 #[cfg(all(test, feature = "windowing"))]
 mod editor_image_drop_tests;
@@ -191,6 +205,8 @@ mod editor_long_document_tests;
 mod editor_margin_anchors_1677_tests;
 #[cfg(all(test, feature = "windowing"))]
 mod editor_mark_edge_caret_1426_tests;
+#[cfg(all(test, feature = "windowing"))]
+mod editor_node_decoration_tests;
 #[cfg(all(test, feature = "windowing"))]
 mod editor_node_view_image_tests;
 #[cfg(all(test, feature = "windowing"))]
@@ -266,6 +282,8 @@ mod gpu_clip_groups_1645_tests;
 #[cfg(all(test, software_shell, feature = "gpu-renderer"))]
 mod gpu_composited_frame_2215_tests;
 #[cfg(all(test, software_shell, feature = "gpu-renderer"))]
+mod gpu_drag_ghost_damage_tests;
+#[cfg(all(test, software_shell, feature = "gpu-renderer"))]
 mod gpu_encoder_pool_2688_tests;
 #[cfg(all(test, software_shell, feature = "gpu-renderer"))]
 mod gpu_hidden_subtree_cull_2137_tests;
@@ -300,6 +318,9 @@ mod implicit_focus_tests;
 mod inline_draggable_2233_tests;
 #[cfg(test)]
 mod inline_drop_target_2246_tests;
+mod key_events;
+#[cfg(all(test, feature = "windowing"))]
+mod key_order_3062_tests;
 #[cfg(all(test, feature = "windowing"))]
 mod spellcheck_menu_tests;
 // A window's input region (#2741): the desktop shell's alone.
@@ -559,7 +580,10 @@ pub use title_tooltip::{TITLE_TOOLTIP_DELAY, set_title_tooltips_default};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rinch_core::dom::{DomDocument, NodeHandle, RenderScope, clear_render_scope, set_render_scope};
+use rinch_core::dom::{
+    DomContent, DomDocument, DomLayout, DomScroll, DomTree, NodeHandle, RenderScope,
+    clear_render_scope, set_render_scope,
+};
 
 /// Identifies which theme CSS a document is showing without holding the CSS:
 /// the thread-global slot at a [generation](rinch_core::current_theme_css_generation),
@@ -673,28 +697,9 @@ use rinch_dom::paint::painter::Painter;
 
 use crate::font::{AppFont, FontData};
 
-/// A registered font, kept for the next mount: the face, and whether it is
-/// data that declared nothing ([`RinchApp::register_font_data`]), which fills
-/// only empty generic slots of its own class (#2102).
-#[derive(Clone, Debug)]
-pub(crate) struct PendingFont {
-    pub(crate) font: AppFont,
-    pub(crate) fill_empty_generics: bool,
-}
+use crate::font::registry::AppFontList;
+pub(crate) use crate::font::registry::PendingFont;
 
-impl PendingFont {
-    /// Font data that declares nothing: no claimed generic, every script's
-    /// fallback, and the empty slots of its own class.
-    pub(crate) fn data(data: impl Into<FontData>) -> Self {
-        Self {
-            font: AppFont {
-                script_fallback: true,
-                ..AppFont::from_data(data)
-            },
-            fill_empty_generics: true,
-        }
-    }
-}
 // Painter selection is ADDITIVE (issue #140): the software painter is compiled
 // whenever a native shell can present via TinySkia (`software_shell`, emitted
 // by build.rs = every desktop build, and android without android-gpu), and the
@@ -957,15 +962,21 @@ pub(crate) struct ActiveDrag {
     /// Captured painting of the source element's subtree (at origin).
     #[cfg(any(feature = "gpu-renderer", feature = "android-gpu", feature = "embed"))]
     pub snapshot: VelloPainter,
-    /// Captured RGBA pixels of the source element's subtree (software backend).
+    /// The software renderer's ghost, a pixmap of the source element's
+    /// subtree: `snapshot_bounds` out to whole pixels, within a surface's
+    /// width and height of the grab point. Owed, not painted, where the GPU
+    /// presents the window (#3065; `drag_ghost_software`).
     #[cfg(software_shell)]
-    pub snapshot_pixels: Vec<u8>,
-    /// Width of the snapshot pixmap in physical pixels.
+    pub(crate) snapshot_software: drag_ghost_software::SoftwareSnapshot,
+    /// Where the snapshot paints, in physical pixels around its origin,
+    /// measured once when the drag starts
+    /// (`rinch_dom::paint::paint_subtree_bounds`): the box, and whatever its
+    /// subtree draws past it. A subtree that cannot be bounded (a `fixed` or
+    /// `sticky` descendant) is drawn clipped to its box through its own
+    /// transform (the bounding box of the box as drawn), and this is that
+    /// box (#3065).
     #[cfg(software_shell)]
-    pub snapshot_width: u32,
-    /// Height of the snapshot pixmap in physical pixels.
-    #[cfg(software_shell)]
-    pub snapshot_height: u32,
+    pub snapshot_bounds: peniko::kurbo::Rect,
     /// Offset within the element where the grab happened, relative to its
     /// top-left, in **logical** pixels: it is `mousedown_pos` minus the node's
     /// layout origin, and `mousedown_pos` is a logical pointer position (#299).
@@ -1352,6 +1363,12 @@ pub struct RinchApp {
     /// Whether we have a previous frame's pixels for dirty region caching.
     #[cfg(software_shell)]
     pub(crate) has_previous_frame: bool,
+    /// Whether the last frame was built for the GPU (`build_gpu_frame`, or
+    /// `build_scene` for an embedded context; `note_gpu_frame`)
+    /// rather than the software renderer (`build_pixels`): which one presents
+    /// the window, so a drag paints the software ghost only for the second.
+    #[cfg(software_shell)]
+    pub(crate) presents_gpu_frames: bool,
     /// Why `has_previous_frame` was last cleared, for the next frame's
     /// `repaint_full_*` counter (see [`Self::invalidate_previous_frame`]).
     #[cfg(software_shell)]
@@ -1597,14 +1614,17 @@ pub struct RinchApp {
     /// Smooth wheel scrolling (#2287): whether it is on, and the scrollers
     /// gliding now.
     pub(crate) smooth_wheel: smooth_wheel::SmoothWheelState,
-    /// Whether F12 and Alt+I reach DevTools and inspect mode (#2689).
+    /// Whether F12 reaches DevTools (#2689).
     pub(crate) devtools_keys: devtools_keys::DevToolsKeys,
+    /// Whether rinch had no use for the last `KeyDown` (#3062): see
+    /// [`RinchApp::key_down_unused`].
+    pub(crate) key_down_unused: bool,
     /// App-bundled fonts, kept for the life of the app rather than drained.
     ///
     /// `mount_component` builds a *new* document with its own font context and
     /// registers this list onto it, so the list outlives the mount that used
     /// it.
-    pub(crate) pending_fonts: Vec<PendingFont>,
+    pub(crate) pending_fonts: AppFontList,
     /// The [`rinch_dom::fonts::system_fonts_generation`] this app's font
     /// contexts were built at, read before building them. When the shared scan
     /// is refreshed (#2486) the next frame rebuilds both contexts over the new
@@ -1708,6 +1728,8 @@ impl RinchApp {
             #[cfg(software_shell)]
             has_previous_frame: false,
             #[cfg(software_shell)]
+            presents_gpu_frames: false,
+            #[cfg(software_shell)]
             full_repaint_reason: None,
             perf_reactive_seen: {
                 // An app alone on its thread starts its first frame here, as
@@ -1774,7 +1796,8 @@ impl RinchApp {
             title_tooltip: Default::default(),
             smooth_wheel: Default::default(),
             devtools_keys: Default::default(),
-            pending_fonts: Vec::new(),
+            key_down_unused: false,
+            pending_fonts: AppFontList::new(),
             system_fonts_generation,
             scope_context_to_doc: false,
             #[cfg(feature = "debug")]
@@ -1989,13 +2012,13 @@ impl RinchApp {
         // re-measure text for caret placement. It has to agree with the render
         // one glyph for glyph or a tap lands on the wrong character (issue
         // #492), so every registration goes to both.
-        Self::register_font_on_context(&mut self.hit_test_font_cx, &font);
+        font.register_on(&mut self.hit_test_font_cx);
         // A font registered after the mount still belongs to the document that
         // is already on screen; without this it would reach only the *next*
         // one, which for a shell app is never.
         if let Some(doc) = &self.doc {
             let mut doc = doc.borrow_mut();
-            Self::register_font_on_context(&mut doc.font_cx, &font);
+            font.register_on(&mut doc.font_cx);
             // A text control is sized from its font's metrics, cached against
             // the font properties; a new face can change which face that is
             // (#1177).
@@ -2054,13 +2077,13 @@ impl RinchApp {
         self.system_fonts_generation = rinch_dom::fonts::system_fonts_generation();
         rinch_dom::fonts::rebuild_font_context(&mut self.hit_test_font_cx);
         for font in &self.pending_fonts {
-            Self::register_font_on_context(&mut self.hit_test_font_cx, font);
+            font.register_on(&mut self.hit_test_font_cx);
         }
         if let Some(doc) = &self.doc {
             let mut doc = doc.borrow_mut();
             rinch_dom::fonts::rebuild_font_context(&mut doc.font_cx);
             for font in &self.pending_fonts {
-                Self::register_font_on_context(&mut doc.font_cx, font);
+                font.register_on(&mut doc.font_cx);
             }
             // The same invalidation a late registration needs: font-metric
             // units (the #2439 cache), text controls (#1177), shaped text and
@@ -2072,51 +2095,6 @@ impl RinchApp {
         #[cfg(software_shell)]
         self.invalidate_previous_frame(rinch_dom::perf::FullRepaintReason::Invalidated);
         true
-    }
-
-    /// Register one font on one `FontContext` (internal helper).
-    fn register_font_on_context(font_cx: &mut parley::FontContext, pending: &PendingFont) {
-        use parley::fontique::{FallbackKey, Script, ScriptExt};
-
-        let font = &pending.font;
-        let blob = font.data.to_blob();
-        let families = font_cx.collection.register_fonts(blob, None);
-        // Registration alone is what makes `font-family: <family name>` find
-        // the face; everything below is about the names it did not come with.
-        let family_ids: Vec<_> = families.iter().map(|(id, _)| *id).collect();
-
-        // A generic (`monospace`, `serif`, `sans-serif`, `system-ui`) is a slot
-        // the platform fills, not a name in any font file, so a bundled face is
-        // in one only by declaring it. The claim goes to the *head* of the
-        // slot: on Android the #322 repair has already appended a platform
-        // family there, and an appended claim would silently lose to it.
-        for generic in font.generics {
-            rinch_dom::fonts::claim_generic_families(
-                &mut font_cx.collection,
-                *generic,
-                family_ids.iter().copied(),
-            );
-        }
-
-        // Data that declared nothing fills only the empty slots of its own
-        // class, and never displaces what a slot already holds (#2102).
-        if pending.fill_empty_generics {
-            rinch_dom::fonts::fill_empty_generics(
-                &mut font_cx.collection,
-                font.data.as_bytes(),
-                &families,
-            );
-        }
-
-        // Last-resort fallback, for a platform that has no fonts of its own.
-        // See `AppFont::script_fallback` for why this is off by default.
-        if font.script_fallback {
-            for (script, _) in Script::all_samples() {
-                font_cx
-                    .collection
-                    .append_fallbacks(FallbackKey::new(*script, None), family_ids.iter().copied());
-            }
-        }
     }
 
     /// Diagnostic: test font resolution by building a small Parley layout.
@@ -2270,7 +2248,7 @@ impl RinchApp {
         if !self.pending_fonts.is_empty() {
             let mut d = doc.borrow_mut();
             for font in &self.pending_fonts {
-                Self::register_font_on_context(&mut d.font_cx, font);
+                font.register_on(&mut d.font_cx);
             }
         }
 
@@ -2398,7 +2376,7 @@ impl RinchApp {
             .tree
             .nodes
             .iter()
-            .any(|(_, n)| n.attributes.contains_key("autofocus"));
+            .any(|(_, n)| n.attributes().contains_key("autofocus"));
 
         // The initial layout can clamp a scroll offset a component set during
         // construction (via set_scroll_top) — drain + notify (#144).
@@ -2518,12 +2496,12 @@ impl RinchApp {
         // supposed to appear.
         {
             let d = doc.borrow();
-            if d.tree.dirty_nodes.is_empty()
-                && !d.tree.styles_dirty
+            if d.tree.invalidation.dirty_nodes.is_empty()
+                && !d.tree.invalidation.styles_dirty
                 && !theme_changed
                 && !fonts_adopted
                 && !rinch_dom::image_cache::has_pending(d.doc_key())
-                && d.tree.pending_img_errors.is_empty()
+                && d.tree.images.pending_img_errors.is_empty()
                 && !self.has_owed_editor_overlay_pass()
                 && !Self::has_owed_scroll(&d)
                 && !d.tree.has_deferred_minify()
@@ -2642,7 +2620,10 @@ impl RinchApp {
             let Some(doc) = self.doc.clone() else { return };
             {
                 let mut d = doc.borrow_mut();
-                if d.tree.dirty_nodes.is_empty() && !d.tree.styles_dirty && !d.layout_pending() {
+                if d.tree.invalidation.dirty_nodes.is_empty()
+                    && !d.tree.invalidation.styles_dirty
+                    && !d.layout_pending()
+                {
                     return;
                 }
                 let _ = d.take_dirty_nodes();
@@ -2653,7 +2634,10 @@ impl RinchApp {
         }
         if let Some(doc) = &self.doc {
             let d = doc.borrow();
-            if !d.tree.dirty_nodes.is_empty() || d.tree.styles_dirty || d.layout_pending() {
+            if !d.tree.invalidation.dirty_nodes.is_empty()
+                || d.tree.invalidation.styles_dirty
+                || d.layout_pending()
+            {
                 tracing::debug!(
                     "bounds subscribers still writing after {BOUNDS_SETTLE_PASSES} settle \
                      passes; the rest is laid out next frame"
@@ -2712,6 +2696,19 @@ impl RinchApp {
     /// holds the document borrow, so the engine queues the (node, offset)
     /// pairs; this drains them once the borrow is released and fires the same
     /// `data-onscroll` handlers input-driven scrolling does.
+    ///
+    /// Every programmatic scroll that moved a box is queued the same way
+    /// (`NodeTree::queue_scroll_event`): a `set_scroll_top`/`scroll_to`
+    /// write, a scroll into view, a caret reveal. A browser fires `scroll`
+    /// whatever moved the box, and a list that draws only the rows in view
+    /// keeps its window on that event.
+    ///
+    /// Each event carries where the box is **now**, on both axes, as
+    /// [`Self::scroll_event_for`] reads it for a gesture: a browser's
+    /// handler reads `scrollTop` when it runs, and a write made after the one
+    /// that queued the event (a later wheel step in the same frame) is what
+    /// the handler must see. A handler that scrolls again queues its own
+    /// event, which the next drain fires; this one does not loop.
     fn dispatch_scroll_clamp_events(&mut self) {
         let Some(doc) = self.doc.clone() else { return };
         let clamps = doc.borrow_mut().drain_scroll_clamps();
@@ -2724,23 +2721,15 @@ impl RinchApp {
         let mut to_fire: Vec<(usize, rinch_core::events::ScrollEvent)> = Vec::new();
         {
             let d = doc.borrow();
-            for (node, scroll_top) in clamps {
+            for (node, _) in clamps {
                 if let Some(handler_id) = d
                     .tree
                     .nodes
                     .get(node.0)
-                    .and_then(|n| n.attributes.get("data-onscroll"))
+                    .and_then(|n| n.attributes().get("data-onscroll"))
                     .and_then(|s| s.parse::<usize>().ok())
                 {
-                    // The clamp is vertical-only (`clamp_scroll_offsets` writes
-                    // `.scroll_offset.1`), but the payload carries both axes, so
-                    // the horizontal offset comes off the node unchanged rather
-                    // than being reported as zero.
-                    let scroll_left = d.tree.nodes.get(node.0).map_or(0.0, |n| n.scroll_offset.0);
-                    to_fire.push((
-                        handler_id,
-                        rinch_core::events::ScrollEvent::new(scroll_top, scroll_left),
-                    ));
+                    to_fire.push((handler_id, Self::scroll_event_for(&d.tree, node.0)));
                 }
             }
         }
@@ -2772,7 +2761,7 @@ impl RinchApp {
                     d.tree
                         .nodes
                         .get(node.0)
-                        .and_then(|n| n.attributes.get("data-onerror"))
+                        .and_then(|n| n.attributes().get("data-onerror"))
                         .and_then(|s| s.parse::<usize>().ok())
                 })
                 .collect()
@@ -2877,6 +2866,8 @@ impl RinchApp {
         sliced: bool,
     ) -> Option<Vec<rinch_dom::paint::slicing::SurfaceSlice>> {
         use rinch_dom::perf::{Counter, FullRepaintReason};
+        #[cfg(software_shell)]
+        self.note_gpu_frame();
         if !self.scene_dirty && self.scene_is_full && self.scene_sliced == sliced {
             self.perf_add(Counter::PaintCachedFrames, 1);
             return None;
@@ -2918,6 +2909,9 @@ impl RinchApp {
                     &mut d.font_cx,
                     &mut d.layout_cx,
                 );
+                // Drop the shaped lines of text paint stopped drawing
+                // (`rinch_dom::text_residency`).
+                d.settle_text_residency();
             }
 
             // Render drag-and-drop snapshot overlay (if not suppressed by drop target)
@@ -3040,6 +3034,9 @@ impl RinchApp {
                 &mut d.font_cx,
                 &mut d.layout_cx,
             );
+            // Drop the shaped lines of text paint stopped drawing
+            // (`rinch_dom::text_residency`).
+            d.settle_text_residency();
         }
         rinch_dom::paint::set_dirty_region(None);
         if let (Some(drag), Some(_)) = (&self.active_dnd, ghost_now) {
@@ -3162,6 +3159,7 @@ impl RinchApp {
         target: Option<rinch_dom::perf::FullRepaintReason>,
     ) -> GpuFrameKind {
         use rinch_dom::perf::Counter;
+        self.note_gpu_frame();
         if !self.scene_dirty && target.is_none() {
             self.perf_add(Counter::PaintCachedFrames, 1);
             return GpuFrameKind::Unchanged;
@@ -3700,6 +3698,11 @@ impl RinchApp {
         transparent: bool,
     ) -> (&[u8], u32, u32) {
         let (w, h) = self.software_buffer_size(scale, size);
+        self.presents_gpu_frames = false;
+        // A drag that started while the GPU presented owes its ghost (#3065).
+        if let (Some(drag), Some(doc)) = (&mut self.active_dnd, &self.doc) {
+            self.scene_dirty |= drag.snapshot_software.paint_owed(doc);
+        }
 
         // Lazily create or resize the painter
         let first_frame = self.skia_painter.is_none();
@@ -3816,6 +3819,14 @@ impl RinchApp {
             // screen are this frame's pixels. No overlay is up either — an
             // overlay always damages its own rect.
 
+            // Drop the shaped lines of text this paint and the ones before it
+            // stopped drawing (`rinch_dom::text_residency`).
+            if full_reason.is_some() || !damage.is_empty() {
+                if let Some(doc) = &self.doc {
+                    doc.borrow_mut().settle_text_residency();
+                }
+            }
+
             // The device pixels past the document's edge (#2786), before the
             // overlays, which draw over them like any other pixel.
             if full_reason.is_some() || !damage.is_empty() {
@@ -3827,19 +3838,22 @@ impl RinchApp {
             }
 
             // Paint drag-and-drop snapshot overlay (if not suppressed by drop target)
-            if let (Some(drag), Some(_)) = (&self.active_dnd, ghost_now) {
+            let ghost = self.active_dnd.as_ref().and_then(|drag| {
+                let pixmap = drag.snapshot_software.painted()?;
+                ghost_now.map(|_| (drag.ghost_translate(scale), pixmap))
+            });
+            if let Some(((tx, ty), pixmap)) = ghost {
                 // Logical → device pixels, like the Vello twin above (#299):
                 // the blit lands in a physical-pixel pixmap.
-                let (tx, ty) = drag.ghost_translate(scale);
                 Self::blit_drag_overlay(
                     painter.pixels_mut(),
                     w,
                     h,
-                    &drag.snapshot_pixels,
-                    drag.snapshot_width,
-                    drag.snapshot_height,
-                    tx as i32,
-                    ty as i32,
+                    &pixmap.pixels,
+                    pixmap.width,
+                    pixmap.height,
+                    tx as i32 + pixmap.origin.0,
+                    ty as i32 + pixmap.origin.1,
                 );
             }
             // Carried into the next frame's damage so those pixels get
@@ -4005,14 +4019,12 @@ impl RinchApp {
                 return None;
             }
             let (tx, ty) = drag.ghost_translate(scale);
-            Self::ghost_overlay_rect(
-                tx as i32,
-                ty as i32,
-                drag.snapshot_width,
-                drag.snapshot_height,
-                w,
-                h,
-            )
+            // A GPU frame draws the scene and no pixmap, painted or not.
+            let pixmap = match (self.presents_gpu_frames, drag.snapshot_software.painted()) {
+                (true, _) => None,
+                (false, ghost) => Some(ghost.map_or(peniko::kurbo::Rect::ZERO, |g| g.rect())),
+            };
+            Self::ghost_overlay_rect(tx, ty, pixmap, drag.snapshot_bounds, w, h)
         });
         let inspect_now = self
             .inspect_highlight
@@ -4032,7 +4044,7 @@ impl RinchApp {
         let whole_document = self
             .doc
             .as_ref()
-            .is_some_and(|doc| doc.borrow().tree.whole_document_damaged);
+            .is_some_and(|doc| doc.borrow().tree.damage.whole_document_damaged);
         let mut damage = rinch_dom::paint::DamageRegion::new(w as f64, h as f64);
         let mut by_node = None;
         let full = if let Some(reason) = fresh {
@@ -4096,35 +4108,48 @@ impl RinchApp {
         }
     }
 
-    /// The framebuffer rect `blit_drag_overlay` touches for the same arguments,
-    /// clipped to the surface. `None` when the ghost lands entirely off-screen.
+    /// The framebuffer rect the drag ghost can touch at translate `(tx, ty)`,
+    /// clipped to the surface: `None` when it lands entirely off-screen.
     ///
-    /// Device (physical) pixels: `dx`/`dy` are the blit's destination offsets
-    /// and `src_w`/`src_h` the snapshot pixmap's size, so this is literally the
-    /// span of framebuffer the blit writes — the same space `compute_dirty_region`
-    /// returns and `clear_rect_*` takes. Deliberately derived from the blit
-    /// arguments rather than re-projected from the cursor: the ghost's position
-    /// then cannot drift from where it was actually drawn, whatever space the
-    /// shell's pointer coordinates turn out to be in (#299).
+    /// Device (physical) pixels, the space `compute_dirty_region` returns and
+    /// `clear_rect_*` takes. The rect holds what the frame's painter writes:
+    ///
+    /// - Vello appends the snapshot's scene at the fractional translate, so
+    ///   an edge at `x + 0.4` antialiases into the pixel past the box, and the
+    ///   scene holds whatever the subtree paints past its box (an outline, a
+    ///   shadow): `bounds` (`ActiveDrag::snapshot_bounds`);
+    /// - a software frame (`pixmap` is `Some`) also blits the pixmap, whose
+    ///   extent around the snapshot's origin is `pixmap`
+    ///   (`SoftwareGhost::rect`), at the translate truncated to whole pixels.
+    ///   An empty pixmap (none could be had) draws nothing: `None`. A GPU
+    ///   frame (`pixmap` is `None`) draws the scene whatever became of the
+    ///   pixmap, which it never blits (#3065).
+    ///
+    /// Both are rounded out to whole pixels. A rect cut to the truncated
+    /// translate left a column of the ghost's right edge and a row of its
+    /// bottom edge on screen at every place it moved from.
     #[cfg(software_shell)]
     fn ghost_overlay_rect(
-        dx: i32,
-        dy: i32,
-        src_w: u32,
-        src_h: u32,
+        tx: f64,
+        ty: f64,
+        pixmap: Option<peniko::kurbo::Rect>,
+        bounds: peniko::kurbo::Rect,
         dst_w: u32,
         dst_h: u32,
     ) -> Option<peniko::kurbo::Rect> {
-        let x0 = dx.max(0).min(dst_w as i32);
-        let y0 = dy.max(0).min(dst_h as i32);
-        let x1 = (dx + src_w as i32).clamp(0, dst_w as i32);
-        let y1 = (dy + src_h as i32).clamp(0, dst_h as i32);
-        if x0 >= x1 || y0 >= y1 {
+        use peniko::kurbo::{Rect, Vec2};
+        let surface = Rect::new(0.0, 0.0, dst_w as f64, dst_h as f64);
+        let scene = bounds + Vec2::new(tx, ty);
+        let drawn = match pixmap {
+            Some(pixmap) if pixmap.is_zero_area() => return None,
+            Some(pixmap) => scene.union(pixmap + Vec2::new(tx.trunc(), ty.trunc())),
+            None => scene,
+        };
+        let r = drawn.expand().intersect(surface);
+        if r.width() <= 0.0 || r.height() <= 0.0 {
             return None;
         }
-        Some(peniko::kurbo::Rect::new(
-            x0 as f64, y0 as f64, x1 as f64, y1 as f64,
-        ))
+        Some(r)
     }
 
     /// Blit premultiplied RGBA source pixels onto a destination buffer with
@@ -4317,8 +4342,8 @@ impl RinchApp {
             .as_ref()
             .map(|doc| {
                 let d = doc.borrow();
-                !d.tree.dirty_nodes.is_empty()
-                    || d.tree.styles_dirty
+                !d.tree.invalidation.dirty_nodes.is_empty()
+                    || d.tree.invalidation.styles_dirty
                     || Self::has_owed_scroll(&d)
                     || d.tree.has_deferred_minify()
             })
@@ -4340,8 +4365,8 @@ impl RinchApp {
     /// queues whether or not a request found a scroll container, so a request
     /// that moves nothing does not keep a loop spinning.
     fn has_owed_scroll(d: &RinchDocument) -> bool {
-        !d.tree.scroll_into_view_requests.is_empty()
-            || !d.tree.scroll_to_fraction_requests.is_empty()
+        !d.tree.scroll.scroll_into_view_requests.is_empty()
+            || !d.tree.scroll.scroll_to_fraction_requests.is_empty()
     }
 
     /// Whether an editor in this document is owed an overlay pass
@@ -4377,9 +4402,9 @@ impl RinchApp {
             .as_ref()
             .map(|doc| {
                 let d = doc.borrow();
-                !d.tree.dirty_nodes.is_empty()
-                    || d.tree.styles_dirty
-                    || d.tree.layout_dirty
+                !d.tree.invalidation.dirty_nodes.is_empty()
+                    || d.tree.invalidation.styles_dirty
+                    || d.tree.invalidation.layout_dirty
                     || Self::has_owed_scroll(&d)
                     || d.tree.has_deferred_minify()
             })
@@ -4745,9 +4770,14 @@ impl RinchApp {
     /// measured for the deletes; Blink's selection modifier moves by line
     /// there): a word delete deletes to the value's start or end and a word
     /// move goes there, so neither reveals where the spaces are.
-    fn handle_text_key(&mut self, key: KeyCode, modifiers: Modifiers) {
+    ///
+    /// Answers whether the key was used (`RinchApp::key_down_unused`, #3062):
+    /// it extended the read-only selection, or a text field holds the keyboard
+    /// and the keymap gives the key a caret or delete action there. With no
+    /// field and no selection to extend, nothing below acts.
+    fn handle_text_key(&mut self, key: KeyCode, modifiers: Modifiers) -> bool {
         let Some(action) = text_key_action(self.text_keymap, key, modifiers) else {
-            return;
+            return false;
         };
         // With no field holding the keyboard, a Shift chord extends the
         // read-only selection (#2953).
@@ -4761,7 +4791,10 @@ impl RinchApp {
             && self.live_focused_input_handler().is_none()
             && self.extend_text_selection_by_key(motion)
         {
-            return;
+            return true;
+        }
+        if self.live_focused_input_handler().is_none() {
+            return false;
         }
         let password = self.focused_input_is_password();
         match action {
@@ -4788,8 +4821,9 @@ impl RinchApp {
                     (true, true) => EditCommand::DeleteToLineEnd,
                 })
             }
-            TextKeyAction::Inert | TextKeyAction::ScrollPage { .. } => {}
+            TextKeyAction::Inert | TextKeyAction::ScrollPage { .. } => return false,
         }
+        true
     }
     /// Whether the focused text field is an `<input type="password">`.
     fn focused_input_is_password(&self) -> bool {
@@ -4800,7 +4834,7 @@ impl RinchApp {
         let d = doc.borrow();
         d.tree.get(node_id).is_some_and(|n| {
             n.tag() == Some("input")
-                && n.attributes
+                && n.attributes()
                     .get("type")
                     .is_some_and(|t| t.eq_ignore_ascii_case("password"))
         })
@@ -4838,13 +4872,18 @@ impl RinchApp {
     ///
     /// `shift` is what separates a `<textarea>`'s two meanings for the key —
     /// see the newline block below. An `<input>` ignores it.
-    fn handle_enter(&mut self, shift: bool) {
+    ///
+    /// Answers whether Enter did something (`RinchApp::key_down_unused`,
+    /// #3062): fired the field's change or submit handler, or inserted a line
+    /// break. Enter in a field that listens for neither, or with no field
+    /// focused, is unused.
+    fn handle_enter(&mut self, shift: bool) -> bool {
         // Check if a text input is focused and has onchange/onsubmit handlers.
         // Probe liveness first: with a freed id the block below still runs, the
         // node lookups match nothing, and Enter is swallowed rather than falling
         // through to the global handlers (issue #141).
         if self.live_focused_input_handler().is_none() {
-            return;
+            return false;
         }
         // Enter is a commit boundary but not an edit command, so neither of
         // `handle_input_edit_command`'s adopts has run: pull in any pending
@@ -4857,7 +4896,7 @@ impl RinchApp {
             let doc = self.doc.as_ref()?;
             let d = doc.borrow();
             d.tree.nodes.iter().find_map(|(id, node)| {
-                node.attributes
+                node.attributes()
                     .get("data-oninput")
                     .and_then(|s| s.parse::<usize>().ok())
                     .filter(|&h| Some(h) == self.focused_input_handler_id)
@@ -4889,11 +4928,13 @@ impl RinchApp {
         // submit — and only if the value changed since the gesture began. A
         // `<textarea>` is exempt: browsers never fire change on Enter there,
         // so its gesture (and baseline) runs until blur.
+        let mut used = false;
         if !is_textarea
             && self.focused_input_value != self.focused_input_baseline
             && let Some(hid) = change_handler_id
             && events::has_input_handler(events::EventHandlerId(hid))
         {
+            used = true;
             // Payload: the live `value` attribute — what the field displays and
             // what the web backend delivers — falling back to the keystroke
             // buffer. The buffer-vs-baseline gate above stays authoritative for
@@ -4954,8 +4995,11 @@ impl RinchApp {
             // carries the caret and fires `oninput` exactly as a typed
             // character does — on the web a line break *is* an input event
             // (`inputType: insertLineBreak`), not a separate kind of edit.
+            // A read-only `<textarea>` refuses the edit.
+            used |= !self.focused_input_is_readonly();
             self.handle_input_edit_command(EditCommand::InsertNewline);
         } else if let Some(handler_id) = submit_handler_id {
+            used = true;
             events::dispatch_event(events::EventHandlerId(handler_id));
 
             // After onsubmit, the handler may have changed the signal (e.g., cleared it).
@@ -4968,6 +5012,7 @@ impl RinchApp {
             // (A textarea never committed — its gesture continues.)
             self.focused_input_baseline = self.focused_input_value.clone();
         }
+        used
     }
     /// ArrowUp / ArrowDown in the focused text field (issue #307).
     ///
@@ -5003,7 +5048,7 @@ impl RinchApp {
             let node = d.tree.get(node_id);
             (
                 node.and_then(|n| n.tag()) == Some("textarea"),
-                node.and_then(|n| n.attributes.get("type"))
+                node.and_then(|n| n.attributes().get("type"))
                     .is_some_and(|t| t.eq_ignore_ascii_case("number")),
             )
         };
@@ -5495,39 +5540,31 @@ impl RinchApp {
         // first edit that changes the text writes it.
         let keeps_value = d.tree.nodes.get(node_id).is_some_and(|node| {
             (rinch_dom::form_control::is_pristine_textarea(node)
-                || node.attributes.contains_key("value"))
+                || node.attributes().contains_key("value"))
                 && rinch_dom::form_control::control_value(&d.tree.nodes, node_id).as_deref()
                     == Some(text.as_str())
         });
         if let Some(node) = d.tree.nodes.get_mut(node_id) {
             if !keeps_value {
-                node.attributes.insert("value".to_string(), text);
+                node.write_attribute("value", &text);
             }
-            node.attributes
-                .insert("data-focused".to_string(), "true".to_string());
-            node.attributes.insert(
-                "data-cursor-pos".to_string(),
-                state.selection.head.0.to_string(),
-            );
-            node.attributes.insert(
-                "data-selection-start".to_string(),
-                state.selection.anchor.0.to_string(),
+            node.write_attribute("data-focused", "true");
+            node.write_attribute("data-cursor-pos", &state.selection.head.0.to_string());
+            node.write_attribute(
+                "data-selection-start",
+                &state.selection.anchor.0.to_string(),
             );
             // The caret's side of a soft wrap (#941): written for the move
             // that set it, removed by every other sync.
             if affinity == rinch_core::dom::CaretAffinity::Upstream {
-                node.attributes.insert(
-                    rinch_dom::form_control::CARET_AFFINITY_ATTR.to_string(),
-                    "upstream".to_string(),
-                );
+                node.write_attribute(rinch_dom::form_control::CARET_AFFINITY_ATTR, "upstream");
             } else {
-                node.attributes
-                    .remove(rinch_dom::form_control::CARET_AFFINITY_ATTR);
+                node.erase_attribute(rinch_dom::form_control::CARET_AFFINITY_ATTR);
             }
             node.dirty.insert(rinch_dom::DirtyFlags::PAINT);
-            d.tree.paint_dirty_nodes.push(node_id);
+            d.tree.damage.paint_dirty_nodes.push(node_id);
         }
-        d.tree.dirty_nodes.insert(node_id);
+        d.tree.invalidation.dirty_nodes.insert(node_id);
         // A `dir=auto` field takes its direction from the value (#2272).
         if !keeps_value {
             d.note_field_value_changed(node_id);
@@ -5560,10 +5597,9 @@ impl RinchApp {
         };
         let mut d = doc.borrow_mut();
         if let Some(node) = d.tree.nodes.get_mut(node_id)
-            && !node.attributes.contains_key("value")
+            && !node.attributes().contains_key("value")
         {
-            node.attributes
-                .insert("value".to_string(), state.document.to_text());
+            node.write_attribute("value", &state.document.to_text());
             d.note_field_value_changed(node_id);
         }
     }
@@ -5580,20 +5616,17 @@ impl RinchApp {
         // a browser's `selectionStart`/`selectionEnd` do: remember it for
         // `NodeHandle::selection_range` (issue #1678). Read from the bytes the
         // last sync wrote, which are what the field showed.
-        let kept = rinch_core::dom::DomDocument::text_selection_range(
-            &*d,
-            rinch_core::dom::NodeId(node_id),
-        );
+        let kept =
+            rinch_core::dom::DomFocus::text_selection_range(&*d, rinch_core::dom::NodeId(node_id));
         if let Some(kept) = kept {
-            d.tree.text_selections.insert(node_id, kept);
+            d.tree.interaction.text_selections.insert(node_id, kept);
         }
         if let Some(node) = d.tree.nodes.get_mut(node_id) {
-            node.attributes.remove("data-focused");
-            node.attributes.remove("data-cursor-pos");
-            node.attributes.remove("data-selection-start");
-            node.attributes
-                .remove(rinch_dom::form_control::CARET_AFFINITY_ATTR);
-            node.attributes.remove("data-preedit");
+            node.erase_attribute("data-focused");
+            node.erase_attribute("data-cursor-pos");
+            node.erase_attribute("data-selection-start");
+            node.erase_attribute(rinch_dom::form_control::CARET_AFFINITY_ATTR);
+            node.erase_attribute("data-preedit");
             // A blur scrolls a single-line field back to its start (Chrome
             // 155), and the next focus starts from there (#1721).
             node.input_scroll_x.set(f32::NAN);
@@ -5607,7 +5640,11 @@ impl RinchApp {
     // ── Tab navigation ─────────────────────────────────────────────────
 
     /// Handle Tab/Shift+Tab key to navigate between focusable elements.
-    fn handle_tab(&mut self, shift: bool) {
+    ///
+    /// Answers whether Tab was used (`RinchApp::key_down_unused`, #3062): it
+    /// moved the focus, or an open `trap_focus` overlay kept it. With no trap
+    /// and nothing focusable in the document, Tab is unused.
+    fn handle_tab(&mut self, shift: bool) -> bool {
         // Find current focused element: a focused input, a generic focusable
         // node held by the arbiter, or — falling back — the DOM's focused node
         // resolved upward to its nearest focusable ancestor (a pointer click
@@ -5637,15 +5674,15 @@ impl RinchApp {
         // `tabindex="-1"` node): the arbiter's claim, else the DOM's focus.
         let probe = current.or_else(|| {
             let d = self.doc.as_ref()?.borrow();
-            d.tree.focused_node
+            d.tree.interaction.focused_node
         });
-        let root = self.tab_trap_root(current).unwrap_or(0);
-        let TabStops { stops, probe_rank } = self.collect_tab_stops_from(root, probe);
+        let trap = self.tab_trap_root(current);
+        let TabStops { stops, probe_rank } = self.collect_tab_stops_from(trap.unwrap_or(0), probe);
         // A trap with nothing focusable inside it swallows Tab rather than
         // letting it out: that is what containment means, and it is the state a
         // browser leaves an `inert`-ed page in too.
         if stops.is_empty() {
-            return;
+            return trap.is_some();
         }
         // The sequence (issue #435): positive `tabindex` ascending, then `0`,
         // ties in tree order — a stable sort of the tree-ordered stops. The
@@ -5665,7 +5702,7 @@ impl RinchApp {
             }
             let doc = self.doc.as_ref()?;
             let d = doc.borrow();
-            let mut cur = d.tree.focused_node;
+            let mut cur = d.tree.interaction.focused_node;
             while let Some(id) = cur {
                 if let Some(idx) = seq_pos(id) {
                     return Some(idx);
@@ -5712,6 +5749,7 @@ impl RinchApp {
         {
             handle.spell_user_focus();
         }
+        true
     }
 
     /// The Tab sequence over tree-ordered `stops` (issue #435): every positive
@@ -5783,7 +5821,7 @@ impl RinchApp {
     /// while a `<select>` never reaches this predicate at all — it takes
     /// `FocusTarget::Node`, never `focused_input_node_id`.
     pub(crate) fn node_is_readonly(node: &rinch_dom::Node) -> bool {
-        node.attributes.contains_key("readonly")
+        node.attributes().contains_key("readonly")
     }
 
     /// [`Self::node_is_disabled`] for the node itself, **or** an enclosing
@@ -5813,9 +5851,9 @@ impl RinchApp {
     /// it: `" 3"`, `"2.5"` and `"3abc"` are 3, 2 and 3, and a value past `i32`
     /// is not a `tabindex` at all. `i32::from_str` rejected the first three.
     pub(crate) fn node_tabindex(node: &rinch_dom::Node) -> Option<i32> {
-        node.attributes
+        node.attributes()
             .get("tabindex")
-            .and_then(|v| rinch_core::dom::parse_html_integer(v))
+            .and_then(rinch_core::dom::parse_html_integer)
     }
 
     /// The `tabindex` a node **behaves as** — explicit, or implied by its tag
@@ -5853,7 +5891,7 @@ impl RinchApp {
             // A link is focusable because it navigates; one with no href does
             // not, and a browser does not focus it either.
             Some("a") => node
-                .attributes
+                .attributes()
                 .get("href")
                 .is_some_and(|h| !h.trim().is_empty()),
             _ => false,
@@ -5884,7 +5922,7 @@ impl RinchApp {
     /// to the label's `data-rid`, which is the pattern working as designed.
     pub(crate) fn node_takes_text_focus(node: &rinch_dom::Node) -> bool {
         node.tag() != Some("select")
-            && (node.attributes.contains_key("data-oninput") || Self::node_is_text_entry(node))
+            && (node.attributes().contains_key("data-oninput") || Self::node_is_text_entry(node))
     }
 
     /// Whether `node` is a text control by its element alone: a `<textarea>`,
@@ -5896,9 +5934,9 @@ impl RinchApp {
         match node.tag() {
             Some("textarea") => true,
             Some("input") => node
-                .attributes
+                .attributes()
                 .get("type")
-                .is_none_or(|ty| crate::menu::input_type_takes_text(ty)),
+                .is_none_or(crate::menu::input_type_takes_text),
             _ => false,
         }
     }
@@ -5909,7 +5947,7 @@ impl RinchApp {
     /// issue #2585), and `None` when the node is no text field or its
     /// `data-oninput` is malformed — which takes no input claim, as before.
     pub(crate) fn text_field_handler(node: &rinch_dom::Node) -> Option<Option<usize>> {
-        match node.attributes.get("data-oninput") {
+        match node.attributes().get("data-oninput") {
             Some(s) => s.parse::<usize>().ok().map(Some),
             None => Self::node_is_text_entry(node).then_some(None),
         }
@@ -5964,7 +6002,7 @@ impl RinchApp {
             // any `data-oninput` node) on the click path, and a `<select>` is
             // claimed by its popup. Taking `FocusTarget::Node` first would
             // announce a gain-then-loss on it (issue #314).
-            if node.attributes.contains_key("data-oninput")
+            if node.attributes().contains_key("data-oninput")
                 || matches!(node.tag(), Some("input" | "textarea" | "select"))
             {
                 return PressFocus::Release;
@@ -6005,9 +6043,9 @@ impl RinchApp {
     /// (issue #612). The rule is [`rinch_core::dom::data_attr_is_on`], shared
     /// with `data-disabled`'s reader.
     pub(crate) fn node_is_nofocus(node: &rinch_dom::Node) -> bool {
-        node.attributes
+        node.attributes()
             .get("data-nofocus")
-            .is_some_and(|v| rinch_core::dom::data_attr_is_on(v))
+            .is_some_and(rinch_core::dom::data_attr_is_on)
     }
 
     /// Whether a node declares itself a **focus trap** (`data-trap-focus`,
@@ -6027,9 +6065,9 @@ impl RinchApp {
     /// but only by the escape; the removal is the guarantee, and the escape is
     /// the backstop.
     pub(crate) fn node_traps_focus(node: &rinch_dom::Node) -> bool {
-        node.attributes
+        node.attributes()
             .get("data-trap-focus")
-            .is_some_and(|v| rinch_core::dom::data_attr_is_on(v))
+            .is_some_and(rinch_core::dom::data_attr_is_on)
     }
 
     /// Whether a node has a box the user could reach — a non-zero layout (or,
@@ -6099,7 +6137,7 @@ impl RinchApp {
         // 1. Ancestor-or-self of whatever holds focus. The DOM's own focused
         //    node is the fallback for a claim the arbiter does not model as a
         //    node id (a `Select` popup, the editor).
-        let mut cur = current.or(d.tree.focused_node);
+        let mut cur = current.or(d.tree.interaction.focused_node);
         while let Some(id) = cur {
             let Some(node) = d.tree.get(id) else { break };
             if Self::node_traps_focus(node) && Self::node_is_visible(node) {
@@ -6227,7 +6265,7 @@ impl RinchApp {
                 // Focusable: an effective `tabindex >= 0` — explicit, or
                 // implied by the tag (issue #252) — or a custom control that
                 // takes text input without one.
-                let has_oninput = node.attributes.contains_key("data-oninput");
+                let has_oninput = node.attributes().contains_key("data-oninput");
                 let tabindex = Self::effective_tabindex(node).filter(|&v| v >= 0);
 
                 if has_oninput || tabindex.is_some() {
@@ -6404,7 +6442,7 @@ impl RinchApp {
     /// branch at all, so stashing for one would sit forever, unconsumed — a
     /// silent, unbounded leak. A browser's own `setSelectionRange` throws
     /// `InvalidStateError` on such a control; dropping the request is rinch's
-    /// equivalent (see `DomDocument::set_selection_range`'s doc comment).
+    /// equivalent (see `DomFocus::set_selection_range`'s doc comment).
     pub(crate) fn apply_or_stash_text_selection(
         &mut self,
         node_id: u64,
@@ -6438,6 +6476,7 @@ impl RinchApp {
             if let Some(doc) = &self.doc {
                 doc.borrow_mut()
                     .tree
+                    .interaction
                     .text_selections
                     .insert(node_id, (start, end, direction));
             }
@@ -6446,7 +6485,7 @@ impl RinchApp {
     }
 
     /// Drop any `pending_text_selection` entry whose node is no longer
-    /// **connected** to the document (`DomDocument::is_connected`) — review
+    /// **connected** to the document (`DomTree::is_connected`) — review
     /// of #1325, finding 3 — so a node that is stashed and then removed
     /// before ever being focused does not hold its entry forever. Checked by
     /// connectivity rather than slab presence: `remove()`/`discard()` are
@@ -6473,13 +6512,13 @@ impl RinchApp {
         };
         let d = doc.borrow();
         self.pending_text_selection.retain(|&node_id, _| {
-            rinch_core::dom::DomDocument::is_connected(&*d, rinch_core::dom::NodeId(node_id))
+            rinch_core::dom::DomTree::is_connected(&*d, rinch_core::dom::NodeId(node_id))
         });
     }
 
     /// Give the keyboard back now that the overlay rooted at `root` has closed,
     /// or let it go (issue #695) — the apply-time half of
-    /// [`DomDocument::restore_focus`],
+    /// [`DomFocus::restore_focus`](rinch_core::dom::DomFocus::restore_focus),
     /// where the boxes are current.
     ///
     /// Three rules, in order, none of which the component that posted this could
@@ -6550,7 +6589,7 @@ impl RinchApp {
             FocusTarget::Editor(id) => Some(id),
             _ => None,
         };
-        from_arbiter.or_else(|| self.doc.as_ref()?.borrow().tree.focused_node)
+        from_arbiter.or_else(|| self.doc.as_ref()?.borrow().tree.interaction.focused_node)
     }
 
     /// Whether `node` is `root` or sits under it.
@@ -6587,7 +6626,7 @@ impl RinchApp {
         let Some(node) = d.tree.get(node_id) else {
             return false;
         };
-        if !rinch_core::dom::DomDocument::is_connected(&*d, rinch_core::dom::NodeId(node_id)) {
+        if !rinch_core::dom::DomTree::is_connected(&*d, rinch_core::dom::NodeId(node_id)) {
             return false;
         }
         if !Self::node_is_visible(node) || Self::node_is_disabled_in_tree(&d.tree, node_id) {
@@ -6598,7 +6637,7 @@ impl RinchApp {
             return true;
         }
         Self::effective_tabindex(node).is_some()
-            || (Self::node_takes_text_focus(node) && node.attributes.contains_key("data-oninput"))
+            || (Self::node_takes_text_focus(node) && node.attributes().contains_key("data-oninput"))
     }
 
     /// Release the keyboard from `node_id`, if it still holds it — an
@@ -6624,7 +6663,7 @@ impl RinchApp {
         }
         if let Some(doc) = &self.doc {
             let mut d = doc.borrow_mut();
-            if d.tree.focused_node == Some(node_id) {
+            if d.tree.interaction.focused_node == Some(node_id) {
                 d.set_focus_visible(node_id, false);
                 d.update_focus(None);
             }
@@ -6655,7 +6694,7 @@ impl RinchApp {
             let autofocus = candidates.iter().copied().find(|&id| {
                 d.tree
                     .get(id)
-                    .is_some_and(|n| n.attributes.contains_key("autofocus"))
+                    .is_some_and(|n| n.attributes().contains_key("autofocus"))
             });
             match (autofocus, policy) {
                 (Some(id), _) => Some(id),
@@ -6777,11 +6816,11 @@ impl RinchApp {
             let Some(node) = d.tree.get(nid) else { break };
             if link.is_none()
                 && node.tag() == Some("a")
-                && let Some(href) = node.attributes.get("href")
+                && let Some(href) = node.attributes().get("href")
             {
-                link = Some(href.clone());
+                link = Some(href.to_owned());
             }
-            if let Some(rid_str) = node.attributes.get("data-rid")
+            if let Some(rid_str) = node.attributes().get("data-rid")
                 && let Ok(handler_id) = rid_str.parse::<usize>()
                 && events::has_click_handler(events::EventHandlerId(handler_id))
             {
@@ -6874,7 +6913,7 @@ impl RinchApp {
         false
     }
 
-    /// This app's document identity (see `DomDocument::doc_key`), or 0 before
+    /// This app's document identity (see `DomTree::doc_key`), or 0 before
     /// mount. Used to scope thread-local registries (bounds signals, pending
     /// focus requests) to this document (issue #134).
     pub(crate) fn doc_key(&self) -> u64 {
@@ -7023,10 +7062,8 @@ impl RinchApp {
         // a range set on it before focus, the one it had when it last lost
         // the keyboard, the end after a `value` write, else the start — as a
         // browser's `focus()` keeps the control's own selection.
-        let kept_selection = rinch_core::dom::DomDocument::text_selection_range(
-            &*d,
-            rinch_core::dom::NodeId(node_id),
-        );
+        let kept_selection =
+            rinch_core::dom::DomFocus::text_selection_range(&*d, rinch_core::dom::NodeId(node_id));
         drop(d);
 
         // Take input focus through the arbiter (tears down a prior surface / CE /
@@ -7291,7 +7328,7 @@ impl RinchApp {
         let doc = self.doc.as_ref()?;
         let d = doc.borrow();
         for (node_id, node) in &d.tree.nodes {
-            if node.attributes.get("data-viewport").map(|v| v.as_str()) == Some(name) {
+            if node.attributes().get("data-viewport") == Some(name) {
                 // Compute absolute position by walking up the parent chain.
                 // Also detect orphaned subtrees: if the walk reaches a node with
                 // parent=None that isn't the root, this node was removed from the
@@ -7383,7 +7420,7 @@ impl RinchApp {
         tree.nodes
             .iter()
             .find(|(node_id, node)| {
-                node.attributes.get("data-viewport").map(String::as_str) == Some(name) && {
+                node.attributes().get("data-viewport") == Some(name) && {
                     let mut id = *node_id;
                     while let Some(parent) = tree.get(id).and_then(|n| n.parent) {
                         id = parent;
@@ -7710,7 +7747,7 @@ impl RinchApp {
             tree.nodes
                 .iter()
                 .filter_map(|(node_id, node)| {
-                    if !matches(node.attributes.get(attr)?.as_str(), node) {
+                    if !matches(node.attributes().get(attr)?, node) {
                         return None;
                     }
                     let mut connected = false;
@@ -7728,7 +7765,7 @@ impl RinchApp {
                 .collect()
         };
         let marked = !dirty.is_empty();
-        d.tree.paint_dirty_nodes.extend(dirty);
+        d.tree.damage.paint_dirty_nodes.extend(dirty);
         marked
     }
 
@@ -7751,7 +7788,7 @@ impl RinchApp {
             if node.parent.is_none() {
                 continue;
             }
-            if node.attributes.get("data-viewport").map(|v| v.as_str()) != Some(name) {
+            if node.attributes().get("data-viewport") != Some(name) {
                 continue;
             }
 
@@ -7841,7 +7878,7 @@ impl RinchApp {
             if node.parent.is_none() {
                 continue;
             }
-            if let Some(id_str) = node.attributes.get("data-render-surface") {
+            if let Some(id_str) = node.attributes().get("data-render-surface") {
                 // Only a surface in the document has a box: one inside a
                 // detached subtree keeps a parent but is shown nowhere (#1768).
                 if !connected(&d.tree, node_id) {
@@ -7935,12 +7972,7 @@ impl RinchApp {
             if node.parent.is_none() {
                 continue;
             }
-            if node
-                .attributes
-                .get("data-render-surface")
-                .map(|v| v.as_str())
-                == Some(&id_str)
-            {
+            if node.attributes().get("data-render-surface") == Some(&id_str) {
                 return Some(painted_element_box(&d.tree, node_id));
             }
         }
@@ -7957,7 +7989,7 @@ impl RinchApp {
             let mut d = doc.borrow_mut();
             // Find the node ID first (immutable scan)
             let target_id = d.tree.nodes.iter().find_map(|(id, node)| {
-                node.attributes
+                node.attributes()
                     .get("data-oninput")
                     .and_then(|s| s.parse::<usize>().ok())
                     .filter(|&h| h == handler_id)
@@ -7966,12 +7998,11 @@ impl RinchApp {
             // Then mutate with the known ID
             if let Some(node_id) = target_id {
                 if let Some(node) = d.tree.nodes.get_mut(node_id) {
-                    node.attributes
-                        .insert("value".to_string(), value.to_string());
+                    node.write_attribute("value", value);
                     node.dirty.insert(rinch_dom::DirtyFlags::PAINT);
                 }
-                d.tree.paint_dirty_nodes.push(node_id);
-                d.tree.dirty_nodes.insert(node_id);
+                d.tree.damage.paint_dirty_nodes.push(node_id);
+                d.tree.invalidation.dirty_nodes.insert(node_id);
                 d.note_field_value_changed(node_id);
             }
         }
@@ -8009,7 +8040,7 @@ fn replace_keeping_offsets(state: &mut EditableState<StringDocument>, new: &str)
 }
 
 /// Convert a **UTF-16 code-unit** offset into `text` to a byte offset —
-/// [`DomDocument::set_selection_range`]'s
+/// [`DomFocus::set_selection_range`](rinch_core::dom::DomFocus::set_selection_range)'s
 /// unit, matching the DOM's own `setSelectionRange` (issue #552). `units`
 /// past the text's end clamps to `text.len()`, as `byte_at` in
 /// [`replace_keeping_offsets`] does for the same reason.
@@ -8556,40 +8587,124 @@ mod scrollbar_drag_pixel_tests {
 /// frame that stops drawing the ghost therefore has to be told, by hand, to
 /// clear where it used to be.
 ///
-/// Gated on `software_shell`, so these run under CI's `cargo test -p rinch
-/// --features embed,theme,clipboard` step — NOT under `cargo test --workspace`,
-/// which unifies `rinch/gpu` on from the GPU examples and turns the cfg off.
+/// Gated on `software_shell`, which every `windowing` build sets, with the GPU
+/// renderer or without it (`build.rs`), so these run under `cargo test
+/// --workspace` and in CI's software-only `feature-gated` lines alike.
 #[cfg(all(test, software_shell))]
 mod drag_ghost_dirty_region_tests {
     use super::*;
     use peniko::kurbo::Rect;
 
-    /// Every number here is a device (physical) pixel: the arguments are the
-    /// blit's own destination offsets and pixmap size, so the rect is the span
-    /// of framebuffer that was written, not a re-projection of the cursor.
+    /// The box of a `w` x `h` snapshot, as `paint_subtree_bounds` gives one
+    /// that paints nothing past its box.
+    fn boxed(w: u32, h: u32) -> Rect {
+        Rect::new(0.0, 0.0, w as f64, h as f64)
+    }
+
+    /// Every number here is a device (physical) pixel: the translate is the
+    /// blit's and the scene's, the pixmap's extent the blit's.
     #[test]
-    fn the_rect_is_the_span_the_blit_wrote() {
-        let r = RinchApp::ghost_overlay_rect(297, 501, 239, 40, 900, 700).unwrap();
+    fn the_rect_is_the_span_the_ghost_covers() {
+        let r = RinchApp::ghost_overlay_rect(
+            297.0,
+            501.0,
+            Some(boxed(239, 40)),
+            boxed(239, 40),
+            900,
+            700,
+        )
+        .unwrap();
         assert_eq!(r, Rect::new(297.0, 501.0, 536.0, 541.0));
+    }
+
+    /// Vello draws the ghost at the fractional translate: its right and
+    /// bottom edges antialias into the pixels past the truncated span, and a
+    /// rect cut there left a line of each edge behind at every place the
+    /// ghost moved from.
+    #[test]
+    fn a_fractional_translate_takes_the_pixels_its_edges_reach() {
+        let r = RinchApp::ghost_overlay_rect(
+            297.4,
+            501.6,
+            Some(boxed(239, 40)),
+            boxed(239, 40),
+            900,
+            700,
+        )
+        .unwrap();
+        assert_eq!(r, Rect::new(297.0, 501.0, 537.0, 542.0));
+    }
+
+    /// What the subtree paints past its box (an outline, a shadow) is the
+    /// ghost's too.
+    #[test]
+    fn what_paints_past_the_box_is_covered() {
+        let bounds = Rect::new(-3.0, -2.0, 245.0, 48.0);
+        let r = RinchApp::ghost_overlay_rect(297.0, 501.0, Some(boxed(239, 40)), bounds, 900, 700)
+            .unwrap();
+        assert_eq!(r, Rect::new(294.0, 499.0, 542.0, 549.0));
+    }
+
+    /// The software pixmap holds what paints past the box as well, so its
+    /// blit starts left of and above the truncated translate (#3065).
+    #[test]
+    fn a_pixmap_reaching_past_the_box_is_covered_from_its_origin() {
+        let (pixmap, bounds) = (
+            Rect::new(-60.0, -30.0, 180.0, 90.0),
+            Rect::new(-59.5, -29.5, 179.5, 89.5),
+        );
+        let r = RinchApp::ghost_overlay_rect(297.7, 501.0, Some(pixmap), bounds, 900, 700).unwrap();
+        assert_eq!(r, Rect::new(237.0, 471.0, 478.0, 591.0));
+    }
+
+    /// A ghost whose reach is off the surface damages nothing, however far
+    /// its subtree paints past its box (#3065: one that could not be
+    /// bounded damaged the whole surface on every frame, off-screen too).
+    #[test]
+    fn a_reach_entirely_off_screen_contributes_nothing() {
+        let bounds = Rect::new(-40.0, -40.0, 400.0, 300.0);
+        assert!(
+            RinchApp::ghost_overlay_rect(-900.0, 10.0, Some(boxed(239, 40)), bounds, 900, 700)
+                .is_none()
+        );
     }
 
     #[test]
     fn a_ghost_hanging_off_the_top_left_is_clipped_to_the_surface() {
-        let r = RinchApp::ghost_overlay_rect(-30, -12, 239, 40, 900, 700).unwrap();
+        let r = RinchApp::ghost_overlay_rect(
+            -30.0,
+            -12.0,
+            Some(boxed(239, 40)),
+            boxed(239, 40),
+            900,
+            700,
+        )
+        .unwrap();
         assert_eq!(r, Rect::new(0.0, 0.0, 209.0, 28.0));
     }
 
     #[test]
     fn a_ghost_hanging_off_the_bottom_right_is_clipped_to_the_surface() {
-        let r = RinchApp::ghost_overlay_rect(800, 680, 239, 40, 900, 700).unwrap();
+        let r = RinchApp::ghost_overlay_rect(
+            800.0,
+            680.0,
+            Some(boxed(239, 40)),
+            boxed(239, 40),
+            900,
+            700,
+        )
+        .unwrap();
         assert_eq!(r, Rect::new(800.0, 680.0, 900.0, 700.0));
     }
 
     #[test]
     fn a_ghost_entirely_off_screen_contributes_nothing() {
-        assert!(RinchApp::ghost_overlay_rect(-400, 10, 239, 40, 900, 700).is_none());
-        assert!(RinchApp::ghost_overlay_rect(10, 900, 239, 40, 900, 700).is_none());
-        assert!(RinchApp::ghost_overlay_rect(10, 10, 0, 40, 900, 700).is_none());
+        let off = |tx, ty, w, h| {
+            RinchApp::ghost_overlay_rect(tx, ty, Some(boxed(w, h)), boxed(w, h), 900, 700)
+        };
+        assert!(off(-400.0, 10.0, 239, 40).is_none());
+        assert!(off(10.0, 900.0, 239, 40).is_none());
+        assert!(off(10.0, 10.0, 0, 40).is_none());
     }
 
     /// At scale 2 the snapshot pixmap and the blit offsets are already doubled,
@@ -8598,7 +8713,15 @@ mod drag_ghost_dirty_region_tests {
     /// in logical pixels would truncate it here and leave half the ghost behind.
     #[test]
     fn the_rect_is_device_pixels_not_logical() {
-        let r = RinchApp::ghost_overlay_rect(1000, 800, 478, 80, 1800, 1400).unwrap();
+        let r = RinchApp::ghost_overlay_rect(
+            1000.0,
+            800.0,
+            Some(boxed(478, 80)),
+            boxed(478, 80),
+            1800,
+            1400,
+        )
+        .unwrap();
         assert_eq!(r, Rect::new(1000.0, 800.0, 1478.0, 880.0));
     }
 
@@ -8709,7 +8832,7 @@ mod video_inline_dirty_region_tests {
     fn dirty_the_label(app: &mut RinchApp, label: u64) {
         let doc = app.doc.as_ref().expect("document");
         let mut d = doc.borrow_mut();
-        d.tree.paint_dirty_nodes.push(label);
+        d.tree.damage.paint_dirty_nodes.push(label);
     }
 
     /// Baseline: the frame reaches the pixel buffer through `build_pixels` at
@@ -8776,7 +8899,7 @@ mod video_inline_dirty_region_tests {
         let (mut app, label) = mount();
         {
             let doc = app.doc.as_ref().expect("document");
-            doc.borrow_mut().tree.paint_dirty_nodes.clear();
+            doc.borrow_mut().tree.damage.paint_dirty_nodes.clear();
         }
 
         app.mark_viewport_nodes_paint_dirty(&["nobody"]);
@@ -8786,6 +8909,7 @@ mod video_inline_dirty_region_tests {
                 .unwrap()
                 .borrow()
                 .tree
+                .damage
                 .paint_dirty_nodes
                 .is_empty(),
             "a name no viewport carries marks nothing"
@@ -8794,12 +8918,12 @@ mod video_inline_dirty_region_tests {
         app.mark_viewport_nodes_paint_dirty(&["v"]);
         let d = app.doc.as_ref().unwrap().borrow();
         assert_eq!(
-            d.tree.paint_dirty_nodes.len(),
+            d.tree.damage.paint_dirty_nodes.len(),
             1,
             "exactly the one viewport node named"
         );
         assert_ne!(
-            d.tree.paint_dirty_nodes[0], label,
+            d.tree.damage.paint_dirty_nodes[0], label,
             "and it is not the label"
         );
         let region = rinch_dom::paint::compute_dirty_region(&d.tree, 1.0, 800.0, 600.0)
@@ -8854,7 +8978,7 @@ mod viewport_relayout_tests {
         let doc = app.doc.as_ref().expect("document");
         let mut d = doc.borrow_mut();
         let body = d.tree.body_id;
-        d.tree.dirty_nodes.insert(body);
+        d.tree.invalidation.dirty_nodes.insert(body);
     }
 
     /// #246 review finding: the shell mounted at the logical viewport, but every
@@ -9092,27 +9216,28 @@ mod layout_notification_tests {
         app.mount_component(800.0, 600.0);
         let (container, content) = nodes.borrow().clone().expect("nodes captured at mount");
 
-        // Scroll to max (500 content - 100 visible = 400) — a valid offset,
-        // so no clamp event fires.
+        // Scroll to max (500 content - 100 visible = 400): the write's own
+        // event fires once, and a valid offset adds no clamp event.
         if let Some(doc) = &app.doc {
             doc.borrow_mut().set_scroll_top(container.node_id(), 400.0);
         }
         app.resolve_and_repaint(800.0, 600.0);
-        assert!(
-            fired.borrow().is_empty(),
-            "no clamp event while the offset is valid"
+        assert_eq!(
+            *fired.borrow(),
+            vec![400.0],
+            "the write's event, and no clamp event while the offset is valid"
         );
 
         // Shrink the content: layout clamps 400 → 150 and must notify once.
         content.set_attribute("style", "height: 250px");
         app.resolve_and_repaint(800.0, 600.0);
-        assert_eq!(*fired.borrow(), vec![150.0]);
+        assert_eq!(*fired.borrow(), vec![400.0, 150.0]);
 
         // Settled — a further frame must not re-fire.
         app.resolve_and_repaint(800.0, 600.0);
         assert_eq!(
             fired.borrow().len(),
-            1,
+            2,
             "clamp event must fire exactly once"
         );
     }
@@ -10012,7 +10137,11 @@ mod popup_backdrop_hit_tests {
         d.tree
             .nodes
             .iter()
-            .find(|(_, n)| n.attributes.get("class").is_some_and(|c| c.contains(class)))
+            .find(|(_, n)| {
+                n.attributes()
+                    .get("class")
+                    .is_some_and(|c| c.contains(class))
+            })
             .map(|(id, _)| id)
             .unwrap_or_else(|| panic!("no node carries the class {class}"))
     }
@@ -10355,7 +10484,7 @@ mod popup_backdrop_hit_tests {
         let d = doc.borrow();
         d.tree
             .get(trigger)
-            .and_then(|n| n.attributes.get("aria-expanded"))
+            .and_then(|n| n.attributes().get("aria-expanded"))
             .map(|v| v == "true")
             .expect("the trigger carries aria-expanded")
     }
@@ -10496,6 +10625,7 @@ mod pointer_cancel_tests {
                 .unwrap()
                 .borrow()
                 .tree
+                .interaction
                 .active_node
                 .is_none(),
             ":active must not stick to an element that is no longer pressed"
@@ -10835,7 +10965,7 @@ mod wheel_scroll_dispatch_tests {
             let d = app.doc.as_ref().unwrap().borrow();
             let kids = &d.tree.get(list).unwrap().children;
             assert_eq!(
-                d.tree.get(kids[1]).unwrap().attributes["class"],
+                &d.tree.get(kids[1]).unwrap().attributes()["class"],
                 "rinch-vlist__window"
             );
             kids[1]
@@ -10845,7 +10975,7 @@ mod wheel_scroll_dispatch_tests {
             let d = app.doc.as_ref().unwrap().borrow();
             let kids = &d.tree.get(win).unwrap().children;
             assert!(!kids.is_empty(), "the window renders rows");
-            d.tree.get(kids[0]).unwrap().attributes["data-row"]
+            d.tree.get(kids[0]).unwrap().attributes()["data-row"]
                 .parse()
                 .unwrap()
         };
@@ -11153,13 +11283,13 @@ mod horizontal_scrollbar_tests {
         app.resolve_and_repaint(800.0, 600.0);
         {
             let mut d = app.doc.as_ref().unwrap().borrow_mut();
-            d.tree.paint_dirty_nodes.clear();
+            d.tree.damage.paint_dirty_nodes.clear();
         }
         drag_to(&mut app, (x + 2.0 + (w - 4.0) / 2.0, y + h - 2.0));
 
         let d = app.doc.as_ref().unwrap().borrow();
         assert!(
-            d.tree.paint_dirty_nodes.contains(&id),
+            d.tree.damage.paint_dirty_nodes.contains(&id),
             "the scroll container is paint-dirty after the thumb moved"
         );
         let region = rinch_dom::paint::compute_dirty_region(&d.tree, 1.0, 800.0, 600.0)
@@ -11501,7 +11631,7 @@ mod android_frame_clock_tests {
             .find(|&id| {
                 d.tree
                     .get(id)
-                    .and_then(|n| n.attributes.get("class"))
+                    .and_then(|n| n.attributes().get("class"))
                     .is_some_and(|c| c.split_whitespace().any(|c| c == class))
             })
             .unwrap_or_else(|| panic!("no node with class {class:?}"))
@@ -11912,6 +12042,7 @@ mod android_frame_clock_tests {
         let doc = app.doc.as_ref().expect("document");
         let d = doc.borrow();
         d.tree
+            .animations
             .active_animations
             .values()
             .flatten()
@@ -12224,7 +12355,7 @@ mod pending_image_tests {
         // left behind: what the decode adds has to stand on its own.
         {
             let doc = app.doc.as_ref().expect("mounted");
-            doc.borrow_mut().tree.paint_dirty_nodes.clear();
+            doc.borrow_mut().tree.damage.paint_dirty_nodes.clear();
         }
 
         {
@@ -12253,7 +12384,7 @@ mod pending_image_tests {
         let doc = app.doc.as_ref().expect("mounted");
         let d = doc.borrow();
         assert!(
-            d.tree.paint_dirty_nodes.contains(&bg_id),
+            d.tree.damage.paint_dirty_nodes.contains(&bg_id),
             "the background's own node must be in the region the next paint \
              clears, or the dirty-region path repaints around it"
         );
@@ -13317,7 +13448,7 @@ mod scroll_into_view_tests {
             // The real caller (`set_focus_target`) dirties the DOM on the same
             // pass; `resolve_and_repaint` short-circuits on a clean tree and
             // would never reach `apply_scroll_into_view`.
-            d.tree.dirty_nodes.insert(target_id);
+            d.tree.invalidation.dirty_nodes.insert(target_id);
         }
         app.resolve_and_repaint(800.0, 600.0);
 
@@ -13543,7 +13674,7 @@ mod scroll_into_view_tests {
             let doc = app.doc.as_ref().unwrap();
             let mut d = doc.borrow_mut();
             d.tree.nodes[scroller_id].scroll_offset.1 = 0.0;
-            d.tree.dirty_nodes.insert(scroller_id);
+            d.tree.invalidation.dirty_nodes.insert(scroller_id);
         }
         frame(&mut app);
         assert_eq!(
@@ -13629,7 +13760,7 @@ mod scroll_into_view_tests {
                 d.tree
                     .nodes
                     .get(id)
-                    .is_some_and(|n| n.attributes.contains_key("data-pm-caret"))
+                    .is_some_and(|n| n.attributes().contains_key("data-pm-caret"))
             })
             .expect("a caret overlay exists");
         let painted = rinch_dom::paint::painted_border_box(&d.tree, caret, 1.0);
@@ -13746,7 +13877,11 @@ mod click_viewport_tests {
         // short-circuits on a clean document).
         {
             let doc = app.doc.as_ref().unwrap();
-            doc.borrow_mut().tree.dirty_nodes.insert(full_id);
+            doc.borrow_mut()
+                .tree
+                .invalidation
+                .dirty_nodes
+                .insert(full_id);
         }
         app.handle_event(
             PlatformEvent::UserEvent(UserEvent::ReRender),
@@ -13795,6 +13930,8 @@ mod grapheme_hit_1684_tests;
 mod pointer_lock_2092_tests;
 #[cfg(test)]
 mod review_1687_tests;
+#[cfg(test)]
+mod scroll_into_view_event_tests;
 #[cfg(test)]
 mod scroll_into_view_nested_842_tests;
 #[cfg(test)]

@@ -34,6 +34,10 @@ pub mod font_defaults;
 pub mod for_loop;
 pub mod html_entities;
 pub mod image;
+/// Capturing one thread's `tracing` events in tests (`test-util`; the crate's
+/// own test targets turn it on through their self dev-dependency).
+#[cfg(feature = "test-util")]
+pub mod log_capture;
 pub mod main_thread;
 pub mod match_dom;
 pub mod popup_placement;
@@ -41,6 +45,10 @@ pub mod reactive;
 pub mod reconcile;
 pub mod show;
 pub mod task;
+/// The check a crate's one integration-test program runs on itself: every
+/// file under `tests/it/` is reached by a `mod` line (`test-util`).
+#[cfg(feature = "test-util")]
+pub mod test_program;
 pub mod timer;
 pub mod video_sink;
 pub mod virtual_list;
@@ -63,9 +71,9 @@ pub use image::{ImageLoadResult, ImageLoader};
 
 // Re-export element types for convenience
 pub use element::{
-    Callback, Children, Component, ComponentStyles, Element, ForItem, HandlerId, IntoDom,
-    IntoElement, IntoEventHandler, MenuBarContext, MenuBarLayout, MenuBarRenderer, Reactive,
-    ThemeProviderProps, ValueCallback, WindowProps,
+    BaseStyles, Callback, Children, Component, ComponentStyles, Element, ForItem, HandlerId,
+    IntoDom, IntoElement, IntoEventHandler, MenuBarContext, MenuBarLayout, MenuBarRenderer,
+    Reactive, ThemeProviderProps, ValueCallback, WindowProps,
 };
 
 // Re-export Show and For functions (fine-grained DOM-based)
@@ -91,7 +99,8 @@ pub use task::{Sleep, TaskHandle, sleep, spawn_local};
 // Re-export cross-platform timers
 pub use timer::{
     IntervalHandle, TimeoutHandle, clear_interval, clear_timeout, fire_timeout, set_interval,
-    set_timeout, set_timer_backend, set_timer_backend_with_cancel, set_yield_backend, yield_now,
+    set_timeout, set_timer_backend, set_timer_backend_with_cancel, set_yield_backend, timers_fire,
+    yield_now,
 };
 
 // Re-export reactive types for convenience
@@ -127,32 +136,33 @@ pub use events::{
     clear_selection_snapshot, clear_selection_sync_callback, click_ancestors, click_link,
     dispatch_app_key, dispatch_configuration_change, dispatch_dismiss, dispatch_event,
     dispatch_file_drop_event, dispatch_files_drop_event, dispatch_input_event,
-    dispatch_key_handler, dispatch_key_handler_chain, dispatch_keyboard_event,
-    dispatch_paste_event, dispatch_selection, dispatch_wheel_handler, dispatch_wheel_handler_chain,
-    find_click_ancestor, finish_drag, finish_drag_for_button, fire_selection_sync,
-    get_click_context, get_input_context, get_modifier_state, get_saved_selection,
-    has_files_drop_handler, has_key_handler, has_paste_interceptor, has_wheel_handler,
-    heal_missed_release, is_drag_ghost_visible, note_pointer_press, notify_element_drag_ended,
-    notify_focus_moved, notify_window_blurred, on_app_key, on_element_drag_end,
-    peek_pending_text_selection_request, pending_focus_request_needs_layout, post_focus_request,
-    post_release_request, post_text_selection_request, push_dismiss_handler,
-    push_dismiss_handler_within, push_key_handler, query_selection_ranges,
-    register_file_drop_handler, register_files_drop_handler, register_handler,
-    register_input_handler, register_key_handler, register_wheel_handler, request_focus,
-    reset_drag_ghost_visibility, restore_drag_ghost, save_selection_snapshot, set_click_ancestors,
-    set_click_context, set_click_link, set_configuration_change_handler, set_input_context,
-    set_keyboard_interceptor, set_modifier_state, set_paste_interceptor, set_selection_callback,
-    set_selection_sync_callback, suppress_drag_ghost, take_pending_focus_request,
-    take_pending_focus_steps, take_pending_text_selection_requests, update_drag,
-    update_drag_with_button, withhold_app_key_release,
+    dispatch_key_handler, dispatch_key_handler_chain, dispatch_key_interceptor,
+    dispatch_keyboard_event, dispatch_paste_event, dispatch_popup_key, dispatch_selection,
+    dispatch_wheel_handler, dispatch_wheel_handler_chain, find_click_ancestor, finish_drag,
+    finish_drag_for_button, fire_selection_sync, get_click_context, get_input_context,
+    get_modifier_state, get_saved_selection, has_files_drop_handler, has_key_handler,
+    has_paste_interceptor, has_wheel_handler, heal_missed_release, is_drag_ghost_visible,
+    note_fresh_key_press, note_pointer_press, notify_element_drag_ended, notify_focus_moved,
+    notify_window_blurred, on_app_key, on_element_drag_end, peek_pending_text_selection_request,
+    pending_focus_request_needs_layout, post_focus_request, post_release_request,
+    post_text_selection_request, push_dismiss_handler, push_dismiss_handler_within,
+    push_key_handler, query_selection_ranges, register_file_drop_handler,
+    register_files_drop_handler, register_handler, register_input_handler, register_key_handler,
+    register_wheel_handler, request_focus, reset_drag_ghost_visibility, restore_drag_ghost,
+    save_selection_snapshot, set_click_ancestors, set_click_context, set_click_link,
+    set_configuration_change_handler, set_input_context, set_keyboard_interceptor,
+    set_modifier_state, set_paste_interceptor, set_selection_callback, set_selection_sync_callback,
+    suppress_drag_ghost, take_pending_focus_request, take_pending_focus_steps,
+    take_pending_text_selection_requests, update_drag, update_drag_with_button,
 };
 
 // Re-export DOM types for fine-grained rendering
 pub use dom::{
-    Cached, DomDocument, DomUpdate, IntoNode, NodeHandle, NodeId, RenderScope, ScopeId,
-    SelectionDirection, StyleProp, UpdateBatch, clear_render_scope, has_render_scope,
-    normalize_property_name, reactive_component_dom, serialize_declarations, set_render_scope,
-    split_declarations, try_with_render_scope, with_render_scope,
+    Cached, DomContent, DomDocument, DomFocus, DomLayout, DomScroll, DomTree, DomUpdate, IntoNode,
+    NodeHandle, NodeId, RenderScope, ScopeId, SelectionDirection, StyleProp, UpdateBatch,
+    clear_render_scope, has_render_scope, normalize_property_name, reactive_component_dom,
+    serialize_declarations, set_render_scope, split_declarations, try_with_render_scope,
+    with_render_scope,
 };
 
 use std::cell::RefCell;

@@ -18,7 +18,6 @@ use super::*;
 
 use rinch_components::Badge;
 use rinch_core::Component;
-use rinch_core::dom::DomDocument;
 
 const VIEWPORT: (f32, f32) = (800.0, 600.0);
 
@@ -65,7 +64,7 @@ fn badge_id(app: &RinchApp) -> u64 {
         .nodes
         .iter()
         .filter(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|one| one == "rinch-badge"))
         })

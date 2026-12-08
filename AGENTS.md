@@ -246,12 +246,12 @@ functions `show_dom()` / `for_each_dom_typed()` / `match_dom()`).
 `reactive/scope.rs` (ownership, disposal, the dispose fixpoint) and `reactive/mod.rs`
 (the runtime, subscriber sets, flush) are the most dangerous files in the workspace: a
 bug there breaks every app. `reactive/signal.rs`, `effect.rs`, `memo.rs` sit on top.
-`dom/traits.rs` (`DomDocument`), `dom/mod.rs` (`NodeHandle`) and `dom/render_scope.rs`
+`dom/traits/` (`DomDocument` and its supertraits), `dom/mod.rs` (`NodeHandle`) and `dom/render_scope.rs`
 (`RenderScope`) are the contract between the reactive layer and every renderer, so a
 signature change there ripples into `rinch-dom`, `rinch-web`, `rinch-editor-view` and
 `rinch` at once.
 
-`dom/mock.rs` (`MockDomDocument`, behind the `test-util` feature) is how downstream
+`dom/mock/` (`MockDomDocument`, behind the `test-util` feature) is how downstream
 crates test against the seam without a renderer. Prefer it over reaching for
 `rinch-dom` in a test.
 
@@ -293,7 +293,7 @@ dependencies.
 
 Each component is self-contained and low-risk to modify individually. They implement
 `Component::render(&self, scope, children) -> NodeHandle`. Follow existing patterns —
-`badge.rs` for something simple, `tabs.rs` or `tree.rs` for something complex. `_fn`
+`badge.rs` for something simple, `tabs.rs` or `tree/` for something complex. `_fn`
 suffix props (`value_fn`, `checked_fn`) exist for surgical updates without a full
 component re-render. There are no unit tests here; verify visually through ui-zoo.
 
@@ -320,15 +320,18 @@ WASM: `cargo check --target wasm32-unknown-unknown`, or
 `cd examples/ui-zoo-web && trunk serve --release`. Android:
 `./examples/hello-android/build-apk.sh`.
 
-**The pre-commit hook is the correctness gate.** `./scripts/setup-hooks.sh` installs a
-hook that runs fmt → clippy (`-D warnings`) → the `ui-zoo-web` wasm check → the full
-workspace test suite. It mirrors CI, so a clean hook run means a clean CI run.
+**CI is the correctness gate; the pre-commit hook is a quick check.**
+`./scripts/setup-hooks.sh` installs a hook that runs fmt and `cargo check --workspace`.
+Clippy (`-D warnings`) and the tests of what changed run on every pull request into
+`develop`, and the full test suite and the `ui-zoo-web` wasm build on every push to `develop`
+(`docs/internals/ci.md`), so a clean hook run does not mean a clean CI run. Run the clippy command above before pushing.
 
-**CI jobs** (`.github/workflows/ci.yml`): `test` (workspace tests **plus** an explicit
-feature-gated set), `clippy`, `clippy-wasm` (per-crate `wasm32` lint for
-`rinch-core`, `rinch-editor-core`, `rinch-editor-collab`, `rinch-editor-view`,
-`rinch-http`, `rinch-ws`, `rinch-web`), `test-wasm` (headless Chrome, for
-`rinch-storage` and `rinch-web`), and `fmt`.
+**CI jobs**: per PR (`.github/workflows/ci.yml`), `test-changed` (the tests of the
+packages a PR changes and their dependents), `clippy`, `clippy-wasm` (per-crate `wasm32` lint
+for `rinch-core`, `rinch-editor-core`, `rinch-editor-collab`, `rinch-editor-view`,
+`rinch-http`, `rinch-ws`, `rinch-web`) and `fmt`; on landing on `develop`
+(`.github/workflows/landing.yml`), `test` (workspace tests **plus** explicit feature-gated
+sets) and `test-wasm` (headless Chrome and Firefox, for `rinch-storage` and `rinch-web`).
 
 **Live tests that need a compositor or a D-Bus bus run in an isolated session,
 always** (issue #2429): `scripts/isolated-session.sh [--kwin [KWIN_OPTION...]] --
@@ -341,7 +344,7 @@ leftovers. Never `dbus-run-session`, `dbus-launch`, a bare `kwin_wayland
 sessions started the desktop portals and the secret service with the real
 session's environment (its runtime directory, Wayland display and home); one
 of them crashed 391 times, and orphans were left running. The recipes in the code (`hide_show_geometry.rs`,
-`tray.rs`, `hotkey/backend/portal.rs`) use it.
+`tray/`, `hotkey/backend/portal.rs`) use it.
 
 **Feature-gated tests are a trap.** A test file whose `cfg` is false compiles to an
 *empty* binary that still prints `Running tests/x.rs` — only the test **count** reveals
@@ -351,10 +354,14 @@ gated test, add its feature combination to the "Run feature-gated tests" step; d
 assume the workspace run covers it. (`--all-features` is not an option — it pulls a
 transitive `ashpd` that fails to build.)
 
-**System deps (Linux):** GTK3, GLib, ATK, Cairo, Pango, gdk-pixbuf, libxdo, libmpv
-development packages. All but libmpv come with muda (`native-menus`, in `desktop`):
+**System deps (Linux):** GTK3, GLib, ATK, Cairo, Pango, gdk-pixbuf, libxdo
+development packages. They come with muda (`native-menus`, in `desktop`):
 GTK 3 brings GLib, ATK, Cairo, Pango and gdk-pixbuf with it, and muda adds libxdo. A
-`windowing` build without the native menus needs none of them (#2435).
+`windowing` build without the native menus needs none of them (#2435). The whole
+workspace also needs ALSA (`rinch-av`) and PipeWire (`rinch-screen-capture`).
+rinch-video loads libmpv at run time and needs nothing of it to build (#3116); its
+tests run with the library, and skip without it (`RINCH_REQUIRE_LIBMPV=1`, as in CI,
+makes that a failure).
 
 **No `[patch]` lines at all.** rinch depends on crates.io wgpu 30, on Vello
 0.11 from `joeleaver/vello-fork` and on winit 0.31.0-beta.4 from
@@ -385,7 +392,7 @@ it with rinch's.
    callback), cancel it on unmount or explicitly `.leak()` it.
 6. **Thread-local registries keyed by bare node id.** Node ids are per-document slab
    indices and collide across documents on one thread (two windows, two embedded
-   contexts). Always key by `DomDocument::doc_key()` too.
+   contexts). Always key by `DomTree::doc_key()` too.
 7. **`app/event_dispatch.rs` coupling.** Event handling, hit testing, focus and
    rendering interact; changes there have non-obvious reach.
 8. **Stylo complexity.** The Firefox CSS engine integration has many trait impls with

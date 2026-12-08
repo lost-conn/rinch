@@ -78,7 +78,7 @@ background covers.
 | `spellcheck` | `Option<bool>` | Spellchecking for this editor (#2862): `false` turns it off, `true` turns it on inside a subtree that turned it off, `None` (the default) inherits the nearest ancestor's `spellcheck` (on by default). See [Spellcheck](./spellcheck.md). |
 | `placeholder` | `String` | The prompt shown while the editor is empty, as `<textarea placeholder>`. Empty (the default) leaves the handle as it is. Change it live with `handle.set_placeholder(..)` — see [Placeholder](#placeholder). |
 | `markdown_shortcuts` | `Option<bool>` | `Some(true)` turns on the [markdown shortcuts](#markdown-shortcuts), which are **off** by default. `None` leaves the handle as it is. |
-| `tab_behavior` | `Option<TabBehavior>` | What Tab does — see [Tab](#tab). `None` leaves the handle as it is (`IndentInListsAndTables` for a fresh one). |
+| `tab_behavior` | `Option<TabBehavior>` | What Tab does — see [Tab](#tab). `None` leaves the handle as it is (`MoveFocus` for a fresh one, as in Chrome). |
 
 Like every rinch component, `Editor {}` also accepts the universal `style:` and
 `class:` props, applied to its host element. Its **children** are an overlay slot that
@@ -394,7 +394,25 @@ are dropped at parse time. The document can only ever hold structure the schema
 allows, and it holds all of the text: see
 [What the HTML reader keeps](#what-the-html-reader-keeps).
 
-### Your own plugins and inline decorations
+> **Compatibility: a block's last `<br>` is not a line (since #3096).** The
+> reader reads HTML as a browser draws it, and a browser draws no line for the
+> `<br>` that ends a block: `<p>a<br></p>` loads as the paragraph `a`, and
+> `<p>a<br><br></p>` as `a` and one hard break. Whitespace after that `<br>`
+> changes nothing (`<p>a<br>\n</p>` is `a` too) unless the block's
+> `white-space` keeps it. rinch writes a paragraph that ends in a hard break
+> as `<p>a<br><br></p>`, so HTML that rinch writes now reads back whole.
+> **HTML written by an earlier rinch** wrote that paragraph as `<p>a<br></p>`,
+> and now loads one hard break short: the line after it is gone. This affects
+> what is read from HTML: `load_html`, `slice_from_html`, the `content:` prop,
+> and the HTML `<table>` blocks in Markdown that rinch wrote
+> (`doc_from_markdown`). A document stored as `DocNode` (serde), collaboration
+> through yrs, and the web backend's DOM are not affected. If you keep
+> documents as HTML written by an earlier rinch and a trailing hard break
+> matters to them, convert them before the upgrade (load each with the earlier
+> version and save it as `DocNode`; the current version cannot recover the
+> lost break, because it reads that markup as a browser does).
+
+### Your own plugins and decorations
 
 `add_plugin(Rc<dyn Plugin>) -> bool` installs a plugin of your own — a
 spellchecker, a search highlighter. It rebuilds the editor's state over the
@@ -448,6 +466,66 @@ document there. The view's own pass is about linear in the decorations (a sort, 
 top-level blocks once beside the decorations sorted by position and descends
 only into a block a decoration reaches (or one that still shows a segment to
 take off), and a run whose decorations did not change is not rewritten (#848).
+
+#### Node decorations: a class on a whole block
+
+`Decoration::node(from, to, class)` adds the words of `class` to the
+host element of **one node**: the block the caret is in, a heading whose
+section is folded away, a row an app wants to mark. The document is not changed.
+
+```rust
+fn decorations(&self, state: &EditorState) -> DecorationSet {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for i in 0..state.doc.child_count() {
+        let node = state.doc.child(i);
+        let end = pos + node.node_size();
+        if self.is_marked(node) {
+            out.push(Decoration::node(Pos(pos), Pos(end), "marked"));
+        }
+        pos = end;
+    }
+    DecorationSet::new(out)
+}
+```
+
+```css
+[data-pm-editor] p.marked { background: #fff3bf; }
+[data-pm-editor] h2.folded + p { display: none; }
+```
+
+- **A class is all it carries** — no `style`, `data-*` or tag name, unlike
+  ProseMirror's node decoration. Style the node through the class in your
+  stylesheet. An attribute that belongs to the content is set on the node.
+- **`class` is a class list**: one word or several separated by spaces
+  (`"marked folded"`). `Decoration::inline` takes `Attrs`, whose `class` its
+  view reads; `Decoration::node` takes the class string itself, so there is no
+  other attribute to pass that would be silently ignored.
+- **Matching.** The `Node` variant is `#[non_exhaustive]`: outside
+  `rinch-editor-core` a pattern on it needs `..`
+  (`Decoration::Node { from, to, class, .. }`), beside the `_` arm the enum
+  needs.
+- **Naming the node.** `from` is the position immediately before the node and
+  `to` the position immediately after it (`from + node.node_size()`), as in
+  ProseMirror. A range that does not span exactly one node draws nothing; it is
+  not moved to the nearest one. A plugin that caches positions maps `from` with
+  `Pos(tr.mapping().map(from.0, 1))` and `to` with
+  `Pos(tr.mapping().map(to.0, -1))`.
+- **Which nodes.** Every node but the document and a text run: textblocks,
+  containers (lists, items, quotes, tables, rows, cells), block and inline
+  leaves (a rule, an image, a hard break), and a node a node view draws, whose
+  class is on the view's host element, around your component.
+- **Merging.** The element gets the union of the words of every decoration on
+  the node, beside any class it already has. Only the words decorations added
+  are ever removed. The order of the words in the attribute is not specified.
+- **Changes.** The classes follow the node when its element is rebuilt (a
+  paragraph made a heading), and change with no document change when a
+  transaction changes only what the plugin answers.
+- **Sibling selectors** (`p.folded + p`, `~`) work on the desktop and on the
+  web. `:has()` does not work on the desktop.
+
+A class that hides a block does not move the caret out of it or stop an edit
+reaching it; a plugin that hides content keeps the selection out itself.
 
 Plugin code runs **untracked** (issue #943). `decorations`, `apply`,
 `init_state`, `handle_paste` and a plugin's commands run synchronously inside
@@ -778,6 +856,37 @@ one brings an earlier one back. **Markdown** writes the bare element as an HTML
 block, which both of its readers take back, and a `DocNode` keeps the attributes
 like any others.
 
+### Block attributes: styling a paragraph your own way
+
+A paragraph or a heading keeps your app's `data-*` attributes, written on its element,
+so your stylesheet selects on them:
+
+```rust
+handle.set_block_data_attr("data-role", Some("note")); // the selection's textblocks
+handle.set_block_data_attr("data-role", None);         // remove it
+let role: Option<String> = handle.block_data_attr("data-role");
+```
+
+```css
+p[data-role="note"] { opacity: 0.7; }
+p[data-role="note"] + p { margin-top: 1em; }
+```
+
+They pass only between blocks of the same element (heading levels are different
+elements), so pasting a marked paragraph into a heading never marks the heading.
+Enter copies them to the new paragraph, as in a browser. For a style that should end
+with its paragraph, say so (once, at startup or any later time; the undo history stays):
+
+```rust
+use rinch_editor_core::schema::DataAttrSplit;
+
+handle.set_data_attr_split("data-role", DataAttrSplit::CopyToText);
+```
+
+Now Enter at the end of a note starts a plain paragraph. What every choice does, and
+what joining, a change of block type, paste, Markdown and collaboration do with the
+attributes, is in [the editor guide](editor.md#a-paragraphs-and-a-headings-attributes).
+
 ### Node views: your component in the document
 
 A node view draws one of your components in place of an embed: a live sheet, a
@@ -984,7 +1093,7 @@ the attributes only beside that mark), and the copy gets a view of its own. If
 your views key app state to an attribute (a sheet id), give the copy a new one in
 `Plugin::handle_paste`: read the html with `slice_from_pasted_html`, rewrite the
 attribute on the atoms, and `tr.replace_selection(slice)`
-(`rinch-editor-view/tests/node_view_paste.rs` does exactly this).
+(`rinch-editor-view/tests/it/node_view_paste.rs` does exactly this).
 
 ### Placeholder
 
@@ -1012,13 +1121,32 @@ Tab and Shift+Tab are what `set_tab_behavior(TabBehavior)` (or
 
 | `TabBehavior` | Tab / Shift+Tab |
 |---|---|
-| `IndentInListsAndTables` (default) | In a table cell: the next / previous cell (Tab in the last cell adds a row). In a list item: the keymap's `Tab` / `Shift-Tab` (`sinkListItem` / `liftListItem`). Anywhere they do nothing — a plain paragraph, a first item that cannot sink — the focus moves to the next / previous Tab stop. |
-| `MoveFocus` | Always move the focus, as in a Chrome `contenteditable`. Lists are indented from the toolbar or the `indent` / `sinkListItem` commands. |
+| `MoveFocus` (default) | Always move the focus, as in a Chrome `contenteditable`. Lists are indented from the toolbar or the `indent` / `sinkListItem` commands. |
+| `IndentInListsAndTables` | In a table cell: the next / previous cell (Tab in the last cell adds a row). In a list item: the keymap's `Tab` / `Shift-Tab` (`sinkListItem` / `liftListItem`). Anywhere they do nothing — a plain paragraph, a first item that cannot sink — the focus moves to the next / previous Tab stop. |
 
-The default is a deliberate difference from Chrome, whose `contenteditable` never keeps
-Tab: a document editor indents with it (Google Docs). Under both, a keyboard user can
+The default is Chrome's: its `contenteditable` never keeps Tab (#3062; until then
+rinch indented by default). A document editor that indents with Tab, as Google Docs
+does, opts in with `IndentInListsAndTables`. Under both, a keyboard user can
 always leave the editor by keyboard. A [read-only](#read-only) editor's Tab always
-moves the focus. An `on_key` callback sees Tab first and may claim it.
+moves the focus. An `on_key` callback sees Tab first and may claim it, and an
+app's own [`bind_key("Tab", …)`](#your-own-keys-bind_key-and-unbind_key) comes
+before the `TabBehavior`: under either, the bound Tab runs its command and stays in
+the editor. That includes a table cell: under `IndentInListsAndTables` a bound Tab
+runs its command there instead of moving to the next cell. To keep cell navigation
+and give Tab another job elsewhere, don't bind it; claim it in `on_key` where you
+want it, and try `tab_cell` first:
+
+```rust
+let h = editor.clone();
+editor.on_key(move |key| {
+    if key.key != "Tab" || key.primary || key.alt {
+        return false;
+    }
+    // In a table, the next (previous) cell; elsewhere a command of your own
+    // plugin. `false` leaves the key to the `TabBehavior`.
+    h.tab_cell(key.shift) || (!key.shift && h.command("insertTabCharacter"))
+});
+```
 
 ### Colours of the caret, the selection and the composition
 
@@ -1113,7 +1241,8 @@ previous Tab stop from the editor's place in the page, on desktop and on the web
 a focus trap, within the trap). Past the last or the first Tab stop, desktop wraps round,
 as every Tab there does; the web behaves as a native field: Tab is left to the browser,
 and Shift+Tab sends the focus to the document. An editable editor keeps them only
-where they do something (table cells, list indentation; see [Tab](#tab)), so a reader
+under `IndentInListsAndTables` and only where they do something (table cells, list
+indentation; see [Tab](#tab)), so a reader
 who comes in by keyboard can always leave by keyboard. An `on_key` callback still sees
 Tab first and may claim it.
 
@@ -1243,7 +1372,7 @@ editor the blocks the scroll brings into the window were laid out at their
 estimated heights when the scroll was computed and settle to their measured ones
 after it, so the start can land a fraction of a line off `f`. Both are built on
 `NodeHandle::scroll_to_fraction(fraction, margin)`
-(`DomDocument::request_scroll_to_fraction`), which any element can use.
+(`DomScroll::request_scroll_to_fraction`), which any element can use.
 
 **`focus()`** gives the editor the keyboard as a press in it would — the previous
 owner loses it the same way (an `<input>` commits its change, another editor hides
@@ -1592,30 +1721,56 @@ and places no caret). The layer sets no `pointer-events` — style your markers 
 
 ## Keyboard shortcuts
 
-The editor handles its own keyboard input. Every shortcut below comes from the
-**editor-core keymap** (`BaseCommandsPlugin`/`HistoryPlugin`), which both the desktop
-and web views consult through one path — add a binding there and it works on every
-platform. `Mod` = Ctrl on Windows/Linux, Cmd on macOS.
+The editor's keys are the ones Chrome's `contenteditable` itself has, and no more
+(#3062): a key the editor does not bind goes on to your app and the browser, as it
+would from a `contenteditable`. Every binding below comes from the **editor-core
+keymap** (`BaseCommandsPlugin`/`HistoryPlugin`), which the desktop and web views
+consult through one path. `Mod` = Ctrl on Windows/Linux, Cmd on macOS (on the web,
+from `navigator.platform`, Cmd on every Apple platform, iOS and iPadOS with a
+hardware keyboard included: on a Mac, Ctrl+B is the browser's caret key, and off a
+Mac the Windows key is not `Mod`). On desktop the editor and the text fields read
+the same answer, so their macOS-only rules (Cmd+Y is not redo) always agree. On the
+web, a key typed through AltGr (Windows reports it as Ctrl+Alt: German AltGr+7 is
+`{`) is text, never a Ctrl+Alt chord. An AltGr press that types nothing new — on a
+German or Polish layout right-Alt+1 reports just `1`, and AltGr+Shift+1 just `!` —
+is the chord, as on desktop. The browser does not say what a key types without
+AltGr, so the page learns it from the user's plain presses (and, in Chrome and
+Edge, from the keyboard layout map as the page mounts). Until a key has been
+pressed plainly, Firefox and Safari assume the US character for a letter or digit
+key; on a layout where AltGr+1 types `1` itself (Lithuanian), that press runs an
+app's `Mod-Alt-1` instead of typing, until the user has typed on the digit row
+once. After that the press is text: with no character to compare against, the
+page takes AltGr text at its word, because a missed shortcut still has its menu
+entry or button, while a swallowed character has no other way in. Chrome's
+layout map gives only what each key types with no modifier, so what a key types
+with Shift is learned from Shift presses alone, and until then the US character
+is assumed: on a German layout, AltGr+Shift+2 types nothing and reports the
+key's `"`, which is not the US `@`, so that press is text and an app's
+`Mod-Alt-Shift-2` misses it until the user has typed Shift+2 once (the same safe
+direction). The page learns nothing from a press with CapsLock on, nor from the
+press after a dead key, whose character is the composed one (`'` then `a`
+reports `á` on Windows US-International, which AltGr+A types too).
 
 | Shortcut | Action |
 |----------|--------|
 | Mod+B / Mod+I / Mod+U | Toggle **bold** / *italic* / underline |
-| Mod+E | Toggle inline `code` |
-| Mod+Shift+S | Toggle ~~strikethrough~~ |
 | Mod+A | Select all |
-| Mod+Alt+1…6 | Heading 1–6 |
-| Mod+Shift+0 | Paragraph |
-| Mod+Shift+7 / 8 / 9 | Task / bullet / ordered list |
-| Mod+Shift+B | Blockquote |
-| Mod+Shift+L / E / R / J | Align left / center / right / justify |
-| Mod+Z / Mod+Shift+Z / Mod+Y | Undo / redo |
+| Mod+Z / Mod+Shift+Z | Undo / redo |
+| Ctrl+Y (not on macOS) | Redo. On macOS Cmd+Y is Chrome's History, and redo is Cmd+Shift+Z only |
 | Enter | Split block / new list item (between two blocks: a new empty paragraph there); in a code block, a new line (`newlineInCode`) |
 | Shift+Enter | Insert a hard break (line break within the block); in a code block, a new line (`insertLineBreak`) |
 | Mod+Enter | In a code block: leave it for a new paragraph after it (`exitCode`) |
-| Tab / Shift+Tab | Move between table cells, else indent / outdent a list item; where neither applies, move the focus to the next / previous Tab stop. `TabBehavior::MoveFocus` always moves the focus, and so does a [read-only](#read-only) editor. See [Tab](#tab) |
+| Tab / Shift+Tab | Move the focus to the next / previous Tab stop. Under `TabBehavior::IndentInListsAndTables`: move between table cells, else indent / outdent a list item, and move the focus only where neither applies. See [Tab](#tab) |
 | Backspace / Delete | Delete backward / forward |
 | Ctrl+Backspace / Ctrl+Delete (Alt on macOS) | Delete the word backward / forward |
 | Page Up / Page Down (Option+ on macOS) | Move the caret about a page (0.875 of the scroller's height) up / down at its column, scrolling the same amount; Shift extends. At the first / last line: the document's start / end. Read-only: scroll only. Plain Page Up / Down on macOS: scroll only |
+
+Until #3062 the editor also bound Mod+E (inline code), Mod+Shift+S
+(strikethrough), Mod+Alt+1…6 (headings), Mod+Shift+0 (paragraph), Mod+Shift+7 / 8 /
+9 (task / bullet / ordered list), Mod+Shift+B (blockquote) and Mod+Shift+L / E / R /
+J (alignment). Chrome binds none of them, and several are the browser's own (Ctrl+E
+the address bar, Ctrl+Shift+R hard reload, Ctrl+Shift+J the developer tools). The
+commands are all still there, for a toolbar or for your own keys.
 
 In a code block a line is a `"\n"` in its text (a code block holds no hard
 break), as in ProseMirror: Enter and Shift+Enter type one over the selection,
@@ -1628,23 +1783,62 @@ editor's: the key goes on to your app (the keyboard interceptor, an
 "send".
 
 **Every shortcut in the table is the editor's key wherever the caret is**,
-whether or not its command applies there: Ctrl+Shift+R on a paragraph that is
-already right-aligned, or any chord in a [read-only](#read-only) editor, does
-nothing and is still consumed, so it never reaches the browser (on the web, Ctrl+Shift+R would hard-reload the page and
-lose unsaved edits). The one exception is Mod+Enter, which goes on to your app
-where it does not apply, as above. A plugin's bindings consume their key the
-same way — a plugin that rebinds Enter keeps it consumed — unless the plugin
-names them in `Plugin::fall_through_keys`, which gives them ProseMirror's
-keymap semantics: where the command answers `false`, the key goes on as if the
-editor had no binding for it (on the web it is not `preventDefault`ed, so the
-page's listeners and the browser's default see it).
+whether or not its command applies there: Mod+B in a [read-only](#read-only)
+editor does nothing and is still consumed, so it never reaches the browser. The
+one exception is Mod+Enter, which goes on to your app where it does not apply,
+as above. A plugin's bindings consume their key the same way — a plugin that
+rebinds Enter keeps it consumed — unless the plugin names them in
+`Plugin::fall_through_keys`, which gives them ProseMirror's keymap semantics:
+where the command answers `false`, the key goes on as if the editor had no
+binding for it (on the web it is not `preventDefault`ed, so the page's listeners
+and the browser's default see it). A plugin's `Plugin::keys_not_on_macos` names
+bindings that are not bound on macOS (the history plugin's Mod-y).
 
-The four alignment chords are the Google Docs ones, and some of them are also
-chords of the browser or the platform, which may take the key before the editor
-sees it. Chrome reserves Ctrl+Shift+J (and Ctrl+Shift+I) for its developer
-tools; Ctrl+Shift+R is the browser's hard reload; some Linux input methods
-(IBus's emoji picker) bind Ctrl+Shift+E. The commands themselves
-(`setTextAlignLeft` / `Center` / `Right` / `Justify`) always work from a toolbar.
+### Your own keys: `bind_key` and `unbind_key`
+
+An app adds a chord for any command, and takes one of the editor's away, on the
+handle:
+
+```rust
+let editor = create_editor();
+editor.bind_key("Mod-Shift-s", "toggleStrike")?;
+editor.bind_key("Mod-Alt-1", "setHeading1")?;
+editor.unbind_key("Mod-u")?; // Ctrl/Cmd+U is the app's now
+```
+
+A chord is written as the keymap writes it (`Mod-Shift-8`, `Mod-Alt-1`, `Ctrl-k`).
+Both calls return `Result<(), KeyBindError>` and change nothing when they refuse:
+`KeyBindError::Chord` for a chord that does not parse, and, from `bind_key`,
+`KeyBindError::UnknownCommand` for a command the editor does not have (a misspelt
+`"toggleStrikethrough"`). The command is looked up when you bind it, so bind a
+plugin's command after `add_plugin`. The app's keys come first:
+`bind_key` wins over every plugin's binding of the chord, and `unbind_key` leaves
+the key to your app and the browser even where a plugin binds it, until the chord
+is bound again. A bound chord is consumed wherever the caret is, as the editor's
+own are. `"Tab"` and `"Shift-Tab"` can be bound too, and your binding comes before
+the [`TabBehavior`](#tab): bound, Tab runs your command and stays in the editor
+even under `MoveFocus` (except in a read-only editor, which always lets Tab go),
+and in a table cell it runs your command instead of moving to the next cell (to
+keep that, claim Tab in `on_key` instead; see [Tab](#tab)).
+The app's keys belong to the handle, so they survive `add_plugin`, a
+placeholder change and every load. A plugin that brings its own keys does so with
+`Plugin::keymap`; `Keymap::remove` takes a binding out of a keymap a plugin builds.
+
+A toolbar tooltip can name the chord the way the platform does:
+`KeyBinding::parse("Mod-Shift-s").unwrap().label(host_is_macos())` is `⇧⌘S` on
+macOS and `Ctrl+Shift+S` elsewhere. Both come with the rest of the editor API:
+`rinch::editor::{KeyBinding, host_is_macos}` on desktop and
+`rinch_web::{KeyBinding, host_is_macos}` on the web. On the web,
+`host_is_macos()` reads the browser's platform (any Apple one, iOS and iPadOS
+included) from the moment a mount starts, so a tooltip built while the app's
+components render is already right.
+
+Some chords are the browser's or the platform's before they are the page's, and
+binding one does not take it from them: Chrome keeps Ctrl+Shift+J (and
+Ctrl+Shift+I) for its developer tools, Ctrl+T, Ctrl+W and Ctrl+N for tabs and
+windows, and some Linux input methods (IBus's emoji picker) take Ctrl+Shift+E.
+Others the editor does take once bound — Ctrl+Shift+R, the browser's hard reload,
+is then consumed — so bind them knowing what the browser did with them.
 
 The caret keys are not keymap bindings; they are the platform's. On desktop
 Ctrl+Left / Ctrl+Right move by word, Home / End go to the visual line's edges and
@@ -1741,7 +1935,36 @@ included: Docs writes a nested list beside the item it belongs to
 in a list is dropped for not being an `<li>`. A link or other mark around whole
 blocks (a card that is one `<a>` around a heading and a paragraph) is kept on the
 text of those blocks. A `<b style="font-weight:normal">`, which Docs wraps its
-copies in, is not bold. All of this is the HTML reader, so `load_html` and
+copies in, is not bold. Docs' formatting arrives as the marks the schema has (bold,
+italic, underline, strikethrough, colour, highlight, superscript, subscript, links,
+headings, lists, alignment); font size and family are dropped, as the starter kit
+has no mark for them.
+
+A source's default text colour is no colour. Google Docs and Google Sheets write
+`color:#000000` on text whose colour is "automatic"; inside their copy that black
+(in any spelling: `#000`, `rgb(0, 0, 0)`, `black`) gives no colour mark, so pasted
+text takes the editor's own. Every other colour is kept, and so is black anywhere
+outside a known source's copy: a Gmail message that quotes a Docs paste keeps the
+black Gmail wrote. This differs from Chrome on purpose. Chrome drops a colour equal
+to the editing host's, so on a dark theme it keeps Docs' black, black on dark.
+
+An empty line is the one empty line it was. A browser draws no line for a block's
+last `<br>`, and neither does the reader: a bare `<br>` between blocks, as Docs
+writes an empty paragraph, `<div><br></div>` (Gmail, Apple Mail) and `<p><br></p>`
+(Apple Notes, Chrome's own `contenteditable`, many web editors) are each an empty
+paragraph, `<p>a<br></p>` is `a`, and `<p>a<br><br></p>` is `a` and a line break,
+two lines. rinch writes a paragraph that ends in a line break that way too, with the
+browser's extra `<br>`, so its HTML shows the same lines wherever it is pasted and
+reads back the same. (HTML rinch wrote before this, `<p>a<br></p>` for that
+paragraph, now reads as `a`, as browsers have always shown it.) At the end of a
+paste it depends on what follows the caret, as in Chrome: where text follows, a
+`<br>` the copy ends with breaks the line before that text; where nothing follows
+(an empty line, the end of a paragraph or of the document) a `<br>` after the copy's
+blocks makes no line. A copy of part of one line (inline content alone, as rinch and
+browsers copy a selection inside a line) keeps its `<br>`s wherever it goes. A copy
+that ends in `<br class="Apple-interchange-newline">`, as Chrome's and Docs' do,
+ends in a paragraph end: the text after the caret goes on a line of its own, and with
+nothing after the caret no empty line is added. All of this but the end of a paste is the HTML reader, so `load_html` and
 `content:` read the same way. (Before #1382 HTML
 that began with a `<meta>` tag, as what Chrome and Firefox copy does, was read as
 empty, and the paste fell back to its plain text.)
@@ -1835,8 +2058,8 @@ What the applications people paste from write, and how it reads:
 | From | Reads as |
 |---|---|
 | Word | Headings, paragraphs, tables, links, bold. A Word list is paragraphs that start with their bullet or number (`·`, `1.`): that is how Word writes it, and it is kept that way rather than rebuilt into a list. |
-| Excel, Google Sheets | A table (Sheets' `<google-sheets-html-origin>` wrapper and Excel's `<col>` are read through); one Sheets cell is a line of text. |
-| Google Docs | Headings, paragraphs, links, nested lists, and bold, italic, underline, strikethrough, subscript and superscript, which Docs says with CSS on a `<span>` (`font-weight`, `font-style`, `text-decoration`, `vertical-align`; #1407). Text keeps the colour Docs gives it, black included. |
+| Excel, Google Sheets | A table (Sheets' `<google-sheets-html-origin>` wrapper and Excel's `<col>` are read through); one Sheets cell is a line of text. Sheets' default black is no colour. |
+| Google Docs | Headings, paragraphs, links, nested lists, and bold, italic, underline, strikethrough, subscript and superscript, which Docs says with CSS on a `<span>` (`font-weight`, `font-style`, `text-decoration`, `vertical-align`; #1407). Text keeps the colour Docs gives it, except Docs' default black, which is no colour (#3096). |
 | Notion, GitHub, Slack, Apple Notes and Mail, Gmail | Their headings, lists, quotes, code blocks, tables and links; a `<div>` per line is a paragraph per line. |
 | VS Code | A **code block**: VS Code copies a `<div style="white-space: pre">` holding one `<div>` per line, and a code block is what keeps the lines and their indentation. The token colours are not kept. Pasted inside a line of text, one copied line is its text, and several lines are a line of text each: the first continues the line, the text after the caret joins the last. |
 
@@ -2065,7 +2288,7 @@ Where the right press lands decides the rest:
 **Undo and Redo in the menu act on the editor**, but Chrome enables them only when
 its own page-wide undo stack has a step — after an IME commit in the editor, or
 after typing into another field on the page — so they are usually greyed out, and
-Redo stays greyed after a menu Undo. Use Ctrl+Z and Ctrl+Y. (Chrome aims the menu's
+Redo stays greyed after a menu Undo. Use Ctrl+Z and Ctrl+Shift+Z (Cmd on a Mac). (Chrome aims the menu's
 Undo at whichever field owns that step; the editor takes it back while it has
 focus, so the other field is not undone.)
 

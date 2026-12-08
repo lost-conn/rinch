@@ -90,8 +90,8 @@ fn serialize_node(
     if let Some(text) = text {
         obj["text"] = Value::String(text.to_string());
     }
-    if !node.attributes.is_empty() {
-        obj["attributes"] = json!(node.attributes);
+    if !node.attributes().is_empty() {
+        obj["attributes"] = json!(node.attributes());
     }
     if verbose {
         obj["computed_styles"] = json!(&node.computed_style);
@@ -177,14 +177,16 @@ fn query_walk(tree: &NodeTree, id: RawNodeId, matcher: &Matcher, results: &mut V
             .map(|t| t.to_lowercase() == *tag)
             .unwrap_or(false),
         Matcher::Class(cls) => node
-            .attributes
+            .attributes()
             .get("class")
             .map(|c| c.split_whitespace().any(|w| w == cls))
             .unwrap_or(false),
-        Matcher::AttrExists(attr) => node.attributes.contains_key(attr),
-        Matcher::AttrEquals(attr, val) => {
-            node.attributes.get(attr).map(|v| v == val).unwrap_or(false)
-        }
+        Matcher::AttrExists(attr) => node.attributes().contains_key(attr),
+        Matcher::AttrEquals(attr, val) => node
+            .attributes()
+            .get(attr)
+            .map(|v| v == val)
+            .unwrap_or(false),
     };
 
     if matches {
@@ -244,8 +246,8 @@ pub fn get_node_summary(tree: &NodeTree, id: RawNodeId) -> Option<Value> {
     if let Some(text) = text {
         obj["text"] = Value::String(text.to_string());
     }
-    if !node.attributes.is_empty() {
-        obj["attributes"] = json!(node.attributes);
+    if !node.attributes().is_empty() {
+        obj["attributes"] = json!(node.attributes());
     }
 
     Some(obj)
@@ -268,7 +270,7 @@ pub fn get_node_detail(tree: &NodeTree, id: RawNodeId) -> Option<Value> {
         "type": node_type,
         "layout": layout,
         "absolute": absolute,
-        "attributes": node.attributes,
+        "attributes": node.attributes(),
         "children": node.children,
         "parent": node.parent,
         "text_content": get_text_content(tree, id),
@@ -336,10 +338,38 @@ fn geometry_json(tree: &NodeTree, node: &crate::node::Node, id: RawNodeId) -> (V
     )
 }
 
+/// How many times the scroll ranges have walked a scroll container's
+/// descendants (#2054): a test reads it to see a range answered from the
+/// memo rather than walked again.
+pub fn deep_overflow_walks(tree: &NodeTree) -> u64 {
+    tree.out_of_flow.deep_overflow.walks()
+}
+
+/// How many boxes the scroll ranges' kept walks have measured (#2054), in
+/// walks and in bringing their records up to date: a test reads it to see a
+/// change re-measure only the boxes it reached and the boxes above them.
+pub fn deep_overflow_measured(tree: &NodeTree) -> u64 {
+    tree.out_of_flow.deep_overflow.measured()
+}
+
+/// How many nodes the scroll ranges' kept walks have looked at to drop walks
+/// and records (#2054): a subtree taken out walks its own nodes, and each
+/// purge the records it drops, so a test reads it to see a removal cost its
+/// subtree, not the number of walks kept elsewhere.
+pub fn deep_overflow_forget_steps(tree: &NodeTree) -> u64 {
+    tree.out_of_flow.deep_overflow.forget_steps()
+}
+
+/// How many walks, and records of the boxes they met, the scroll ranges'
+/// kept walks hold (#2054): a test reads it to see a record go with its box.
+pub fn deep_overflow_held(tree: &NodeTree) -> (usize, usize) {
+    tree.out_of_flow.deep_overflow.held()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::RinchDocument;
-    use rinch_core::dom::DomDocument;
+    use rinch_core::dom::{DomContent, DomTree};
 
     /// The MCP/debug serializers report each node's box twice: `layout` is
     /// parent-relative (== `node.layout`) and `absolute` is the on-screen box.

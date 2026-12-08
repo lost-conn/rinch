@@ -36,7 +36,7 @@
 //! recently is the selection. Letting step 1 win forever meant a desktop
 //! user's pick (which writes `value`) could never be overtaken by a later
 //! programmatic `selected` write, the one divergence from every other rule in
-//! this file. `NodeTree::select_value_fresh` is what makes step 1
+//! this file. `Interaction::select_value_fresh` is what makes step 1
 //! conditional: a live write of either kind — the `value` attribute, or an
 //! option's `selected` attribute while it is already attached — clears the
 //! other mechanism's claim to freshness, so the most recent write wins either
@@ -241,8 +241,8 @@ pub fn resolve_select_model(tree: &NodeTree, select_id: RawNodeId) -> SelectMode
 
     // The select's own `value` attribute wins over selectedness only while it
     // is the freshest of the two (#757) — see `resolve_selected_index`.
-    let select_value = select.attributes.get("value").map(|s| s.as_str());
-    let value_is_fresh = tree.select_value_fresh.contains(&select_id);
+    let select_value = select.attributes().get("value");
+    let value_is_fresh = tree.interaction.select_value_fresh.contains(&select_id);
 
     let selected_index = resolve_selected_index(&options, select_value, value_is_fresh);
 
@@ -271,26 +271,30 @@ fn collect_options(tree: &NodeTree, parent_id: RawNodeId, out: &mut Vec<SelectOp
                 // Chrome 155 keeps its spaces (`"  x   y "` is 22px wider than
                 // `"x y"`), not even trimming them.
                 let label = child
-                    .attributes
+                    .attributes()
                     .get("label")
                     .filter(|s| !s.is_empty())
-                    .map(|s| label_attribute_as_drawn(s))
+                    .map(label_attribute_as_drawn)
                     .unwrap_or_else(|| label_text.clone());
                 // HTML: an option's value defaults to its text (`option.text`)
                 // when the `value` attribute is absent.
-                let value = child.attributes.get("value").cloned().unwrap_or(label_text);
+                let value = child
+                    .attributes()
+                    .get("value")
+                    .map(str::to_owned)
+                    .unwrap_or(label_text);
                 out.push(SelectOption {
                     node_id: child_id,
                     value,
                     label,
-                    selected_attr: child.attributes.contains_key("selected"),
+                    selected_attr: child.attributes().contains_key("selected"),
                     // The live state alone. It is seeded from the attribute at
                     // the write (`RinchDocument::set_attribute`), so there is no
                     // fallback to the attribute here and none is reachable:
                     // that write is the only path into the `selected` key,
                     // `set_inner_html` included.
                     selectedness: child.selectedness == Some(true),
-                    disabled: child.attributes.contains_key("disabled"),
+                    disabled: child.attributes().contains_key("disabled"),
                 });
             }
             Some("optgroup") => collect_options(tree, child_id, out),
@@ -354,10 +358,10 @@ fn resolve_selected_index(
     //    *freshest* selection write (issue #757: a user's pick must not
     //    permanently outrank a later programmatic `selected` write, the way
     //    Chrome and rinch-web let the later write win). `value_is_fresh`
-    //    answers `tree.select_value_fresh.contains(select_id)`, which
+    //    answers `tree.interaction.select_value_fresh.contains(select_id)`, which
     //    `set_option_selectedness` clears the moment a **live** write moves
     //    one of this select's options' selectedness — see its doc and
-    //    `NodeTree::select_value_fresh`'s.
+    //    `Interaction::select_value_fresh`'s.
     if value_is_fresh
         && let Some(val) = select_value
         && let Some(i) = options.iter().position(|o| o.value == val)
@@ -439,7 +443,7 @@ fn resolve_selected_index(
 ///
 /// A **live** write (the only kind that reaches this function; see
 /// [`apply_selectedness_on_attach`] for the other) also clears the owning
-/// select's entry in [`NodeTree::select_value_fresh`], whichever its sign
+/// select's entry in [`Interaction::select_value_fresh`](crate::Interaction::select_value_fresh), whichever its sign
 /// (#757): a `selected` attribute set *right now*, on an option already
 /// attached to its select, is a fresher selection write than whatever that
 /// select's own `value` attribute last recorded, so it outranks it —
@@ -451,7 +455,7 @@ pub(crate) fn set_option_selectedness(tree: &mut NodeTree, option_id: RawNodeId,
 /// Apply the exclusivity rule for an option whose selectedness was already
 /// decided while it was detached, now that it has joined a select (#692's
 /// [`options_inserted`]). Unlike [`set_option_selectedness`] this does **not**
-/// touch [`NodeTree::select_value_fresh`] (#757): attaching a node that
+/// touch [`Interaction::select_value_fresh`](crate::Interaction::select_value_fresh) (#757): attaching a node that
 /// already carried `selected` in its markup is construction order showing
 /// through, not a new live write, and must not let it silently outrank a
 /// `value:` rsx prop set around the same time —
@@ -479,7 +483,7 @@ fn set_option_selectedness_impl(tree: &mut NodeTree, option_id: RawNodeId, on: b
     // select's own `value` attribute: a deselect with nothing else selected
     // falls through to the default, as a browser's reset does.
     if live {
-        tree.select_value_fresh.remove(&select_id);
+        tree.interaction.select_value_fresh.remove(&select_id);
     }
     if !on {
         return;

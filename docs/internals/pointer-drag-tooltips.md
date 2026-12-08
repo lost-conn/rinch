@@ -33,7 +33,7 @@ section).
 **Input & activation — and the two backends do NOT agree.**
 - **rinch-web** drives this suite from Pointer Events and branches on the pointer kind, so activation differs by input and touch does not hijack scrolling. **Mouse:** past `WEB_DRAG_THRESHOLD`, 5 CSS px. **Touch / pen:** a short **long-press** hold, `TOUCH_LONG_PRESS_MS` = 350ms, while the contact stays within `TOUCH_MOVE_SLOP`; moving before the hold completes is a scroll/pan and the drag is abandoned. That is the standard mobile reorder gesture, and it lives in `rinch-web/src/event_delegation.rs`.
 - **Desktop has no such branch.** `event_dispatch.rs` applies one flat `DRAG_THRESHOLD` (5px, `app/mod.rs`) to every pointer alike — the shell folds touch into a plain left-click and discards winit's device kind. Desktop's own touch translation is a *different* machine (`shell/touch_gesture.rs`): a finger that moves past `SCROLL_THRESHOLD` becomes a **scroll** and emits `PointerCancel` first, a finger that lifts while still is a **tap**, and one held past `LONG_PRESS_TIMEOUT` (**500ms**, not 350) becomes a **context menu** — a right-button press/release. So the mobile reorder gesture described above is a web behaviour; do not assume a touch drag of this suite behaves the same way on desktop, and treat its reachability there as unestablished rather than as working.
-- **A press that never becomes a drag clicks what was pressed, on release** (both backends; rinch-web since #2133). Desktop keeps `PendingDrag::mousedown_pos` and on release runs `handle_click` there, which hit-tests the press point again. rinch-web keeps the pressed element (`WebDragState::pressed`) and clicks it, so a `data-rid` on a descendant of the draggable runs (a `Tree` row's chevron, a card inside a `SortableItem`) and only that one, as on any other press. If a re-render took the pressed element out of the document before the release, rinch-web clicks `elementFromPoint` at the press point, as desktop does. Before #2133 rinch-web walked up from the draggable, so the row's handler ran instead of the child's. Pinned by `rinch-web/tests/draggable_child_click_2133.rs`.
+- **A press that never becomes a drag clicks what was pressed, on release** (both backends; rinch-web since #2133). Desktop keeps `PendingDrag::mousedown_pos` and on release runs `handle_click` there, which hit-tests the press point again. rinch-web keeps the pressed element (`WebDragState::pressed`) and clicks it, so a `data-rid` on a descendant of the draggable runs (a `Tree` row's chevron, a card inside a `SortableItem`) and only that one, as on any other press. If a re-render took the pressed element out of the document before the release, rinch-web clicks `elementFromPoint` at the press point, as desktop does. Before #2133 rinch-web walked up from the draggable, so the row's handler ran instead of the child's. Pinned by `rinch-web/tests/it/pointer/draggable_child_click_2133.rs`.
 - **An inline draggable in a paragraph drags** (desktop, #2233). An IFC's text is hit as its root (its text nodes stretch over the line box and are skipped), so the left `MouseDown` arm starts `find_draggable`'s walk where the click walk starts, at `hit_testing::event_target_at` (the text node under the glyphs, or the nearest element above it that takes pointer events), not at the hit. A `<span draggable>` or `<a draggable>` pressed on its text starts its drag, a `pointer-events: none` one does not, and a `draggable` link in selectable text drags rather than selecting, all as Chrome 156 does. A link without `draggable` still selects on a drag (#2229; Chrome would drag its URL). The `data-onmousedown` and `data-oncontextmenu` walks start at the inline element too (#2648, `RinchApp::shared_target`). Pins: `app/inline_draggable_2233_tests.rs`.
 - **An inline drop target in a paragraph takes the drop** (desktop, #2246). `track_drag_pointer` starts `find_drop_target`'s walk at `RinchApp::shared_event_target` (the click walk's start) rather than at the hit, so `data-ondragenter`/`data-ondragover`/`data-ondrop` on an inline `<span>` hear an element dragged over its text; the OS file-drag arms (`FileHoverEnter`/`FileDragMoved` for `data-onfiledragenter`/`leave`, `FileDropped` for `data-onfiledrop`/`data-ondropfiles`) start there too. A `pointer-events: none` inline passes the drop to the block around it, as Chrome's `elementFromPoint` does. A render surface under a drag is still found from the hit (its node is never an inline's text). Pins: `app/inline_drop_target_2246_tests.rs`.
 - **A `draggable="true"` element is `user-select: none`** (desktop, #2247), a UA rule `[draggable="true" i] { user-select: none }` as Chrome 158 computes it (`draggable=""`, `"false"`, `"auto"` stay selectable; an author `user-select` on the element wins). A selection across selectable text leaves a draggable inline's text out of the highlight and the copy. rinch-web gets this from the browser. Pins: `app/draggable_user_select_2247_tests.rs`.
@@ -42,7 +42,7 @@ section).
 
 Because there's no built-in drag ghost (the app renders its own from `data-ondragmove`), **set `pointer-events: none` on your ghost element** — on touch the drop target is resolved via `elementFromPoint`, so a ghost under the finger would otherwise intercept the hit and drops would silently fail.
 
-**A drag auto-scrolls the container it is near the edge of** (both backends), **on each axis on its own** (#2091). While the drag is active and its pointer is within `DRAG_AUTO_SCROLL_EDGE` (32px; a third of the box for one shorter than 96px) of the top or bottom of a scroll container under it, that container scrolls vertically, and within that band of the left or right edge of a container that overflows horizontally, that one scrolls horizontally — a column's list and the board row around it in the same frame, with the pointer in a corner of both. Each scrolls at up to `DRAG_AUTO_SCROLL_MAX_SPEED` (1200 px/s) on the edge, falling off with the square of the distance into the band (`rinch_core::events::drag_auto_scroll_velocity`, one curve for both). It keeps scrolling while the pointer rests there, a frame at a time: desktop from the `AboutToWait` frame clock (`RinchApp::tick_drag_auto_scroll`, which asks for the next frame while it is in a band), rinch-web from `requestAnimationFrame` (a loop that a move of an active drag starts and that stops itself out of every band and on the drag's end). The container, per axis, is the nearest ancestor of what is under the pointer (or the body / scrolling element) that overflows on that axis (computed `overflow-y` / `overflow-x` on the web), has the pointer in a band on that axis and can still move toward that edge, so a list at its end lets the page around it take over — "its end" is where a write moves the offset no further (a right-to-left container's web `scrollLeft` runs `-range..0`): on desktop the range's end on the device pixel grid (#1543), so at 125% a range ending off the grid is at its end when the offset cannot move any further, and the clock rests there; on the web a frame whose `scrollTop` / `scrollLeft` write moves nothing marks that container at its end in that direction (`AxisLoop::stuck`, one per axis with its own sub-pixel remainder; a pointer move clears both), because `scrollHeight` and `clientHeight` are rounded and at DPR 1.5 a 200.4px list stops at 599.33 where they say 600 (CI runs `drag_auto_scroll` and `review2_1592` a second time in Chrome at `--force-device-scale-factor=1.5`). While a `lock_scroll` overlay holds the page, the page and every container outside the overlay's root are skipped on both backends, as desktop's `NodeTree::scroll_locked_out` decides (`data-scroll-lock-exempt` included); rinch-web records the locking roots for this (`web_document::scroll_locked_out`), since a `scrollTop` write ignores `<html>`'s `overflow: hidden`. For the same reason the web never scrolls the page on an axis the viewport's overflow hides (`<html>`'s computed `overflow-x`/`-y`, or `<body>`'s when `<html>` is `visible`: `hidden` or `clip`), as desktop asks `scrolls_x`/`scrolls_y` (#2093 review; a page hiding its sideways overflow slid during any drag near the window's edge). The web lock is page-wide, so with two islands on one page an overlay open in one locks out the other's lists as well, where desktop's lock is per document. Closing the overlay during a drag scrolls a list under the still pointer from the next frame on both backends (rinch-web restarts its loop from the unlock). Bands are measured on the part of the box inside the viewport, not on the part an outer scroller clips: a scroller partly scrolled out of another keeps its band at its own hidden edge. A drag frame whose pointer is in no band costs no hit test on desktop: the tick reuses the hit the drag's last resolve (or the tick's own last fresh hit test) made while the hit cache's generation and the pointer are unchanged and nothing animates. A drag whose release went missing scrolls while its pointer rests in a band until it is ended — on desktop by the missed-release heal (the next left press or a window blur cancels it, #381/#1028), on the web by its next move reporting no button. After a frame that scrolled, the drag is resolved again at the still pointer, so the drop target scrolled under it hears `data-ondragenter`/`data-ondragover` (and each container that moved its `data-onscroll`, once, with both offsets). The wheel and the auto-scroll share the scroll writes, one per axis (`RinchApp::scroll_vertically_by`, `RinchApp::scroll_horizontally_by`). Pins: `rinch/src/app/drag_auto_scroll_tests.rs`, `rinch-web/tests/drag_auto_scroll.rs`; both axes: `rinch/src/app/sortable_2091_tests.rs` (`auto_scroll`), `rinch-web/tests/sortable_2091.rs`.
+**A drag auto-scrolls the container it is near the edge of** (both backends), **on each axis on its own** (#2091). While the drag is active and its pointer is within `DRAG_AUTO_SCROLL_EDGE` (32px; a third of the box for one shorter than 96px) of the top or bottom of a scroll container under it, that container scrolls vertically, and within that band of the left or right edge of a container that overflows horizontally, that one scrolls horizontally — a column's list and the board row around it in the same frame, with the pointer in a corner of both. Each scrolls at up to `DRAG_AUTO_SCROLL_MAX_SPEED` (1200 px/s) on the edge, falling off with the square of the distance into the band (`rinch_core::events::drag_auto_scroll_velocity`, one curve for both). It keeps scrolling while the pointer rests there, a frame at a time: desktop from the `AboutToWait` frame clock (`RinchApp::tick_drag_auto_scroll`, which asks for the next frame while it is in a band), rinch-web from `requestAnimationFrame` (a loop that a move of an active drag starts and that stops itself out of every band and on the drag's end). The container, per axis, is the nearest ancestor of what is under the pointer (or the body / scrolling element) that overflows on that axis (computed `overflow-y` / `overflow-x` on the web), has the pointer in a band on that axis and can still move toward that edge, so a list at its end lets the page around it take over — "its end" is where a write moves the offset no further (a right-to-left container's web `scrollLeft` runs `-range..0`): on desktop the range's end on the device pixel grid (#1543), so at 125% a range ending off the grid is at its end when the offset cannot move any further, and the clock rests there; on the web a frame whose `scrollTop` / `scrollLeft` write moves nothing marks that container at its end in that direction (`AxisLoop::stuck`, one per axis with its own sub-pixel remainder; a pointer move clears both), because `scrollHeight` and `clientHeight` are rounded and at DPR 1.5 a 200.4px list stops at 599.33 where they say 600 (CI runs `drag_auto_scroll` and `review2_1592` a second time in Chrome at `--force-device-scale-factor=1.5`). While a `lock_scroll` overlay holds the page, the page and every container outside the overlay's root are skipped on both backends, as desktop's `NodeTree::scroll_locked_out` decides (`data-scroll-lock-exempt` included); rinch-web records the locking roots for this (`web_document::scroll_locked_out`), since a `scrollTop` write ignores `<html>`'s `overflow: hidden`. For the same reason the web never scrolls the page on an axis the viewport's overflow hides (`<html>`'s computed `overflow-x`/`-y`, or `<body>`'s when `<html>` is `visible`: `hidden` or `clip`), as desktop asks `scrolls_x`/`scrolls_y` (#2093 review; a page hiding its sideways overflow slid during any drag near the window's edge). The web lock is page-wide, so with two islands on one page an overlay open in one locks out the other's lists as well, where desktop's lock is per document. Closing the overlay during a drag scrolls a list under the still pointer from the next frame on both backends (rinch-web restarts its loop from the unlock). Bands are measured on the part of the box inside the viewport, not on the part an outer scroller clips: a scroller partly scrolled out of another keeps its band at its own hidden edge. A drag frame whose pointer is in no band costs no hit test on desktop: the tick reuses the hit the drag's last resolve (or the tick's own last fresh hit test) made while the hit cache's generation and the pointer are unchanged and nothing animates. A drag whose release went missing scrolls while its pointer rests in a band until it is ended — on desktop by the missed-release heal (the next left press or a window blur cancels it, #381/#1028), on the web by its next move reporting no button. After a frame that scrolled, the drag is resolved again at the still pointer, so the drop target scrolled under it hears `data-ondragenter`/`data-ondragover` (and each container that moved its `data-onscroll`, once, with both offsets). The wheel and the auto-scroll share the scroll writes, one per axis (`RinchApp::scroll_vertically_by`, `RinchApp::scroll_horizontally_by`). Pins: `rinch/src/app/drag_auto_scroll_tests.rs`, `rinch-web/tests/it/drag_auto_scroll.rs`; both axes: `rinch/src/app/sortable_2091_tests/auto_scroll.rs`, `rinch-web/tests/it/pointer/sortable_2091.rs`.
 
 Handlers can read `get_click_context()` for cursor position and element bounds. Use `DragContext<T>` to pass typed data between source and target:
 
@@ -132,11 +132,38 @@ group.
   node re-rendered away) is not a leave. Moves between lists pick the nearest
   list of the group in the arrow's direction by `bounding_rect` centres
   (document order without boxes, `doc_path`). After a keyboard drop the item
-  is focused when it is drawn in the list it was dropped in: at every render of
-  it (`adopt`, which works without timers) and by an **unowned**
-  `set_timeout(0)` that finds it if it is already there (a parked callback of
-  a disposed owner is dropped, and the keydown's owner is usually the item the
-  re-render disposes). The request is forgotten at the next drag.
+  is focused once the list it was dropped in shows the drop applied
+  (`sortable/landing.rs`: the list's key order at the drop and the order the
+  drop asks for, every carried key in place, compared on the keys in common;
+  an order that is neither is the app applying it its own way and ends the
+  request on the item). A new node in the applied order is taken when its list
+  sees it (`see_items`, which works without timers); anything else waits for
+  an **unowned** `set_timeout(0)` check once the tree has settled (a parked
+  callback of a disposed owner is dropped, and the keydown's owner is usually
+  the item the re-render disposes). The request is forgotten at the next drag,
+  when the focus moves from the lifted item to another element, and when no
+  list it names is left. The focus falling to the document (no element,
+  `<body>`, the root) decides nothing at once: rinch-web blurs a focused node
+  before it removes or moves it (`release_focus_within`), so the browser's
+  `focusout` arrives with the lifted item still connected and nothing redrawn
+  yet, while desktop lets the focus go after the detach. The leave entry marks
+  the request (`FocusRequest::fell`) and schedules the settled check. The
+  check reads the fall first: if the lifted item is still connected with the
+  focus still on the document, it ends the request (a click on blank space)
+  unless the node it would claim is the lifted item itself (a keyed move after
+  the web's blur), so a redraw by position applied in the same turn as the
+  click, which gives the key to another node, does not take the focus back.
+  For the same reason a list seeing a new node of the key while the fall is
+  marked and the lifted item still drawn leaves it to the check
+  (`take_request_for`). With no timer backend (`rinch_core::timers_fire()` is
+  `false`: wasm32 with none installed) no check comes, so the leave entry
+  decides at once, as before the check existed: the request ends if the lifted
+  item is still connected. A web redraw that removes or moves the focused item
+  blurs it while connected, so on such a host that redraw ends the request
+  too. A key drawn twice is
+  one key to the landing rule (`moved` keeps one copy), so the request ends on
+  its first node (`Order::Other`) once anything moves. The order checks are
+  linear: `Landing` holds its key sets, and a check builds one for the list.
 - **Announcements** go to the source list's live region as drawn now
   (`aria-live="assertive"`, `aria-atomic="true"`, inline-hidden); a sentence
   equal to the region's current text gets a trailing no-break space, so a
@@ -168,7 +195,7 @@ group.
   computed-style query, and selectors (not only inherited values) apply. The
   body is placed `position: fixed` by the wrapper's
   `--rinch-sortable-ghost-x/-y`, sized at the item's **layout** size
-  (`DomDocument::layout_size`: Taffy's box, the web's `offsetWidth`) and
+  (`DomLayout::layout_size`: Taffy's box, the web's `offsetWidth`) and
   scaled by `--rinch-sortable-ghost-fit` = painted / layout (a scaled
   ancestor), placed by its centre (`Active.ghost_fix`). A copy drops the
   placement declarations of the item's inline style (`PLACEMENT`). `Custom`
@@ -227,9 +254,9 @@ group.
 
 Pins: `rinch/src/app/sortable_2091_tests.rs` (the real event path; a module
 driven by dispatching the handler attributes alone; `review_2093`;
-`nested_same_group`), `rinch-components/tests/sortable_2093.rs` (a mock
-document with no boxes, no runtime), `rinch-web/tests/sortable_2091.rs`;
-presentation: `rinch/src/app/sortable_2154_tests.rs`, `rinch-web/tests/sortable_2154.rs`.
+`nested_same_group`), `rinch-components/tests/it/sortable_2093.rs` (a mock
+document with no boxes, no runtime), `rinch-web/tests/it/pointer/sortable_2091.rs`;
+presentation: `rinch/src/app/sortable_2154_tests.rs`, `rinch-web/tests/it/pointer/sortable_2154.rs`.
 
 ### Pointer Capture Drag (Drag Builder)
 
@@ -275,7 +302,7 @@ the last move — the coalescer flushes the move right before it, and so do an
 MCP `mouse_move` + `mouse_up` in one wake and an embed `update(&[move, up])` —
 is hit-tested against the box where that move put the dragged element.
 `a_release_right_after_a_drag_move_sees_the_moved_box` and
-`tests/embed_drag_release.rs` pin it. A fast sweep also skips the drop targets
+`tests/main_thread/embed_drag_release.rs` pin it. A fast sweep also skips the drop targets
 it crossed between two batches, so an intermediate `data-ondragenter` /
 `data-ondragleave` pair never fires, as in a browser. Embed and Android feed moves themselves and are not
 coalesced, but get the once-per-frame drag layout.
@@ -459,8 +486,8 @@ overlay carry it; **a custom overlay's backdrop needs it too**, or a right
 press outside it is swallowed by the backdrop and does nothing. Pins:
 `app/right_press_click_1093_tests.rs`, `app/backdrop_any_button_1093_tests.rs`
 (an Android long press outside a `ContextMenu` included),
-`rinch-components/tests/backdrop_any_button_1093.rs`,
-`rinch-web/tests/right_press_click_1093.rs`.
+`rinch-components/tests/it/backdrop_any_button_1093.rs`,
+`rinch-web/tests/it/focus/right_press_click_1093.rs`.
 
 **A press on a `<label>` activates its control** (#866; guide: `rsx-syntax.md#labels`).
 Desktop's half of HTML's label activation, which rinch-web gets from the
@@ -493,7 +520,7 @@ same task; an unconsumed one is cleared by a `setTimeout(0)`, one task later
 forward, so a microtask clear would be too early). The forwarded click at that control dispatches its nearest live
 `data-rid` if the press did not run it, and is suppressed if it did or if the
 press ran nothing (an activated drag); a trailing click outside any label stays
-suppressed. Web pins: `crates/rinch-web/tests/label_onclick_2033.rs`. Desktop
+suppressed. Web pins: `crates/rinch-web/tests/it/focus/label_onclick_2033.rs`. Desktop
 pins:
 `app/label_activation_866_tests.rs`.
 
@@ -562,9 +589,9 @@ the `drop` event's client px, each the frame its clicks use), the box of the
 element carrying the handler (not the child the drop landed on), the viewport,
 the modifiers held and `MouseButton::Left` — on the editor-leftover path too
 (web `dispatch_dropped_files` calls `set_click_context_for` with the zone).
-Pins: `rinch/src/app/files_drop_1771_tests.rs`, `rinch-web/tests/files_1771.rs`;
+Pins: `rinch/src/app/files_drop_1771_tests.rs`, `rinch-web/tests/it/pointer/files_1771.rs`;
 the context: `rinch/src/app/file_drop_click_context_1650_tests.rs`,
-`rinch-web/tests/drop_point_1822.rs`.
+`rinch-web/tests/it/pointer/drop_point_1822.rs`.
 
 **The picker** (`rinch::file::FilePicker`, web always, native with
 `file-dialogs`): `pick()` starts the picker when called (a browser needs the
@@ -642,7 +669,7 @@ node's parent) in `offer_element_wheel`'s walk, the web the nearest element
 with a `__nid` at or above `event.target` (raw HTML an app injected has none).
 A pinch carries it too. With **`NodeHandle::handle_for(id)`** a handler turns
 it into a handle on its own element's document and walks up, and
-**`NodeHandle::can_scroll_toward(dx, dy)`** (`DomDocument::can_scroll_toward`)
+**`NodeHandle::can_scroll_toward(dx, dy)`** (`DomScroll::can_scroll_toward`)
 answers whether the default scroll would move that element by a wheel of
 those signs. Desktop answers with `rinch_dom::paint::scrollbar::
 can_scroll_toward` — the very rule the wheel picks its container by (below):
@@ -768,11 +795,11 @@ closes, the file-drag end — is the `MouseWheel`'s, unchanged.
 `layout.unimplemented`). `NodeTree::scroll_behavior_smooth` answers for a box,
 and for the page scroller (`<body>`) from `<html>`'s **Stylo** style, because
 `<html>`'s `computed_style` is not kept current (its rem code reads it the same
-way). Every scroll write goes through `DomDocument::scroll_to_with(node, left,
+way). Every scroll write goes through `DomScroll::scroll_to_with(node, left,
 top, ScrollBehavior)` (`set_scroll_top`/`set_scroll_left` call it with `Auto`;
 `NodeHandle::scroll_to` passes one): a smooth write does not move the offset but
 queues a `SmoothScrollRequest` (target, and the animation clock's time of the
-write) in `NodeTree::smooth_scroll_requests`, newest per box and axis; an
+write) in `ScrollState::smooth_scroll_requests`, newest per box and axis; an
 instant write drops a pending one. `scroll_into_view::reveal` works out every
 scroller's offset as if it jumped (an outer scroller is placed for the inner
 ones' *final* offsets), then puts each smooth one back and queues its new
@@ -794,7 +821,7 @@ CSS `ease` is 5.4%, the wheel's `ease-in-out` 24%), from the write. A typing
 caret reveal in a smooth scroller animates in Chrome too (1800 px over about
 700 ms), so the editor's goes the same way. rinch-web needs none of it:
 `scroll_to_with` is `Element::scrollTo({behavior})` and the browser animates.
-Pins: `rinch/tests/smooth_scroll_2291.rs` (the curve frame by frame, `auto`
+Pins: `rinch/tests/it/smooth_scroll_2291.rs` (the curve frame by frame, `auto`
 unchanged, the duration cap, the explicit behaviours both ways, a retarget, the
 switch, the root element's value for the page, a nested scroll-into-view) and
 the curve's unit tests in `smooth_wheel.rs` (Chrome's samples within 4%, the widest 3.5%).
@@ -810,9 +837,9 @@ scroll, modifiers and sign, pinch, `target`, `can_scroll_toward`, Shift on
 both platforms), `rinch/src/app/wheel_scroll_chaining_tests.rs` (chaining,
 one container per wheel, the device grid at 1.25, `lock_scroll`),
 `rinch/src/app/graph_canvas_wheel_tests.rs` (the canvas over scrollable node
-bodies), and `rinch-web/tests/element_wheel.rs` (order, `defaultPrevented`,
+bodies), and `rinch-web/tests/it/pointer/element_wheel.rs` (order, `defaultPrevented`,
 line deltas, Ctrl, `target`, `can_scroll_toward` and its end) and
-`rinch-web/tests/graph_canvas_wheel.rs`.
+`rinch-web/tests/it/pointer/graph_canvas_wheel.rs`.
 
 ## Enter, leave and the window edge (`onmouseenter`/`onmouseleave`)
 
@@ -867,7 +894,7 @@ lifting leaves the chain as it was. Embed: the host sends `MouseLeft` through
 `RinchContext::update`, or calls `RinchContext::pointer_left()`. Pins:
 `rinch/src/app/inline_hover_2648_tests.rs`
 (`the_mouse_leaving_the_window_clears_hover_and_leaves_innermost_first`) and
-`rinch-web/tests/enter_leave_2671.rs` (Chrome and Firefox).
+`rinch-web/tests/it/focus/enter_leave_2671.rs` (Chrome and Firefox).
 
 **Content moving under a still mouse** (#2766). Chrome hit-tests again at
 the pointer's last position after a layout or scroll, so an element a layout
@@ -940,7 +967,7 @@ custom properties, light fallbacks without the theme. The hover arm calls
 `note_title_tooltip_move` with the move's shared target (the inline element
 under the pointer in a paragraph's text, #2648; restarting the rest timer
 on every move); a document with no `title` pays one read of
-`NodeTree::title_sources` (counted by `set_attribute`/`remove_attribute`,
+`ElementCounts::title_sources` (counted by `set_attribute`/`remove_attribute`,
 like `mousemove_handlers`). `AboutToWait` runs `tick_title_tooltip`, which
 shows a due one and follows a shown one's `title` (changed: re-shaped; removed
 or detached: hidden). The deadline is the second timed wake:

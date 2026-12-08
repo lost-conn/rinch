@@ -3,63 +3,6 @@
 use super::*;
 
 impl RinchApp {
-    /// Offer a key to the focused element's `onkeydown` / `onkeyup` handler
-    /// and then its ancestors', nearest first, stopping at the first that
-    /// consumes it (issue #1678). Answers whether one did.
-    ///
-    /// The walk starts at the node the arbiter's claim names — a text control
-    /// (`FocusTarget::Input`) or a focusable node (`FocusTarget::Node`: a
-    /// `tabindex` element, a button, a link, a closed `<select>`). The
-    /// rich-text editor (its keys are `EditorHandle::on_key`'s), a render
-    /// surface (`set_key_handler`) and an open `<select>` list are not offered,
-    /// nor is a key while the focused field shows an IME composition: a key
-    /// the input method is composing with is the input method's, which a
-    /// browser marks `isComposing`. The ids are read before any handler runs,
-    /// so a handler that moves or removes nodes does not change who is asked.
-    pub(super) fn offer_element_key(&mut self, data: &events::KeyEventData) -> bool {
-        let start = match self.focus_target {
-            FocusTarget::Input(id) => id,
-            FocusTarget::Node(id) if self.node_target_is_live(id) => id,
-            _ => return false,
-        };
-        let data = &data
-            .clone()
-            .with_target(Some(rinch_core::dom::NodeId(start)));
-        let attr = if data.is_up() {
-            "data-onkeyup"
-        } else {
-            "data-onkeydown"
-        };
-        let ids: Vec<events::EventHandlerId> = {
-            let Some(doc) = self.doc.as_ref() else {
-                return false;
-            };
-            let d = doc.borrow();
-            if d.tree
-                .get(start)
-                .and_then(|n| n.attributes.get("data-preedit"))
-                .is_some_and(|p| !p.is_empty())
-            {
-                return false;
-            }
-            let mut ids = Vec::new();
-            let mut cur = Some(start);
-            while let Some(id) = cur {
-                let Some(node) = d.tree.get(id) else { break };
-                if let Some(h) = node
-                    .attributes
-                    .get(attr)
-                    .and_then(|v| v.parse::<usize>().ok())
-                {
-                    ids.push(events::EventHandlerId(h));
-                }
-                cur = node.parent;
-            }
-            ids
-        };
-        !ids.is_empty() && events::dispatch_key_handler_chain(ids, data)
-    }
-
     /// Offer a wheel to the `onwheel` handler of the element under the
     /// pointer (`hit`) and then its ancestors', nearest first, stopping at the
     /// first that consumes it. Answers whether one did — the caller then
@@ -84,7 +27,7 @@ impl RinchApp {
                     event.target = Some(rinch_core::dom::NodeId(id));
                 }
                 if let Some(h) = node
-                    .attributes
+                    .attributes()
                     .get("data-onwheel")
                     .and_then(|v| v.parse::<usize>().ok())
                 {
@@ -122,36 +65,6 @@ impl RinchApp {
         let event =
             events::WheelEvent::new(0.0, -100.0 * scale.ln(), x, y).with_modifiers(modifiers);
         self.offer_element_wheel(hit, &event)
-    }
-
-    /// Offer a key to the app-wide listeners (`rinch_core::on_app_key`, issue
-    /// #1784) — after the interceptor, the key entries, the dismiss stack and a
-    /// focused render surface's claim, before the focused element's default.
-    /// The callers leave out the rich-text editor's keys and an open native
-    /// `<select>` list's; this leaves out a key while the built-in text context
-    /// menu is open or the focused field shows an IME composition, as
-    /// [`Self::offer_element_key`] does. A focus move a listener made is
-    /// applied before the key's default, as an element handler's is.
-    pub(super) fn offer_app_key(&mut self, data: &events::KeyEventData) -> bool {
-        if data.is_down() {
-            if self.open_text_menu.is_some() {
-                return false;
-            }
-            if let FocusTarget::Input(id) = self.focus_target
-                && self.doc.as_ref().is_some_and(|doc| {
-                    doc.borrow()
-                        .tree
-                        .get(id)
-                        .and_then(|n| n.attributes.get("data-preedit"))
-                        .is_some_and(|p| !p.is_empty())
-                })
-            {
-                return false;
-            }
-        }
-        let consumed = events::dispatch_app_key(data);
-        self.drain_focus_requests(false);
-        consumed
     }
 }
 
@@ -278,6 +191,11 @@ impl RinchApp {
         {
             crate::window_handle::note_press(self.doc_key());
         }
+        // Each press answers `key_down_unused` afresh; only the places where
+        // a key ends with nothing done set it (#3062).
+        if matches!(event, PlatformEvent::KeyDown { .. }) {
+            self.key_down_unused = false;
+        }
         let mut actions = self.handle_event_inner(event, window_size, scale_factor);
         // A window leave owed since a press held the pointer (#2672 review):
         // forgotten when the pointer comes back, applied once nothing holds
@@ -301,6 +219,35 @@ impl RinchApp {
             actions.push(AppAction::RequestRedraw);
         }
         actions
+    }
+
+    /// Whether rinch had no use for the last `KeyDown` given to
+    /// [`handle_event`](Self::handle_event) (#3062): nothing took it (an
+    /// element's or a registered widget's key handler, an app-wide key
+    /// listener, the dismiss stack, an open popup, the focused editor, a
+    /// menu shortcut routed through the app) and rinch's own default actions
+    /// did nothing with it: no keyboard scroll, no focus move (Tab with
+    /// nowhere to go is unused; inside a `trap_focus` overlay it is used),
+    /// no caret, selection or edit in a field (an arrow with nothing focused
+    /// is unused), no change, submit or line break on Enter, no activation
+    /// (a repeated Enter or Space on a focused node is unused), no character
+    /// typed into a field, and not F12 with DevTools on. The clipboard,
+    /// select-all and undo chords are reported used whatever they found.
+    ///
+    /// **A focused `RenderSurface` uses a key only by claiming it** with
+    /// `RenderSurfaceHandle::set_key_handler`. Its event handler still
+    /// receives every key, but a key the key handler does not claim goes
+    /// on to rinch's defaults like any other and, if nothing takes it, is
+    /// unused: a game that opens its pause menu on Escape from the event
+    /// handler alone also has Android go back on Back. Claim the key.
+    ///
+    /// A shell answers its platform with it: the Android shell hands such a
+    /// key back to the system, so Back (delivered to the app as Escape) goes
+    /// back when no popup or handler took it. An embedding host can pass the
+    /// key on to its own bindings the same way (camera keys on arrows, for
+    /// one). `false` before any key.
+    pub fn key_down_unused(&self) -> bool {
+        self.key_down_unused
     }
 
     /// Whether a press holds the pointer: a pointer-capture `Drag`, a
@@ -372,6 +319,17 @@ impl RinchApp {
         // Logical (CSS-pixel) viewport — for ClickContext *and* for every
         // `resolve_and_repaint` below.
         let (vp_w, vp_h) = Self::layout_viewport(window_size, scale_factor);
+
+        // A fresh press drops any stale record of its key among the app-wide
+        // key listeners, before anything below can consume it (#3062).
+        if let PlatformEvent::KeyDown {
+            key,
+            repeat: KeyRepeat::Fresh,
+            ..
+        } = &event
+        {
+            rinch_core::note_fresh_key_press(&format!("{key:?}"));
+        }
 
         // Pointer lock (#2092). A lock whose element left the document ends
         // here, on whatever event comes next (`AboutToWait` ends every turn of
@@ -625,7 +583,7 @@ impl RinchApp {
                 if self
                     .doc
                     .as_ref()
-                    .is_some_and(|doc| doc.borrow().tree.mousemove_handlers > 0)
+                    .is_some_and(|doc| doc.borrow().tree.counts.mousemove_handlers > 0)
                 {
                     let hit = self.move_target(x, y);
                     self.dispatch_mouse_attr_at(
@@ -779,7 +737,7 @@ impl RinchApp {
                             .tree
                             .nodes
                             .get(node_id)
-                            .and_then(|n| n.attributes.get("data-onscroll"))
+                            .and_then(|n| n.attributes().get("data-onscroll"))
                             .and_then(|s| s.parse::<usize>().ok());
                         if let Some(node) = d.tree.nodes.get_mut(node_id) {
                             match axis {
@@ -791,7 +749,7 @@ impl RinchApp {
                             // arm).
                             d.tree.mark_scrolled(node_id);
                         }
-                        d.tree.dirty_nodes.insert(node_id);
+                        d.tree.invalidation.dirty_nodes.insert(node_id);
                         if let Some(hid) = handler_id {
                             scroll_handler_to_fire = Some(hid);
                         }
@@ -1193,7 +1151,7 @@ impl RinchApp {
                                 .tree
                                 .nodes
                                 .get(node_id)
-                                .and_then(|n| n.attributes.get("data-onscroll"))
+                                .and_then(|n| n.attributes().get("data-onscroll"))
                                 .and_then(|s| s.parse::<usize>().ok());
                             if let Some(node) = d.tree.nodes.get_mut(node_id) {
                                 match axis {
@@ -1207,7 +1165,7 @@ impl RinchApp {
                                 // software renderer leaves no #173-style trail.
                                 d.tree.mark_scrolled(node_id);
                             }
-                            d.tree.dirty_nodes.insert(node_id);
+                            d.tree.invalidation.dirty_nodes.insert(node_id);
                             if let Some(hid) = handler_id {
                                 scroll_handler_to_fire = Some(hid);
                             }
@@ -1800,6 +1758,10 @@ impl RinchApp {
                             self.close_select_popup_returning_focus();
                         }
                         rinch_core::notify_window_blurred(self.doc_key());
+                        // The app-wide key listeners forget nothing here: the
+                        // release of a key held across the blur may come in
+                        // another of the app's windows, and goes to the
+                        // listeners that heard its press (#3062).
                         // The matching `KeyUp` of anything held across the blur
                         // goes to the window that took the keyboard, so the
                         // Enter/Space activation latch (issue #228) would stay
@@ -1842,489 +1804,20 @@ impl RinchApp {
                 text,
                 modifiers,
                 repeat,
-            } => {
-                // ── Drag-and-drop: Escape cancels active drag ─────────────
-                if key == KeyCode::Escape {
-                    // The same teardown a `PointerCancel` runs (issue #333):
-                    // it used to spell its own, and spelled less — the ghost
-                    // a drag had suppressed stayed suppressed into the next
-                    // drag, and a surface under the drag never heard it leave.
-                    if self.cancel_active_dnd(vp_w, vp_h) {
-                        actions.push(AppAction::RequestRedraw);
-                        return actions;
-                    }
-                    if self.pending_drag.take().is_some() {
-                        return actions;
-                    }
-                }
-
-                let shift = modifiers.shift;
-                let ctrl = modifiers.primary();
-                let alt = modifiers.alt;
-
-                // Build key string for the user keyboard hook + global fallback.
-                let key_str: Option<String> =
-                    hook_key_str(key, text.as_deref(), logical_key.as_deref());
-
-                tracing::trace!(?key, ?text, ?key_str, shift, ctrl, alt, "KeyDown event");
-
-                // The focused editor's `EditorHandle::on_key` sees the key
-                // first — before the document-level interceptor and the
-                // dismiss stack in step 1 — which is the order the browser
-                // gives it (rinch-web's editor listener is a `document`
-                // capture listener; the interceptor and the dismiss stack run
-                // from the bubble-phase delegate). That is what lets an
-                // autocomplete popup in an editor inside a `Modal` take
-                // Escape: the popup closes and the modal stays. A key the
-                // callback leaves goes on through step 1 as always, and is not
-                // offered a second time in the arbiter's editor arm. The built-in
-                // text context menu (step 1.5) owns the keyboard while it is
-                // open, so nothing is offered then. Menu chords won before
-                // this, in the shell, on both backends.
-                #[cfg(feature = "windowing")]
-                let mut editor_key_offered = false;
-                #[cfg(feature = "windowing")]
-                if let FocusTarget::Editor(container) = self.focus_target
-                    && self.open_text_menu.is_none()
-                    && let Some(ks) = key_str.as_deref()
-                    && let Some(handle) = crate::editor::editor_for_doc(self.doc_key(), container)
-                {
-                    editor_key_offered = true;
-                    let offered = crate::editor::EditorKey {
-                        // The browser's spelling, which `on_key` speaks on
-                        // both platforms (the spacebar is `" "`, #1161).
-                        key: ks,
-                        primary: ctrl,
-                        ctrl: modifiers.ctrl,
-                        meta: modifiers.meta,
-                        shift,
-                        alt,
-                        repeat: repeat == KeyRepeat::Repeat,
-                    };
-                    if handle.offer_key(&offered) {
-                        // The callback may have edited or moved the selection.
-                        self.refresh_editor_overlays();
-                        self.resolve_and_repaint(vp_w, vp_h);
-                        actions.push(AppAction::RequestRedraw);
-                        return actions;
-                    }
-                }
-
-                // A key while the keyboard is inside a node view's component (an
-                // input in an app's sheet drawn in an editor) is the view's
-                // `NodeViewSpec::on_key`'s first, ahead of the element that holds
-                // the keyboard; an Escape it leaves gives the keyboard back to the
-                // editor, caret after the node (node views, decision (c)).
-                #[cfg(feature = "windowing")]
-                if let FocusTarget::Input(nid) | FocusTarget::Node(nid) | FocusTarget::Select(nid) =
-                    self.focus_target
-                    && let Some(ks) = key_str.as_deref()
-                    && let Some((container, host)) = self
-                        .doc
-                        .as_ref()
-                        .and_then(|d| Self::node_view_around(&d.borrow().tree, nid))
-                    && let Some(handle) = crate::editor::editor_for_doc(self.doc_key(), container)
-                {
-                    let offered = crate::editor::EditorKey {
-                        key: ks,
-                        primary: ctrl,
-                        ctrl: modifiers.ctrl,
-                        meta: modifiers.meta,
-                        shift,
-                        alt,
-                        repeat: repeat == KeyRepeat::Repeat,
-                    };
-                    if handle.offer_node_view_key(host, &offered) {
-                        // An Escape posted a focus request for the editor: apply
-                        // it now, so the next key reaches the editor.
-                        self.drain_focus_requests(false);
-                        self.refresh_editor_overlays();
-                        self.resolve_and_repaint(vp_w, vp_h);
-                        actions.push(AppAction::RequestRedraw);
-                        return actions;
-                    }
-                }
-
-                // 0.5. The element's own `onkeydown` (issue #1678): the focused
-                //      `<input>`/`<textarea>` or focusable node, then its
-                //      ancestors, nearest first, before the document-level
-                //      interceptor and the dismiss stack — the place an
-                //      editor's `on_key` has, so a `[[` picker in a field
-                //      inside a `Modal` takes Escape and the modal stays. A
-                //      consumed key goes no further: not to the interceptor,
-                //      the dismiss stack, the field's own editing, `onsubmit`,
-                //      activation or Tab. Not while the text context menu owns
-                //      the keyboard, as the editor's `on_key` is not.
-                if self.open_text_menu.is_none()
-                    && let Some(ref ks) = key_str
-                {
-                    let key_data = events::KeyEventData::new(ks.clone(), format!("{:?}", key))
-                        .with_modifiers(ctrl, shift, alt, modifiers.meta);
-                    let claim = self.focus_target;
-                    let consumed = self.offer_element_key(&key_data);
-                    // A handler that moved the focus (`other.focus()`) moved
-                    // it for this key too: the rest of the arm runs against
-                    // the new claim, as Chrome inserts an unconsumed key into
-                    // the element focused during its keydown.
-                    self.drain_focus_requests(false);
-                    // Space activates on its release, on the element that
-                    // got the press: a Space whose handler moved the focus
-                    // to another button clicks nothing (Chrome). Enter, which
-                    // activates on the press, goes to the new focus.
-                    let space_left_its_element = key_data.is_space()
-                        && self.focus_target != claim
-                        && matches!(self.focus_target, FocusTarget::Node(_));
-                    if consumed || space_left_its_element {
-                        self.resolve_and_repaint(vp_w, vp_h);
-                        actions.push(AppAction::RequestRedraw);
-                        return actions;
-                    }
-                }
-
-                // 1. User keyboard hooks (document-level interceptor). A user
-                //    handler that consumes the key wins and stops here, like a
-                //    capturing DOM listener. Render surfaces no longer hijack this
-                //    slot — they are routed by `FocusTarget::Surface` below.
-                if let Some(ref ks) = key_str {
-                    let key_data = events::KeyEventData::new(ks.clone(), format!("{:?}", key))
-                        .with_modifiers(ctrl, shift, alt, modifiers.meta);
-                    if events::dispatch_keyboard_event(&key_data) {
-                        // #671: the open `<select>` popup's dismiss entry can
-                        // only ask — closing it needs `&mut self`, which a
-                        // dismiss handler does not have. Answer it here, the
-                        // moment the dispatch that set the flag returns.
-                        if self.select_dismiss_asked.replace(false) {
-                            self.close_select_popup_returning_focus();
-                            self.resolve_and_repaint(vp_w, vp_h);
-                        }
-                        // The text context menu's entry asks the same way
-                        // (#813); the field keeps the keyboard, so there is
-                        // no focus to return.
-                        if self.text_menu_dismiss_asked.replace(false) {
-                            self.close_text_context_menu();
-                            self.resolve_and_repaint(vp_w, vp_h);
-                        }
-                        actions.push(AppAction::RequestRedraw);
-                        return actions;
-                    }
-                }
-
-                // 1.5. The built-in text context menu owns the keyboard while
-                //      it is open (#813): navigate / run / close. Its target
-                //      keeps the *claim* — the arbiter is untouched — so this
-                //      sits ahead of the routing below rather than in it.
-                if self.open_text_menu.is_some() && self.handle_text_menu_key(key, vp_w, vp_h) {
-                    actions.push(AppAction::RequestRedraw);
-                    return actions;
-                }
-
-                // 2. Route by the focus arbiter (design A10): exactly one target
-                //    owns keyboard input, so there is no order-dependent fallthrough.
-                match self.focus_target {
-                    #[cfg(feature = "windowing")]
-                    FocusTarget::Editor(container) => {
-                        if let Some(handle) =
-                            crate::editor::editor_for_doc(self.doc_key(), container)
-                        {
-                            // The app's `EditorHandle::on_key` sees the key before
-                            // the editor moves the caret or runs a binding, and
-                            // may take it (an open autocomplete popup's arrows).
-                            // Normally it was offered above, ahead of step 1; it
-                            // is offered here only if it was not (the text
-                            // context menu was open and let the key through).
-                            let offered = (!editor_key_offered)
-                                .then_some(key_str.as_deref())
-                                .flatten()
-                                .map(|k| crate::editor::EditorKey {
-                                    key: k,
-                                    primary: ctrl,
-                                    ctrl: modifiers.ctrl,
-                                    meta: modifiers.meta,
-                                    shift,
-                                    alt,
-                                    repeat: repeat == KeyRepeat::Repeat,
-                                });
-                            if offered.is_some_and(|k| handle.offer_key(&k)) {
-                                // The app's `on_key` took it.
-                            } else if key == KeyCode::Tab && !ctrl && !alt && !modifiers.meta {
-                                // Tab and Shift+Tab are offered to the editor
-                                // (`tab_key`: a table cell, a list binding that
-                                // applies, per its `TabBehavior`), and when it
-                                // has no use for them they go to the next and
-                                // the previous Tab stop, from the editor's place
-                                // in the document (`handle_tab`). A read-only
-                                // editor never uses them (#833), nor one set to
-                                // `MoveFocus`. Before #2210 a Tab in a plain
-                                // paragraph ran the keymap's `sinkListItem`,
-                                // which did nothing, and the matched binding was
-                                // consumed anyway: a keyboard trap.
-                                if !handle.tab_key(shift) {
-                                    self.handle_tab(shift);
-                                }
-                            } else {
-                                self.dispatch_new_editor_key(
-                                    &handle,
-                                    key,
-                                    logical_key.as_deref(),
-                                    text.as_deref(),
-                                    shift,
-                                    ctrl,
-                                    alt,
-                                    modifiers,
-                                    (vp_w, vp_h),
-                                );
-                            }
-                            // Position the caret against the current layout (dirtying
-                            // its block if it reparented), re-layout, then the
-                            // post-layout caret pass finalizes it with fresh geometry.
-                            self.refresh_editor_overlays();
-                            self.resolve_and_repaint(vp_w, vp_h);
-                            actions.push(AppAction::RequestRedraw);
-                        } else {
-                            // The focused editor was unmounted out from under us:
-                            // drop the stale focus so this key (and future ones)
-                            // fall through to the global handlers instead of being
-                            // silently swallowed.
-                            self.focus_target = FocusTarget::None;
-                            self.sync_keyboard_editor();
-                        }
-                    }
-                    FocusTarget::Surface(surface_id) => {
-                        let surface_key_data = crate::render_surface::SurfaceKeyData {
-                            key: key_str.clone().unwrap_or_default(),
-                            code: format!("{:?}", key),
-                            ctrl,
-                            shift,
-                            alt,
-                            meta: modifiers.meta,
-                        };
-                        // Forward KeyDown + text input to the focused surface.
-                        // Always delivered, whatever the key turns out to be
-                        // claimed by below — `set_event_handler` is the input
-                        // path and issue #482's fix below does not touch it.
-                        crate::render_surface::dispatch_surface_event(
-                            surface_id,
-                            crate::render_surface::SurfaceEvent::KeyDown(surface_key_data.clone()),
-                        );
-                        if let Some(ref t) = text {
-                            if !t.is_empty() && t.chars().all(|c| !c.is_control()) {
-                                crate::render_surface::dispatch_surface_event(
-                                    surface_id,
-                                    crate::render_surface::SurfaceEvent::TextInput(t.clone()),
-                                );
-                            }
-                        }
-                        // Issue #482: a focused surface used to swallow every
-                        // key unconditionally, deafening a host's own
-                        // window-level keybindings (undo, delete, …) and
-                        // rinch's own DevTools/inspect/Tab handling the moment
-                        // a user clicked the canvas — whether or not the
-                        // surface did anything with the key. Now it stops
-                        // here only for a key the surface's own
-                        // `set_key_handler` claims (default: none); anything
-                        // else falls through to exactly the global fallback an
-                        // unfocused canvas already gets.
-                        if crate::render_surface::dispatch_surface_key_event(
-                            surface_id,
-                            &surface_key_data,
-                        ) {
-                            // A claimed key is the surface's, release and all
-                            // (issue #1784).
-                            events::withhold_app_key_release(&surface_key_data.code);
-                            actions.push(AppAction::RequestRedraw);
-                        } else if let Some(ref ks) = key_str
-                            && self.offer_app_key(
-                                &events::KeyEventData::new(ks.clone(), format!("{:?}", key))
-                                    .with_modifiers(ctrl, shift, alt, modifiers.meta),
-                            )
-                        {
-                            self.resolve_and_repaint(vp_w, vp_h);
-                            actions.push(AppAction::RequestRedraw);
-                            return actions;
-                        } else if self.handle_unclaimed_key_fallback(
-                            key,
-                            text.as_ref(),
-                            shift,
-                            ctrl,
-                            alt,
-                            modifiers,
-                            repeat,
-                            vp_w,
-                            vp_h,
-                            &mut actions,
-                        ) {
-                            return actions;
-                        }
-                    }
-                    // A native <select> popup owns the keyboard while open:
-                    // navigate / commit / dismiss / type-ahead.
-                    FocusTarget::Select(_) => {
-                        if self.handle_select_key(key, text.as_deref(), vp_w, vp_h) {
-                            actions.push(AppAction::RequestRedraw);
-                            return actions;
-                        }
-                    }
-                    // No widget owns the key, a plain `<input>` does (its editing
-                    // commands live in the global handlers, gated internally on
-                    // `focused_input_state`), or a generic focusable node does
-                    // (Enter/Space activate it below; everything else falls
-                    // through so Tab keeps moving). Falls through to DevTools /
-                    // inspect / Tab navigation / read-only text-selection caret
-                    // motion.
-                    FocusTarget::Input(_) | FocusTarget::None | FocusTarget::Node(_) => {
-                        if self.offer_registered_node_key(
-                            key,
-                            key_str.as_ref(),
-                            ctrl,
-                            shift,
-                            alt,
-                            modifiers.meta,
-                            &mut actions,
-                        ) {
-                            return actions;
-                        }
-                        // The app-wide key listeners (issue #1784), ahead of
-                        // the field's editing, Tab, activation and `onsubmit`
-                        // — as a browser's `window` listener runs before its
-                        // default action — and with nothing focused too.
-                        if let Some(ref ks) = key_str
-                            && self.offer_app_key(
-                                &events::KeyEventData::new(ks.clone(), format!("{:?}", key))
-                                    .with_modifiers(ctrl, shift, alt, modifiers.meta),
-                            )
-                        {
-                            self.resolve_and_repaint(vp_w, vp_h);
-                            actions.push(AppAction::RequestRedraw);
-                            return actions;
-                        }
-                        if self.handle_unclaimed_key_fallback(
-                            key,
-                            text.as_ref(),
-                            shift,
-                            ctrl,
-                            alt,
-                            modifiers,
-                            repeat,
-                            vp_w,
-                            vp_h,
-                            &mut actions,
-                        ) {
-                            return actions;
-                        }
-                    }
-                }
-            }
+            } => self.handle_key_down(
+                key,
+                logical_key,
+                text,
+                modifiers,
+                repeat,
+                (vp_w, vp_h),
+                &mut actions,
+            ),
             PlatformEvent::KeyUp {
                 key,
                 logical_key,
                 modifiers,
-            } => {
-                // Release the Enter/Space activation latch (issue #228): the
-                // next KeyDown of this key is a fresh physical press. Only a
-                // backend answering `KeyRepeat::Unknown` reads the latch
-                // (issue #463), but clearing it unconditionally keeps a mixed
-                // backend consistent and costs one comparison.
-                if self.node_activation_held == Some(key) {
-                    self.node_activation_held = None;
-                }
-
-                let shift = modifiers.shift;
-                let ctrl = modifiers.primary();
-                let alt = modifiers.alt;
-
-                // Spelled by the same function as the press, from the same
-                // fields (issue #337). A release carries no `text` — a key
-                // inserts nothing on the way up — so `hook_key_str` resolves it
-                // through `logical_key` and then the physical table, which is
-                // exactly what the press falls back to once a modifier has
-                // suppressed its text. That is what makes a press and its
-                // release agree **by construction** rather than by
-                // coincidence: a consumer pairing them by `key` (the whole
-                // point of hearing releases — "is W still held") cannot be
-                // handed `"a"` down and `"q"` up on a non-QWERTY layout.
-                let key_str: Option<String> = hook_key_str(key, None, logical_key.as_deref());
-
-                tracing::trace!(?key, ?key_str, shift, ctrl, alt, "KeyUp event");
-
-                // 1. The document-level interceptor, mirroring the KeyDown arm.
-                //    Its **return value is ignored**: there is nothing
-                //    downstream to suppress. The only runtime work a release
-                //    does is clear the activation latch — which must happen
-                //    whatever a handler thinks, or a consumed release strands
-                //    the latch and the next press is swallowed — and the
-                //    surface forward below, which is the surface's own claim.
-                //    A redraw is requested unconditionally (issue #486): a
-                //    handler that writes a `Signal` already gets one through
-                //    the signal-change callback, but one that mutates the DOM
-                //    directly through a `NodeHandle` setter has no such
-                //    fallback, and named damage marks a node dirty with no
-                //    way to ask the shell to paint a frame at all.
-                if let Some(ref ks) = key_str {
-                    let key_data = events::KeyEventData::new(ks.clone(), format!("{:?}", key))
-                        .with_modifiers(ctrl, shift, alt, modifiers.meta)
-                        .with_kind(events::KeyEventKind::Up);
-                    // The element's own `onkeyup` first, as `onkeydown` is
-                    // offered first (issue #1678). A consuming handler stops
-                    // the walk to its ancestors; the interceptor hears the
-                    // release regardless, since a release has no default to
-                    // prevent and a held-key tracker must see every one.
-                    self.offer_element_key(&key_data);
-                    events::dispatch_keyboard_event(&key_data);
-                    // Every release reaches the app-wide listeners too, but
-                    // one whose press a focused surface claimed (#1784).
-                    self.offer_app_key(&key_data);
-                    actions.push(AppAction::RequestRedraw);
-                }
-
-                // 2. Then the focus arbiter's holder, again mirroring KeyDown.
-                //    Delivered to whoever holds the claim **at release time**,
-                //    browser-style — so a focus change mid-chord can hand a
-                //    target a release it never saw pressed. That is the
-                //    tradeoff a stateless router makes, and it is why a widget
-                //    tracking held keys should treat `on_focus_lost` as
-                //    "everything is up".
-                match self.focus_target {
-                    FocusTarget::Surface(surface_id) => {
-                        crate::render_surface::dispatch_surface_event(
-                            surface_id,
-                            crate::render_surface::SurfaceEvent::KeyUp(
-                                crate::render_surface::SurfaceKeyData {
-                                    key: key_str.clone().unwrap_or_default(),
-                                    code: format!("{:?}", key),
-                                    ctrl,
-                                    shift,
-                                    alt,
-                                    meta: modifiers.meta,
-                                },
-                            ),
-                        );
-                    }
-                    FocusTarget::Node(id) => {
-                        // The same stale-claim self-heal the KeyDown arm runs:
-                        // node ids are recycled slab indices, so a claim whose
-                        // node was unmounted must not be handed a release that
-                        // now names an unrelated element.
-                        if !self.node_target_is_live(id) {
-                            self.set_focus_target(FocusTarget::None);
-                        } else {
-                            let key_data = events::KeyEventData::new(
-                                key_str.clone().unwrap_or_else(|| format!("{:?}", key)),
-                                format!("{:?}", key),
-                            )
-                            .with_modifiers(ctrl, shift, alt, modifiers.meta)
-                            .with_kind(events::KeyEventKind::Up);
-                            // Return value ignored for the same reason as the
-                            // interceptor above: a release has nothing
-                            // downstream to suppress, so the redraw is
-                            // requested whether or not the handler claims to
-                            // have consumed it (issue #486).
-                            crate::focus_registry::offer_key(self.doc_key(), id, &key_data);
-                            actions.push(AppAction::RequestRedraw);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            } => self.handle_key_up(key, logical_key, modifiers, &mut actions),
             PlatformEvent::Ime(ime) => {
                 // Route IME composition through the focus arbiter (design A10),
                 // exactly like KeyDown: whichever text target holds focus consumes
@@ -2551,7 +2044,8 @@ impl RinchApp {
                 // as a frame to present (#763).
                 let had_running = self.doc.as_ref().is_some_and(|doc| {
                     let d = doc.borrow();
-                    !d.tree.active_transitions.is_empty() || d.tree.has_running_animations()
+                    !d.tree.animations.active_transitions.is_empty()
+                        || d.tree.has_running_animations()
                 });
 
                 // Tick active CSS transitions — this updates interpolated values
@@ -2656,7 +2150,7 @@ impl RinchApp {
     /// the key. Runs ahead of the app-wide key listeners (#1784) and of
     /// [`Self::handle_unclaimed_key_fallback`]. Answers whether it consumed.
     #[allow(clippy::too_many_arguments)]
-    fn offer_registered_node_key(
+    pub(super) fn offer_registered_node_key(
         &mut self,
         key: KeyCode,
         key_str: Option<&String>,
@@ -2680,7 +2174,7 @@ impl RinchApp {
         // A registered custom widget (issue #147) gets first refusal on its
         // own keys, ahead of every global handler below — that is what "owns
         // the keyboard" means. `true` consumes; `false` falls through to
-        // DevTools / inspect / Tab / Enter-Space activation exactly as
+        // DevTools / Tab / Enter-Space activation exactly as
         // before, so registering costs an unregistered node nothing.
         //
         // The `key` string matches the document-level interceptor's spelling
@@ -2703,7 +2197,7 @@ impl RinchApp {
         false
     }
 
-    /// The global `KeyDown` fallback — DevTools (F12) / inspect mode (Alt+I) /
+    /// The global `KeyDown` fallback — DevTools (F12) /
     /// Tab navigation / clipboard chords / Enter-Space activation / the
     /// catch-all text-input path.
     ///
@@ -2713,7 +2207,7 @@ impl RinchApp {
     /// itself has declined the key (`set_key_handler`, default: declines
     /// everything). A focused `RenderSurface` used to swallow every key
     /// unconditionally; routing an unclaimed one through here instead means a
-    /// game canvas with focus still lets DevTools, inspect mode, Tab and the
+    /// game canvas with focus still lets DevTools, Tab and the
     /// rest work, exactly as an unfocused canvas always did.
     ///
     /// `focus_target` reads inside this function (the `FocusTarget::Node`
@@ -2725,8 +2219,13 @@ impl RinchApp {
     /// (an action already fully answers this key); `false` if the key fell
     /// through everything (including plain text input, already attempted),
     /// in which case the caller's match arm ends normally.
+    ///
+    /// Each default action below answers whether it did anything, and a key
+    /// none of them used sets `key_down_unused` (#3062): Tab with nowhere to
+    /// go, a caret key with no field or selection, Enter with no field to
+    /// commit or a repeat on a focused node, a character with no field.
     #[allow(clippy::too_many_arguments)]
-    fn handle_unclaimed_key_fallback(
+    pub(super) fn handle_unclaimed_key_fallback(
         &mut self,
         key: KeyCode,
         text: Option<&String>,
@@ -2743,19 +2242,14 @@ impl RinchApp {
         // caller, ahead of the app-wide key listeners (#1784):
         // `offer_registered_node_key`.
 
-        // The DevTools keys, unless the app turned them off (#2689): off,
-        // they are not consumed and go on below like any other key.
-        let devtools = self.devtools_enabled();
-
+        // F12, the DevTools key, unless the app turned it off (#2689): off,
+        // it is not consumed and goes on below like any other key. It is the
+        // only app-level shortcut rinch claims for itself, and only in a
+        // debug build by default; inspect mode has no key (#3062), it is the
+        // DevTools window's Inspect button.
         #[cfg(feature = "windowing")]
-        if devtools && key == KeyCode::F12 {
+        if self.devtools_enabled() && key == KeyCode::F12 {
             actions.push(AppAction::ToggleDevTools);
-            return true;
-        }
-
-        // Alt+I: toggle inspect mode
-        if devtools && key == KeyCode::KeyI && alt && !ctrl && !shift {
-            actions.push(AppAction::ToggleInspectMode);
             return true;
         }
 
@@ -2774,7 +2268,7 @@ impl RinchApp {
             return true;
         }
 
-        match key {
+        let used = match key {
             KeyCode::Tab => self.handle_tab(shift),
             // The caret and delete keys follow the platform's text keymap
             // (issue #951): on macOS Cmd+Left is the line's start and Option
@@ -2789,29 +2283,58 @@ impl RinchApp {
             // The clipboard and select-all chords (Cmd on macOS — `ctrl` is
             // `Modifiers::primary`), and undo / redo on a focused
             // `<input>`/`<textarea>` (issue #288), the browser's chords:
-            // Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y. None of them with Alt: Windows
+            // Ctrl+Z, Ctrl+Shift+Z and, off macOS, Ctrl+Y (on macOS Cmd+Y is
+            // Chrome's History, and redo is Cmd+Shift+Z only; #3062, keyed on
+            // the app's text keymap so a Linux test can ask for macOS's).
+            // None of them with Alt: Windows
             // reports AltGr as Ctrl+Alt, and AltGr+C, +X, +A, +Z type
             // characters on some layouts (Polish `ć`, `ź`, `ą`, `ż`; #934) —
             // the `_` arm below inserts them.
-            KeyCode::KeyA if ctrl && !alt => self.handle_select_all(),
-            KeyCode::KeyC if ctrl && !alt => self.handle_copy(),
+            //
+            // The chords are rinch's whether or not there was anything to copy
+            // or undo: they are reported used.
+            KeyCode::KeyA if ctrl && !alt => {
+                self.handle_select_all();
+                true
+            }
+            KeyCode::KeyC if ctrl && !alt => {
+                self.handle_copy();
+                true
+            }
             KeyCode::KeyV if ctrl && !alt => {
                 self.handle_paste();
+                true
             }
-            KeyCode::KeyX if ctrl && !alt => self.handle_cut(),
-            KeyCode::KeyZ if ctrl && !alt && shift => self.handle_redo(),
-            KeyCode::KeyZ if ctrl && !alt => self.handle_undo(),
-            KeyCode::KeyY if ctrl && !alt => self.handle_redo(),
+            KeyCode::KeyX if ctrl && !alt => {
+                self.handle_cut();
+                true
+            }
+            KeyCode::KeyZ if ctrl && !alt && shift => {
+                self.handle_redo();
+                true
+            }
+            KeyCode::KeyZ if ctrl && !alt => {
+                self.handle_undo();
+                true
+            }
+            KeyCode::KeyY if ctrl && !alt && self.text_keymap != TextKeymap::MacOs => {
+                self.handle_redo();
+                true
+            }
+            // A repeat of the key that activated the node does nothing
+            // (issue #228), so it is unused.
             KeyCode::Enter | KeyCode::Space
                 if !ctrl && matches!(self.focus_target, FocusTarget::Node(_)) =>
             {
+                let fresh = self.press_is_fresh(key, repeat);
                 if let FocusTarget::Node(id) = self.focus_target
-                    && self.press_is_fresh(key, repeat)
+                    && fresh
                 {
                     self.node_activation_held = Some(key);
                     self.activate_focused_node(id, vp_w, vp_h);
                     actions.push(AppAction::RequestRedraw);
                 }
+                fresh
             }
             KeyCode::Enter if !ctrl => self.handle_enter(shift),
             // Space with no Node target falls through to the `_` arm below —
@@ -2828,12 +2351,16 @@ impl RinchApp {
                     self.open_select_popup(id, vp_w, vp_h);
                     actions.push(AppAction::RequestRedraw);
                 }
+                true
             }
             KeyCode::ArrowUp | KeyCode::ArrowDown => self.handle_text_key(key, modifiers),
             _ => {
                 // Never with the primary modifier — except AltGr text, which
                 // Windows reports as Ctrl+Alt and a backend passes on only
-                // when AltGr typed it (#934).
+                // when AltGr typed it (#934). Typing needs a text field to
+                // type into (`handle_text_input` does nothing without one).
+                let field = self.focused_input_state.is_some()
+                    || matches!(self.live_focused_input_handler(), Some(Some(_)));
                 if (!ctrl
                     || rinch_platform::is_alt_graph_text(
                         rinch_platform::alt_graph_is_ctrl_alt(),
@@ -2841,12 +2368,21 @@ impl RinchApp {
                         text.map(String::as_str),
                         None,
                     ))
+                    && field
                     && let Some(t) = text
                     && !t.is_empty()
                 {
                     self.handle_text_input(t);
+                    true
+                } else {
+                    false
                 }
             }
+        };
+        // The end of rinch's key handling: with nothing done, the shell may
+        // give the key back to the platform.
+        if !used {
+            self.key_down_unused = true;
         }
         false
     }
@@ -2875,7 +2411,7 @@ impl RinchApp {
             .tree
             .nodes
             .get(id)
-            .and_then(|n| n.attributes.get("data-onscroll"))
+            .and_then(|n| n.attributes().get("data-onscroll"))
             .and_then(|s| s.parse::<usize>().ok());
         let old_y = doc_mut.scroll_top(nid);
         let remainder = doc_mut
@@ -2892,7 +2428,7 @@ impl RinchApp {
                 doc_mut.tree.mark_scrolled(id);
                 moved = true;
             }
-            doc_mut.tree.dirty_nodes.insert(id);
+            doc_mut.tree.invalidation.dirty_nodes.insert(id);
         }
         // After `mark_scrolled`, which zeroes the remainder every other writer
         // leaves stale.
@@ -2923,7 +2459,7 @@ impl RinchApp {
             .tree
             .nodes
             .get(id)
-            .and_then(|n| n.attributes.get("data-onscroll"))
+            .and_then(|n| n.attributes().get("data-onscroll"))
             .and_then(|s| s.parse::<usize>().ok());
         let device_scale = doc_mut.tree.device_scale;
         let mut moved = false;
@@ -3271,7 +2807,7 @@ impl RinchApp {
     ///
     /// The one cancel path — Escape and `PointerCancel` both come here, so they
     /// cannot drift apart again (issue #333). Returns whether a drag was live.
-    fn cancel_active_dnd(&mut self, vp_w: f32, vp_h: f32) -> bool {
+    pub(super) fn cancel_active_dnd(&mut self, vp_w: f32, vp_h: f32) -> bool {
         let Some(drag) = self.active_dnd.take() else {
             return false;
         };
@@ -3437,7 +2973,7 @@ impl RinchApp {
             let handler = |id: u64, attr: &str| {
                 d.tree
                     .get(id)
-                    .and_then(|n| n.attributes.get(attr))
+                    .and_then(|n| n.attributes().get(attr))
                     .and_then(|v| v.parse::<usize>().ok())
                     .filter(|&h| events::has_click_handler(events::EventHandlerId(h)))
             };
@@ -3708,7 +3244,7 @@ impl RinchApp {
         // (Tab-driven) focus.
         {
             let mut d = doc.borrow_mut();
-            if let Some(prev) = d.tree.focused_node {
+            if let Some(prev) = d.tree.interaction.focused_node {
                 d.set_focus_visible(prev, false);
             }
             // :active applies while the primary button is pressed —
@@ -3765,7 +3301,7 @@ impl RinchApp {
             if let Some(node) = d.tree.get(nid) {
                 // A stale attribute must not stop the walk — see the note
                 // on the `data-onenter` walk (issue #141).
-                if let Some(val) = node.attributes.get("data-oncontextmenu") {
+                if let Some(val) = node.attributes().get("data-oncontextmenu") {
                     if let Some(id) = val
                         .parse::<usize>()
                         .ok()
@@ -3853,8 +3389,16 @@ impl RinchApp {
                 let (x, y, width, height) = painted_element_box(tree, nid);
                 Some(events::AncestorBounds {
                     tag: n.tag().unwrap_or("").to_string(),
-                    id: n.attributes.get("id").cloned().unwrap_or_default(),
-                    class: n.attributes.get("class").cloned().unwrap_or_default(),
+                    id: n
+                        .attributes()
+                        .get("id")
+                        .map(str::to_owned)
+                        .unwrap_or_default(),
+                    class: n
+                        .attributes()
+                        .get("class")
+                        .map(str::to_owned)
+                        .unwrap_or_default(),
                     x,
                     y,
                     width,
@@ -3872,7 +3416,7 @@ impl RinchApp {
         let mut current = Some(hit_id);
         while let Some(nid) = current {
             if let Some(node) = tree.get(nid) {
-                if node.attributes.get("draggable").map(|v| v.as_str()) == Some("true") {
+                if node.attributes().get("draggable") == Some("true") {
                     return Some(nid);
                 }
                 current = node.parent;
@@ -3889,7 +3433,7 @@ impl RinchApp {
         let mut current = Some(hit_id);
         while let Some(nid) = current {
             if let Some(node) = tree.get(nid) {
-                if node.attributes.contains_key("data-ondrop") {
+                if node.attributes().contains_key("data-ondrop") {
                     return Some(nid);
                 }
                 current = node.parent;
@@ -3918,7 +3462,7 @@ impl RinchApp {
                 if let Some(node) = d.tree.get(nid) {
                     // A stale attribute must not stop the walk — see the note
                     // on the `data-onenter` walk (issue #141).
-                    if let Some(val) = node.attributes.get(attr) {
+                    if let Some(val) = node.attributes().get(attr) {
                         if let Some(id) = val
                             .parse::<usize>()
                             .ok()
@@ -3970,7 +3514,7 @@ impl RinchApp {
                     // A stale attribute must not stop the walk — see the note
                     // on the `data-onenter` walk (issue #141).
                     if let Some(id) = node
-                        .attributes
+                        .attributes()
                         .get(attr)
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|&id| events::has_click_handler(events::EventHandlerId(id)))
@@ -4154,7 +3698,7 @@ impl RinchApp {
                 if let Some(node) = d.tree.get(nid) {
                     // A stale attribute must not stop the walk — see the note
                     // on the `data-onenter` walk (issue #141).
-                    if let Some(val) = node.attributes.get(attr) {
+                    if let Some(val) = node.attributes().get(attr) {
                         if let Some(id) = val
                             .parse::<usize>()
                             .ok()
@@ -4201,8 +3745,8 @@ impl RinchApp {
         let mut current = Some(hit_id);
         while let Some(nid) = current {
             if let Some(node) = tree.get(nid) {
-                if node.attributes.contains_key("data-onfiledrop")
-                    || node.attributes.contains_key("data-ondropfiles")
+                if node.attributes().contains_key("data-onfiledrop")
+                    || node.attributes().contains_key("data-ondropfiles")
                 {
                     return Some(nid);
                 }
@@ -4241,7 +3785,7 @@ impl RinchApp {
         // carrying a live one.
         let live =
             |node: &rinch_dom::node::Node, attr: &str, has: fn(events::EventHandlerId) -> bool| {
-                node.attributes
+                node.attributes()
                     .get(attr)
                     .and_then(|v| v.parse::<usize>().ok())
                     .filter(|&id| has(events::EventHandlerId(id)))
@@ -4344,6 +3888,41 @@ impl RinchApp {
             .unwrap_or((0.0, 0.0))
         };
 
+        // What the ghost covers around its origin, in device pixels, measured
+        // once for the whole drag (#173): what its subtree paints, or `None`
+        // where that cannot be bounded (a `fixed` or `sticky` descendant).
+        // Such a ghost is drawn clipped to its own box as drawn (through its
+        // own transform) on both renderers, so its damage is that box rather
+        // than the whole surface on every frame (#3065).
+        #[cfg(any(
+            feature = "gpu-renderer",
+            feature = "android-gpu",
+            feature = "embed",
+            software_shell
+        ))]
+        let (ghost_clip, ghost_reach) = {
+            let d = doc.borrow();
+            let node = d.tree.get(node_id);
+            let (w, h) = node.map_or((1.0, 1.0), |n| {
+                (
+                    (n.layout.width as f64 * scale_factor).ceil().max(1.0),
+                    (n.layout.height as f64 * scale_factor).ceil().max(1.0),
+                )
+            });
+            let ghost_box = peniko::kurbo::Rect::new(0.0, 0.0, w, h);
+            // The box as `paint_subtree` draws it, through the root's own
+            // transform: an unbounded ghost is clipped to that, not to the
+            // untransformed box, which cut a rotated or scaled one short.
+            let ghost_clip = node.map_or(ghost_box, |n| {
+                let identity = peniko::kurbo::Affine::IDENTITY;
+                rinch_dom::paint::compose_node_transform(n, 0.0, 0.0, scale_factor, identity)
+                    .transform_rect_bbox(ghost_box)
+                    .expand()
+            });
+            let reach = rinch_dom::paint::paint_subtree_bounds(&d.tree, node_id, scale_factor);
+            (ghost_clip, reach)
+        };
+
         #[cfg(any(feature = "gpu-renderer", feature = "android-gpu", feature = "embed"))]
         let snapshot = {
             let mut painter = VelloPainter::new();
@@ -4361,6 +3940,13 @@ impl RinchApp {
                 d.tree.viewport.height as f64 * scale_factor,
             ));
 
+            if ghost_reach.is_none() {
+                painter.push_clip(
+                    peniko::Fill::NonZero,
+                    peniko::kurbo::Affine::IDENTITY,
+                    &rinch_dom::paint::painter::PaintShape::Rect(ghost_clip),
+                );
+            }
             rinch_dom::paint::paint_subtree(
                 &d.tree,
                 &mut painter,
@@ -4369,39 +3955,42 @@ impl RinchApp {
                 &mut d.font_cx,
                 &mut d.layout_cx,
             );
+            if ghost_reach.is_none() {
+                painter.pop_layer();
+            }
             painter
         };
 
+        // What the ghost covers wherever it is drawn: its damage (#173), and
+        // what the software pixmap holds as much of as the window can show.
         #[cfg(software_shell)]
-        let (snapshot_pixels, snapshot_width, snapshot_height) = {
-            let mut d = doc.borrow_mut();
-            let d = &mut *d;
+        let snapshot_bounds = ghost_reach.unwrap_or(ghost_clip);
 
-            // Compute the element's size in physical pixels for the snapshot pixmap
-            let node = d.tree.get(node_id);
-            let (sw, sh) = node
-                .map(|n| {
-                    let w = (n.layout.width as f64 * scale_factor).ceil() as u32;
-                    let h = (n.layout.height as f64 * scale_factor).ceil() as u32;
-                    (w.max(1), h.max(1))
-                })
-                .unwrap_or((1, 1));
-
-            let mut painter = TinySkiaPainter::new(sw, sh);
-            painter.fill_transparent();
-            // Grey text, as the GPU ghost (#2286 stage 3): drawn at the
-            // pointer, off the subpixel grid.
-            painter.set_subpixel_text(false);
-
-            rinch_dom::paint::paint_subtree(
-                &d.tree,
-                &mut painter,
+        // The software pixmap holds everything the ghost draws, as the GPU
+        // scene does (an outline or a shadow past the box, a scaled-up
+        // transform), within a surface's width and height of the grab point
+        // (#3065; `drag_ghost_software`). Only for a window that presents
+        // with software: one the GPU presents draws the scene, and owes it.
+        #[cfg(software_shell)]
+        let snapshot_software = {
+            use super::drag_ghost_software::{GhostRequest, SoftwareSnapshot};
+            let request = GhostRequest {
                 node_id,
-                scale_factor,
-                &mut d.font_cx,
-                &mut d.layout_cx,
-            );
-            (painter.pixels().to_vec(), sw, sh)
+                scale: scale_factor,
+                reach: ghost_reach,
+                clip: ghost_clip,
+                // The grab point, logical, in the snapshot's device pixels
+                // (`ActiveDrag::ghost_translate`).
+                anchor: (
+                    anchor.0 as f64 * scale_factor,
+                    anchor.1 as f64 * scale_factor,
+                ),
+            };
+            let mut snapshot = SoftwareSnapshot::owed(request);
+            if !self.presents_gpu_frames {
+                snapshot.paint_owed(doc);
+            }
+            snapshot
         };
 
         self.active_dnd = Some(ActiveDrag {
@@ -4409,11 +3998,9 @@ impl RinchApp {
             #[cfg(any(feature = "gpu-renderer", feature = "android-gpu", feature = "embed"))]
             snapshot,
             #[cfg(software_shell)]
-            snapshot_pixels,
+            snapshot_software,
             #[cfg(software_shell)]
-            snapshot_width,
-            #[cfg(software_shell)]
-            snapshot_height,
+            snapshot_bounds,
             anchor,
             cursor,
             over_target: None,
@@ -4435,7 +4022,7 @@ impl RinchApp {
             let d = doc.borrow();
             std::iter::successors(Some(node_id), |&id| d.tree.get(id).and_then(|n| n.parent))
                 .filter_map(|id| d.tree.get(id))
-                .find_map(|n| n.attributes.get("data-drag-ghost"))
+                .find_map(|n| n.attributes().get("data-drag-ghost"))
                 .is_some_and(|v| v.eq_ignore_ascii_case("false"))
         });
         if no_ghost {
@@ -4867,6 +4454,9 @@ impl RinchApp {
         {
             return handle.insert_text(t);
         }
+        // No binding and no text: the editor has no use for the key, and the
+        // shell may give it back to the platform (#3062, `key_down_unused`).
+        self.key_down_unused = true;
         false
     }
 
@@ -5309,16 +4899,19 @@ impl RinchApp {
         let Some(node) = d.tree.nodes.get_mut(node_id) else {
             return false;
         };
-        let want = self.focused_input_preedit.as_ref().map(|(text, _)| text);
-        if node.attributes.get("data-preedit") == want {
+        let want = self
+            .focused_input_preedit
+            .as_ref()
+            .map(|(text, _)| text.as_str());
+        if node.attributes().get("data-preedit") == want {
             return false;
         }
         match want {
             Some(text) => {
-                node.attributes.insert("data-preedit".into(), text.clone());
+                node.write_attribute("data-preedit", text);
             }
             None => {
-                node.attributes.remove("data-preedit");
+                node.erase_attribute("data-preedit");
             }
         }
         // The composition is painted inline from `data-preedit`: name the
@@ -5988,7 +5581,7 @@ impl RinchApp {
             if textblock.is_none() && Self::is_editor_textblock(&d.tree, id) {
                 textblock = Some(id);
             }
-            if node.attributes.get("data-pm-editor").map(String::as_str) == Some("true") {
+            if node.attributes().get("data-pm-editor") == Some("true") {
                 container = Some(id);
                 break;
             }
@@ -6027,6 +5620,7 @@ impl RinchApp {
         x: f32,
         y: f32,
     ) -> Option<EditorPoint> {
+        rinch_dom::text_residency::ensure_shaped(&d.tree, tb);
         let node = d.tree.get(tb)?;
         // An empty textblock has no inline content and so no Parley layout — the
         // only cursor position in it is offset 0.
@@ -6078,12 +5672,10 @@ impl RinchApp {
             let Some(node) = d.tree.get(id) else {
                 return false;
             };
-            if task_item.is_none()
-                && node.attributes.get("data-pm-type").map(String::as_str) == Some("task_item")
-            {
+            if task_item.is_none() && node.attributes().get("data-pm-type") == Some("task_item") {
                 task_item = Some(id);
             }
-            if node.attributes.get("data-pm-editor").map(String::as_str) == Some("true") {
+            if node.attributes().get("data-pm-editor") == Some("true") {
                 break;
             }
             cur = node.parent;
@@ -6100,7 +5692,7 @@ impl RinchApp {
         let content = item_node.children.iter().copied().find(|&c| {
             d.tree
                 .get(c)
-                .is_some_and(|n| n.attributes.contains_key("data-pm-type"))
+                .is_some_and(|n| n.attributes().contains_key("data-pm-type"))
         });
         let Some(content) = content else {
             return false;
@@ -6123,14 +5715,11 @@ impl RinchApp {
         let Some(node) = tree.get(id) else {
             return false;
         };
-        let Some(pm_type) = node.attributes.get("data-pm-type") else {
+        let Some(pm_type) = node.attributes().get("data-pm-type") else {
             return false; // text node or mark wrapper (`data-pm-mark`)
         };
         // The editor root and void leaves are never text-cursor targets.
-        if matches!(
-            pm_type.as_str(),
-            "doc" | "image" | "horizontal_rule" | "hard_break"
-        ) {
+        if matches!(pm_type, "doc" | "image" | "horizontal_rule" | "hard_break") {
             return false;
         }
         // Containers hold schema-node element children; a textblock's children are
@@ -6139,9 +5728,9 @@ impl RinchApp {
         // must not make its paragraph read as a container (#1099).
         !node.children.iter().any(|&c| {
             tree.get(c).is_some_and(|n| {
-                n.attributes
+                n.attributes()
                     .get("data-pm-type")
-                    .is_some_and(|t| !matches!(t.as_str(), "hard_break" | "image"))
+                    .is_some_and(|t| !matches!(t, "hard_break" | "image"))
             })
         })
     }
@@ -6209,7 +5798,7 @@ impl RinchApp {
             return Some(rect);
         }
         // Text only: vertical motion falls back to the model on a blank line,
-        // where `DomDocument::query_caret_rect` would answer the block's box.
+        // where `DomLayout::query_caret_rect` would answer the block's box.
         d.text_caret_window_rect_with_affinity(tb, flat, affinity)
     }
 
@@ -6377,6 +5966,7 @@ impl RinchApp {
                 .filter(|&(leaf_tb, _, _)| leaf_tb == tb)
                 .map(|(_, leaf, _)| leaf);
             let d = doc.borrow();
+            rinch_dom::text_residency::ensure_shaped(&d.tree, tb);
             let layout = &d.tree.get(tb)?.text_layout.as_ref()?.layout;
             leaf.and_then(|leaf| line_index_of(layout, LineOf::InlineBox(leaf)))
                 .or_else(|| line_index_of(layout, LineOf::Caret(flat, aff)))
@@ -6385,6 +5975,7 @@ impl RinchApp {
         let target = if down { own + 1 } else { own.checked_sub(1)? };
         let (byte, inline_box) = {
             let d = doc.borrow();
+            rinch_dom::text_residency::ensure_shaped(&d.tree, tb);
             let node = d.tree.get(tb)?;
             let layout = node.text_layout.as_ref()?;
             if target >= layout.layout.len() {
@@ -6496,7 +6087,7 @@ impl RinchApp {
         let mut cur = Some(hit);
         while let Some(id) = cur {
             let node = d.tree.get(id)?;
-            if node.attributes.get("data-pm-editor").map(String::as_str) == Some("true") {
+            if node.attributes().get("data-pm-editor") == Some("true") {
                 return Some(id);
             }
             cur = node.parent;
@@ -6523,10 +6114,10 @@ impl RinchApp {
         let mut cur = Some(hit);
         while let Some(id) = cur {
             let node = d.tree.get(id)?;
-            if leaf.is_none() && node.attributes.contains_key("data-pm-type") {
+            if leaf.is_none() && node.attributes().contains_key("data-pm-type") {
                 leaf = Some(id);
             }
-            if node.attributes.get("data-pm-editor").map(String::as_str) == Some("true") {
+            if node.attributes().get("data-pm-editor") == Some("true") {
                 return leaf; // inside an editor — return the leaf if we passed one
             }
             cur = node.parent;
@@ -6549,10 +6140,10 @@ impl RinchApp {
         let mut cur = tree.get(node)?.parent;
         while let Some(id) = cur {
             let n = tree.get(id)?;
-            if n.attributes.get("data-pm-editor").map(String::as_str) == Some("true") {
+            if n.attributes().get("data-pm-editor") == Some("true") {
                 return host.map(|h| (id, h));
             }
-            if host.is_none() && n.attributes.contains_key(crate::editor::NODE_VIEW_ATTR) {
+            if host.is_none() && n.attributes().contains_key(crate::editor::NODE_VIEW_ATTR) {
                 host = Some(id);
             }
             cur = n.parent;
@@ -6589,13 +6180,14 @@ impl RinchApp {
                 if textblock.is_none() && Self::is_editor_textblock(&d.tree, id) {
                     textblock = Some(id);
                 }
-                if node.attributes.get("data-pm-editor").map(String::as_str) == Some("true") {
+                if node.attributes().get("data-pm-editor") == Some("true") {
                     container = Some(id);
                     break;
                 }
                 cur = node.parent;
             }
             let (container, tb) = (container?, textblock?);
+            rinch_dom::text_residency::ensure_shaped(&d.tree, tb);
             let node = d.tree.get(tb)?;
             let layout = node.text_layout.as_ref()?;
             // The same mapping into the textblock's layout space as
@@ -6631,6 +6223,7 @@ impl RinchApp {
             }
             let doc = self.doc.clone()?;
             let d = doc.borrow();
+            rinch_dom::text_residency::ensure_shaped(&d.tree, tb);
             let node = d.tree.get(tb)?;
             let layout = node.text_layout.as_ref()?;
             let pad_l = node.computed_style.padding_left.to_px() - node.scroll_offset.0 as f32;
@@ -6721,12 +6314,10 @@ impl RinchApp {
             let container = loop {
                 let id = cur?;
                 let node = d.tree.get(id)?;
-                if image.is_none()
-                    && node.attributes.get("data-pm-type").map(String::as_str) == Some("image")
-                {
+                if image.is_none() && node.attributes().get("data-pm-type") == Some("image") {
                     image = Some(id);
                 }
-                if node.attributes.get("data-pm-editor").map(String::as_str) == Some("true") {
+                if node.attributes().get("data-pm-editor") == Some("true") {
                     break id;
                 }
                 cur = node.parent;

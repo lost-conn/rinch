@@ -917,9 +917,6 @@ Where desktop still differs from a browser:
 - **A margin that collapses through a child's end** — the last child of a
   `height: auto` child carrying `margin-bottom` — is not counted; a browser
   counts it.
-- **An in-flow box that overflows its own parent** — a 300px child of a
-  `height: 50px` child — is not counted: a browser scrolls 200 to it, desktop
-  0 (#2054). An absolute box in the same place is.
 
 ### Why not `scrollbar-color` / `scrollbar-width`?
 
@@ -1008,7 +1005,7 @@ For `width`, `height`, `min-width`/`min-height`, `max-width`/`max-height` and
 
 They are checked against Chrome 153 in block, flex (both axes, and
 `flex-basis`), grid, `inline-block`/`inline-flex`, `absolute` and `fixed`
-contexts (`crates/rinch-dom/tests/intrinsic_sizing_twin_tests.rs`). What still
+contexts (`crates/rinch-dom/tests/it/block_flex_and_grid/intrinsic_sizing_twin_tests.rs`). What still
 differs, each with its issue:
 
 - **`width: stretch` on a flex item** whose content is wider than the

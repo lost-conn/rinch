@@ -14,7 +14,7 @@
 //! nearest live `data-rid` above the control — the walk a press on the control
 //! itself takes. Desktop used to do none of it: a press on a `<label for>`
 //! dispatched **0** times and focused nothing. rinch-web gets it from the
-//! browser (its `#272` fixtures in `rinch-web/tests/keyboard_activation.rs`).
+//! browser (its `#272` fixtures in `rinch-web/tests/it/focus/keyboard_activation.rs`).
 //!
 //! A `data-rid` the press already dispatched is **not** dispatched again by the
 //! forwarded click: `Checkbox`, `Radio` and `Switch` put their handler on the
@@ -208,7 +208,7 @@ fn node_by_id(app: &RinchApp, wanted: &str) -> u64 {
     d.tree
         .nodes
         .iter()
-        .find(|(_, n)| n.attributes.get("id").map(String::as_str) == Some(wanted))
+        .find(|(_, n)| n.attributes().get("id") == Some(wanted))
         .map(|(id, _)| id)
         .unwrap_or_else(|| panic!("no #{wanted}"))
 }
@@ -434,7 +434,7 @@ fn component_points(app: &RinchApp, text_class: &str, box_class: &str) -> [(f32,
             .nodes
             .iter()
             .find(|(_, n)| {
-                n.attributes
+                n.attributes()
                     .get("class")
                     .is_some_and(|c| c.split_whitespace().any(|k| k == class))
             })

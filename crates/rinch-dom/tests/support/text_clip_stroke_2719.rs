@@ -1,11 +1,11 @@
 //! The #2719 page and its comparison with Chrome, shared by the software
 //! painter's tests (`text_clip_stroke_2719_tests.rs`) and the GPU painter's
-//! (`crates/rinch/tests/gpu_text_clip_stroke_2719.rs`), which include it with
+//! (`crates/rinch/tests/it/gpu_text_clip_stroke_2719.rs`), which include it with
 //! `#[path]`. The header of the first says what the page and the fixtures
 //! are and how the comparison works.
 #![allow(dead_code)]
 
-use rinch_core::dom::DomDocument;
+use rinch_core::dom::DomTree;
 use rinch_dom::RinchDocument;
 
 const FACE: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");

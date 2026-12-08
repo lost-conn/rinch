@@ -233,9 +233,50 @@ fn child_component() -> NodeHandle {
 }
 ```
 
+### One current observer: each run is its own tracking frame (#3047)
+
+`Runtime::observer` (`crates/rinch-core/src/reactive/tracking.rs`) is the one
+observer a signal or memo read subscribes: the effect run or memo recompute in
+progress, or none. `ObserverGuard` makes an id current for a run and puts back
+the one it displaced; `untracked`, `untracked_handler` and `suspend_tracking`
+hide it (`SuspendObservers`) and put it back. The rule: **an observer depends on
+exactly what was read while it was current**.
+
+Runs nest all the time. Outside a batch a write flushes the effects it wakes on
+the spot, inside the writer's run, and that includes every write an effect makes
+while a batch's exit flush runs it (the flag is lowered for the flush). A memo
+recomputes inside the read that wants it. Until #3047 the slot was a stack: a
+nested run was pushed over the writer, and `untracked` popped one frame, so an
+`untracked` read inside the nested run subscribed the **writer**. `if let` and
+`match` render a new branch under `untracked`, re-reading the scrutinee to bind
+its names, so an effect that set a result signal to "loading" was subscribed to
+that signal by the branch swap its own write caused. When the answer arrived it
+ran again (re-ofscp's admin console sent every request twice). Earlier fixes had
+patched the same leak per site: #491/#1190 put exactly one `untracked` at every
+render boundary so the stack stayed balanced, and #932 made the app-callback
+sites suspend the whole stack. With one slot there is no frame below to expose,
+so `untracked` and `untracked_handler` now do the same thing. They keep separate
+names because they record different decisions.
+
+Suspensions are counted per run (`Suspensions`), not saved and restored, so
+they end in any order: the run's observer stays hidden until the last
+suspension taken in that run ends. Each suspension remembers the run it was
+taken in. Released in that run, it lowers the count; released after that run
+finished (a `suspend_tracking` guard kept past it), it does nothing, so a
+finished run's observer never comes back as current; released inside a run
+nested in its own (the guard moved there), it is recorded and taken off the
+count when the outer run is current again. An observer that runs inside an
+`untracked` region starts with no suspensions and tracks normally. Pinned by
+the `suspension` and `guard` tests in `tracking.rs`. Pinned by `crates/rinch-core/tests/it/effect_own_reads_3047.rs` (nested
+flush, batch exit flush, memo, effect created in a run) and
+`crates/rinch-macros/tests/it/rsx_effect_own_reads_3047.rs` (the issue's `match`
+and `if let` screens). The path is the same on desktop and rinch-web: nothing
+in it is backend code, and `spawn_local` never polls inline (the first poll is
+scheduled).
+
 ### Intervals and polled signals off the native frame loop (#1773)
 
-`set_interval` (`rinch-core/src/timer.rs`) is a chain of `set_timeout` ticks,
+`set_interval` (`rinch-core/src/timer/mod.rs`) is a chain of `set_timeout` ticks,
 so it needs no backend of its own: a thread-local `INTERVALS` map holds each
 interval's pending `TimeoutHandle` (the handle the app keeps is a stable id),
 each tick re-arms from its own deadline (fixed rate; more than a period late it
@@ -246,7 +287,7 @@ has no frame loop, so `poll_signal` calls a waker hook
 keeps one drain scheduled (rAF while `polls_want_every_frame()`, else
 `setTimeout(next_poll_due())`, nothing when the registry is empty), each drain
 inside a `batch`. Pins: `timer::tests` (`an_interval_*`, the two rate tests),
-`poll::waker_tests`, `rinch-web/tests/poll_signal_1773.rs`.
+`poll::waker_tests`, `rinch-web/tests/it/document/poll_signal_1773.rs`.
 
 ### One clock for timers and `rinch::time::now()` (#2839)
 
@@ -262,7 +303,7 @@ for `d` fires exactly when `now()` has moved by `d`. Natively the scheduler
 thread reads `std::time::Instant::now()`, the same clock `now()` reads without
 a harness. The clock is thread-local and installs nest, so two `TestApp`s on
 one thread share one; another thread (with or without a harness) has its own.
-Pins: `timer::tests::now_*`, `rinch/tests/testing_harness.rs` `*_2839`.
+Pins: `timer::tests::now_*`, `rinch/tests/it/testing_harness.rs` `*_2839`.
 
 ### UI timing on `now()` (#2842)
 
@@ -281,8 +322,8 @@ clock is set. In an app `now()` is `Instant::now()`, so the shell's
 `WaitUntil` deadlines (`title_tooltip_deadline`, blink) are unchanged. Kept on
 the wall clock on purpose: touch and long-press timing (shell, Android), WM
 and OS drag waits, host wake scheduling, and perf timings. Pins:
-`rinch/tests/ui_clock_2842.rs`, `blink::tests::the_phase_follows_the_virtual_clock_2842`,
-`rinch-editor-view/tests/history_time_940.rs`, `rinch-components/tests/select_keyboard_434.rs`,
+`rinch/tests/it/ui_clock_2842.rs`, `blink::tests::the_phase_follows_the_virtual_clock_2842`,
+`rinch-editor-view/tests/it/history_time_940.rs`, `rinch-components/tests/it/select_keyboard_434.rs`,
 `canvas::wheel_tests::the_gesture_clock_follows_the_virtual_clock_2842`.
 
 ### A cleared timer wakes nothing (#2832)
@@ -329,7 +370,7 @@ above. They are in `rinch`, not `rinch-web`, because `rinch-web` depends on
 
 A `set_timeout` armed before any install is lost (the backend-less branch of
 `timer::schedule` warns and drops it); a task spawned before is picked up.
-Pins: `rinch-web/tests/install_runtime_1956.rs` (no mount: control, install
+Pins: `rinch-web/tests/it/document/install_runtime_1956.rs` (no mount: control, install
 twice, no DOM, timers, `sleep`, polls, then a mount). The `RinchContext` call
 has no committed browser test: `rinch-web`'s tests build `rinch` without
 `embed`, and turning it on there would change every test's `rinch`.
@@ -439,7 +480,7 @@ outside A's `tracing` subscriber. Now:
   bits. The first cut put the tag in the generation instead, which cut the
   counter's period to 2^24 − 1: a stale handle came back to life after
   16 777 215 allocations on one thread (review of #2780,
-  `tests/stale_handle_wrap_2780.rs`, `--ignored`). `SignalStore::slot_of` masks
+  `tests/it/stale_handle_wrap_2780.rs`, `--ignored`). `SignalStore::slot_of` masks
   the slot out of an id and answers `None` for an id carrying another thread's
   tag, so two threads' ids never alias: a write run on the wrong thread finds
   nothing where it used to write that thread's signal of the same slot. The
@@ -493,11 +534,12 @@ What an app pays: a `send` on the main thread does one relaxed atomic load
 more (`HOST_TAGS`); a signal lookup masks the id and compares its tag; a
 queued entry carries a `u32` more; a drain is one `extract_if` pass where it
 was a `drain(..)`, with the same one allocation. No lock or allocation per send
-was added. Pins: `rinch-core/tests/host_threads_2778.rs`,
+was added. Pins: `rinch-core/tests/it/host_threads_2778.rs`,
 `reactive::tests::a_reused_thread_tag_continues_its_generation_counter`,
 `a_signals_id_names_its_thread`, `a_signals_generation_keeps_its_32_bits`,
-`rinch/tests/testing_parallel_send_2778.rs` (no main thread registered) and
-`testing_parallel_send_registered_2778.rs` (one registered on another thread).
+`rinch/tests/it/testing_parallel_send_2778.rs` (no main thread registered) and
+`rinch/tests/testing_parallel_send_registered_2778.rs` (one registered on another
+thread, a program of its own).
 
 **A wake asks for a frame only when the document has something to draw**
 (#2608). After `proxy_wake_up`'s drain (and `monitors_changed`'s outputs
@@ -541,9 +583,9 @@ with `try_with` for the same reason. `Sleep` arms `set_timeout` (unowned) on
 first poll and clears it on drop. `rinch_http::fetch_async` and
 `rinch_ws::WsStream` are thin adapters over the callback APIs (their callbacks
 registered `unowned`: the future's holder decides the lifetime). Pins:
-`rinch-core/tests/task_1767.rs`, `task_default_wake_1767.rs`,
-`rinch-http/tests/fetch_async_1767.rs`, `rinch-ws/tests/stream_1767.rs`,
-`rinch-web/tests/spawn_local_1767.rs` (Chrome 155).
+`rinch-core/tests/it/task_1767.rs`, `task_default_wake_1767.rs`,
+`rinch-http/tests/it/fetch_async_1767.rs`, `rinch-ws/tests/it/stream_1767.rs`,
+`rinch-web/tests/it/document/spawn_local_1767.rs` (Chrome 155).
 
 `rinch_ws::WsRequest` (#1773) is what `connect(url)` builds: the subprotocols
 are validated by the browser's rule in `lib.rs` (`validate_protocols`) on both
@@ -558,7 +600,7 @@ own refused; the worker connects with `connect_with_config(.., 0)` because
 tungstenite's `connect` follows up to 3 redirects and copies every header to
 the `Location` target (`wss` to `ws` included), which a browser never does. tungstenite fails a handshake whose server chose none of
 the offered protocols, where a browser opens; pinned in
-`rinch-ws/tests/subprotocols_1773.rs`. Web pins: `web_subprotocols_1773.rs`,
+`rinch-ws/tests/it/subprotocols_1773.rs`. Web pins: `web_subprotocols_1773.rs`,
 whose live half runs only when built with `RINCH_WS_TEST_URL` (CI sets none).
 
 `WsHandle::drop` unregisters the connection's callbacks from the thread-local
@@ -569,7 +611,7 @@ dropped during thread-local teardown with the table already gone; `with`
 panicked there, and a panic in a TLS destructor aborts the process on exit.
 Dropping the callbacks inside the borrow made the second shape panic outside
 exit too: the captured handle's own drop re-borrowed the table. Pins:
-`rinch-ws/tests/drop_at_exit_1952.rs` (the app-local shape, the forced
+`rinch-ws/tests/it/drop_at_exit_1952.rs` (the app-local shape, the forced
 table-teardown shape, and the ordinary nested drop).
 
 ## Background workers (`rinch::worker`, #1772)
@@ -633,8 +675,8 @@ or a failed start posts `{rinchFailed}` and closes the worker, and the worker's
 `Failed` too. `terminate` is `Worker.terminate()`: Firefox stops a busy
 worker at once, Chrome after its ~2 s forcible-termination delay (measured: a
 1.5 s busy loop runs to its end, a 5 s one does not). Pins:
-`crates/rinch/tests/worker_1772.rs` (desktop), `crates/rinch-web/tests/worker_1772.rs`
+`crates/rinch/tests/main_thread/worker_1772.rs` (desktop), `crates/rinch-web/tests/it/document/worker_1772.rs`
 (Chrome 155 and Firefox 155; a `BroadcastChannel` shows whether a terminated
-handler reached its end), `crates/rinch-web/tests/worker_start_failure_1772.rs`
+handler reached its end), `crates/rinch-web/tests/it/document/worker_start_failure_1772.rs`
 (a failed start before any mount). CI runs the desktop file through its own
 line in the feature-gated step (`[[test]] required-features = ["worker"]`).

@@ -3,129 +3,10 @@
 use std::collections::HashMap;
 
 use peniko::Brush;
-use peniko::color::{AlphaColor, Srgb};
 
 use crate::RinchDocument;
 use crate::node::RawNodeId;
 use crate::node::{LayoutResult, NodeContext, NodeKind};
-
-/// The parent-inherited text properties a text node's `TextMeasure` carries.
-///
-/// A named struct rather than the wide tuple this used to be, because **two
-/// functions fill it and they must agree field for field**:
-/// [`RinchDocument::sync_text_contexts`] refreshes every text node and
-/// [`RinchDocument::sync_dirty_text_contexts`] refreshes the ones a DOM
-/// mutation or a restyle touched. As eleven positional elements spelled out
-/// twice, a property added to one and not the other was a silent disagreement
-/// between a full relayout and an incremental one — and #698 had to add two.
-///
-/// The list is the `TextMeasure` half of the "one list" documented at
-/// [`crate::computed_style::ComputedStyle::same_text_layout_inputs`]: a
-/// property read here must be listed there too, or a restyle that changes it
-/// keeps the layout it invalidated.
-struct TextContextFields {
-    font_size: f32,
-    font_weight: f32,
-    font_family: String,
-    line_height_css: String,
-    color: AlphaColor<Srgb>,
-    no_wrap: bool,
-    white_space: crate::computed_style::WhiteSpaceValue,
-    letter_spacing: f32,
-    word_spacing: f32,
-    overflow_wrap: crate::computed_style::OverflowWrapValue,
-    word_break: crate::computed_style::WordBreakValue,
-    line_break: crate::computed_style::LineBreakValue,
-    hyphens_none: bool,
-    text_indent: crate::computed_style::TextIndentValue,
-    text_overflow: crate::computed_style::TextOverflowValue,
-    parent_overflow_hidden: bool,
-}
-
-impl TextContextFields {
-    /// Read them off the text node's parent element, or fall back to the
-    /// document defaults when it has none.
-    fn from_parent(parent: Option<&crate::node::Node>) -> Self {
-        use crate::computed_style::{OverflowValue, WhiteSpaceValue};
-        let Some(parent) = parent else {
-            return Self {
-                font_size: 16.0,
-                font_weight: 400.0,
-                font_family: "sans-serif".to_string(),
-                line_height_css: String::new(),
-                color: AlphaColor::<Srgb>::from_rgba8(0, 0, 0, 255),
-                no_wrap: false,
-                white_space: WhiteSpaceValue::Normal,
-                letter_spacing: 0.0,
-                word_spacing: 0.0,
-                overflow_wrap: crate::computed_style::OverflowWrapValue::default(),
-                word_break: crate::computed_style::WordBreakValue::default(),
-                line_break: crate::computed_style::LineBreakValue::default(),
-                hyphens_none: false,
-                text_indent: crate::computed_style::TextIndentValue::default(),
-                text_overflow: crate::computed_style::TextOverflowValue::default(),
-                parent_overflow_hidden: false,
-            };
-        };
-        let cs = &parent.computed_style;
-        Self {
-            font_size: cs.font_size,
-            font_weight: cs.font_weight,
-            font_family: if cs.font_family.is_empty() {
-                "sans-serif".to_string()
-            } else {
-                cs.font_family.clone()
-            },
-            line_height_css: match &cs.line_height {
-                crate::computed_style::LineHeightValue::Normal => String::new(),
-                crate::computed_style::LineHeightValue::Absolute(v) => format!("{}px", v),
-                crate::computed_style::LineHeightValue::Relative(v) => v.to_string(),
-            },
-            color: cs
-                .color
-                .unwrap_or_else(|| AlphaColor::<Srgb>::from_rgba8(0, 0, 0, 255)),
-            // Whether white-space prevents wrapping.
-            no_wrap: matches!(
-                cs.white_space,
-                WhiteSpaceValue::NoWrap | WhiteSpaceValue::Pre
-            ),
-            white_space: cs.white_space,
-            letter_spacing: cs.letter_spacing,
-            word_spacing: cs.word_spacing,
-            overflow_wrap: cs.overflow_wrap,
-            word_break: cs.word_break,
-            line_break: cs.line_break,
-            hyphens_none: cs.hyphens_none,
-            text_indent: cs.text_indent,
-            text_overflow: cs.text_overflow,
-            parent_overflow_hidden: matches!(
-                cs.overflow_x,
-                OverflowValue::Hidden | OverflowValue::Clip
-            ),
-        }
-    }
-
-    /// Write them into the Taffy node context a text node measures out of.
-    fn apply_to(self, tm: &mut crate::node::TextMeasure, node_id: RawNodeId) {
-        tm.font_size = self.font_size;
-        tm.font_weight = self.font_weight;
-        tm.font_family = self.font_family;
-        tm.line_height_css = self.line_height_css;
-        tm.node_id = node_id;
-        tm.color = self.color;
-        tm.no_wrap = self.no_wrap;
-        tm.white_space = self.white_space;
-        tm.letter_spacing = self.letter_spacing;
-        tm.word_spacing = self.word_spacing;
-        tm.overflow_wrap = self.overflow_wrap;
-        tm.word_break = self.word_break;
-        tm.line_break = self.line_break;
-        tm.hyphens_none = self.hyphens_none;
-        tm.text_indent = self.text_indent;
-        tm.text_overflow = self.text_overflow;
-        tm.parent_overflow_hidden = self.parent_overflow_hidden;
-    }
-}
 
 /// How `RINCH_TREE_CHECK` makes the post-layout sweep behave (#584).
 ///
@@ -173,15 +54,15 @@ impl RinchDocument {
         let t0 = web_time::Instant::now();
         let style_before = self.tree.perf.get(Counter::TimeStyleNs);
         self.tree.perf.bump(Counter::LayoutResolves);
-        let epoch = self.tree.layout_epoch;
+        let epoch = self.tree.invalidation.layout_epoch;
         self.resolve_layout_inner(width, height);
         self.align_table_cells();
         // Outside list markers are placed from the finished lines (#1356). An
         // item that gained or lost the marker's minimum line is laid out
         // again, once: the second pass cannot change what the first found
         // (the floor only grows a box that has no line).
-        if self.tree.layout_epoch != epoch && self.place_list_markers() {
-            self.tree.layout_dirty = true;
+        if self.tree.invalidation.layout_epoch != epoch && self.place_list_markers() {
+            self.tree.invalidation.layout_dirty = true;
             self.resolve_layout_inner(width, height);
             self.align_table_cells();
             self.place_list_markers();
@@ -195,6 +76,10 @@ impl RinchDocument {
         self.tree
             .perf
             .add(Counter::TimeLayoutNs, total.saturating_sub(style));
+        // The boxes are final: settle the roots a query shaped again, and
+        // drop the lines of text paint stopped drawing, if it painted since
+        // the last pass (`crate::text_residency`).
+        self.settle_text_residency();
     }
 
     fn resolve_layout_inner(&mut self, width: f32, height: f32) {
@@ -233,7 +118,7 @@ impl RinchDocument {
         // answers `false` for a `background-image`, which changes no box — it
         // publishes those by marking their users paint-dirty instead.)
         if self.drain_pending_images() {
-            self.tree.layout_dirty = true;
+            self.tree.invalidation.layout_dirty = true;
         }
         // A picture the last paint could not afford to filter is painted
         // again (#2456).
@@ -242,26 +127,26 @@ impl RinchDocument {
         // Resolve Stylo styles and apply to Taffy nodes (only if dirty)
         // The nodes a tick moved a `color` / `font-size` sample on (#777,
         // #787) are restyled by this frame's one cascade.
-        for id in std::mem::take(&mut self.tree.animated_recascade) {
+        for id in std::mem::take(&mut self.tree.animations.animated_recascade) {
             self.mark_recascade(id);
         }
-        if self.tree.styles_dirty {
+        if self.tree.invalidation.styles_dirty {
             self.resolve_styles();
             self.apply_stylo_styles_to_taffy();
-            self.tree.styles_dirty = false;
+            self.tree.invalidation.styles_dirty = false;
         }
         // A `color` / `font-size` transition or animation that pass started
         // or ended is cascaded once more, with its samples (#777, #787), so
         // this frame's descendants and `em` lengths already see it. Once: the
         // second pass starts nothing the first did not.
-        if !self.tree.animated_recascade.is_empty() {
-            for id in std::mem::take(&mut self.tree.animated_recascade) {
+        if !self.tree.animations.animated_recascade.is_empty() {
+            for id in std::mem::take(&mut self.tree.animations.animated_recascade) {
                 self.mark_recascade(id);
             }
             self.resolve_styles();
             self.apply_stylo_styles_to_taffy();
-            self.tree.styles_dirty = false;
-            self.tree.animated_recascade.clear();
+            self.tree.invalidation.styles_dirty = false;
+            self.tree.animations.animated_recascade.clear();
         }
         // Stylo frees an unused rule node only through the rule tree's GC,
         // which its own traversal runs and rinch's hand-rolled cascade did
@@ -276,14 +161,14 @@ impl RinchDocument {
         self.resolve_tables();
         // Everything styled so far is rendered by this frame; a later
         // cascade has a before-change style to transition from.
-        for id in std::mem::take(&mut self.tree.styled_unrendered) {
+        for id in std::mem::take(&mut self.tree.invalidation.styled_unrendered) {
             if let Some(n) = self.tree.nodes.get_mut(id) {
                 n.styled_unrendered = false;
             }
         }
         // …and every animation minted so far starts its clock with it
         // (#768).
-        if !self.tree.active_animations.is_empty() {
+        if !self.tree.animations.active_animations.is_empty() {
             let now = self.animation_now_ms();
             self.tree.start_pending_animations(now);
         }
@@ -292,6 +177,9 @@ impl RinchDocument {
         // (on wasm32 only queued: the host runs them outside this borrow,
         // `image_cache::run_queued_loads`).
         self.request_background_image_loads();
+        // Then let go of the pictures no node uses any more, when the cache
+        // has grown enough to pay for looking (`image_cache::retention`).
+        self.tree.release_unused_images();
 
         // Skip full layout recompute when no layout-affecting properties changed.
         // Paint-only changes (background-color, opacity, cursor on hover) set
@@ -305,35 +193,35 @@ impl RinchDocument {
         // A `<textarea>` whose value changed owes its scroll range and clamp
         // whichever way this goes: here when layout is skipped, and in
         // `clamp_scroll_offsets` (which refreshes every textarea) when it runs.
-        if self.tree.layout_dirty {
-            self.tree.textarea_extent_dirty.clear();
+        if self.tree.invalidation.layout_dirty {
+            self.tree.invalidation.textarea_extent_dirty.clear();
         } else {
             self.refresh_value_changed_textareas();
         }
-        if !self.tree.layout_dirty {
+        if !self.tree.invalidation.layout_dirty {
             // A relative inline's inset change (#2412) takes this path too:
             // `build_ifc_layouts` keeps its lines and moves their spans.
-            if !self.tree.dirty_ifc_text_roots.is_empty()
-                || !self.tree.relative_offset_roots.is_empty()
+            if !self.tree.ifc.dirty_ifc_text_roots.is_empty()
+                || !self.tree.invalidation.relative_offset_roots.is_empty()
             {
                 self.tree.hit_cache.invalidate();
-                self.tree.layout_epoch = self.tree.layout_epoch.wrapping_add(1);
+                self.tree.invalidation.layout_epoch =
+                    self.tree.invalidation.layout_epoch.wrapping_add(1);
                 self.tree.perf.bump(Counter::LayoutSkippedTextOnly);
-                self.sync_dirty_text_contexts();
                 let t = web_time::Instant::now();
                 let mut temp_layout_cx = std::mem::take(&mut self.layout_cx);
                 self.build_ifc_layouts(&mut temp_layout_cx);
                 self.layout_cx = temp_layout_cx;
                 self.tree.perf.add_elapsed(Counter::TimeBuildIfcNs, t);
-                self.tree.dirty_ifc_text_roots.clear();
+                self.tree.ifc.dirty_ifc_text_roots.clear();
                 // The rebuild may have moved an
                 // atomic inline along its line (`text-align`), and no
                 // read-back runs on this path. It moves an inline span the
                 // same way, and a box whose containing block that span is
                 // (#631) with it; nothing but a second look says so.
-                if self.tree.abs_inline_cb_seen {
+                if self.tree.out_of_flow.abs_inline_cb_seen {
                     self.measure_inline_containing_blocks();
-                    self.tree.abs_late_moves = true;
+                    self.tree.out_of_flow.abs_late_moves = true;
                 }
                 crate::out_of_flow::replace_all(&mut self.tree);
                 // The rebuild may also have moved the static position of a
@@ -346,15 +234,16 @@ impl RinchDocument {
             } else {
                 if viewport_changed {
                     self.tree.hit_cache.invalidate();
-                    self.tree.layout_epoch = self.tree.layout_epoch.wrapping_add(1);
+                    self.tree.invalidation.layout_epoch =
+                        self.tree.invalidation.layout_epoch.wrapping_add(1);
                 }
                 self.tree.perf.bump(Counter::LayoutSkippedPaintOnly);
                 return;
             }
         }
         self.tree.hit_cache.invalidate();
-        self.tree.layout_epoch = self.tree.layout_epoch.wrapping_add(1);
-        self.tree.layout_dirty = false;
+        self.tree.invalidation.layout_epoch = self.tree.invalidation.layout_epoch.wrapping_add(1);
+        self.tree.invalidation.layout_dirty = false;
 
         let root_taffy = match self.tree.nodes[self.tree.root_id].taffy_id {
             Some(id) => id,
@@ -364,15 +253,15 @@ impl RinchDocument {
         // changed. Text-only changes (e.g. slider label "50%" → "19%") preserve the
         // existing IFC structure and Taffy's internal cache — only the dirty text
         // node gets re-measured, avoiding the 80ms full-tree Parley rebuild.
-        if self.tree.ifc_dirty {
+        if self.tree.ifc.ifc_dirty {
             self.tree.ifc_setup_passes += 1;
             self.tree.perf.bump(Counter::IfcFullPasses);
-            match self.tree.ifc_full_reason.take() {
+            match self.tree.ifc.ifc_full_reason.take() {
                 Some(reason) => self.tree.perf.bump(reason.counter()),
                 None => self.tree.perf.bump(Counter::IfcFullUnattributed),
             }
             // A whole-document pass covers every seed recorded since the last.
-            self.tree.ifc_seeds.clear();
+            self.tree.ifc.ifc_seeds.clear();
             // Structural change — clear dirty_ifc_text_roots so
             // build_ifc_layouts considers ALL IFC roots (and rebuilds every
             // one without a valid `text_layout`). Without this, stale entries
@@ -390,38 +279,23 @@ impl RinchDocument {
             // the document to measure one appended row.
             let t_ifc = web_time::Instant::now();
             self.tree.perf.bump(Counter::IfcSetupPasses);
-            self.tree.dirty_ifc_text_roots.clear();
+            self.tree.ifc.dirty_ifc_text_roots.clear();
 
             // Handle display:contents by rebuilding taffy children for affected nodes
+            // Text that may be a Taffy box gets its leaf first (`text_leaf.rs`).
+            self.materialize_text_leaves(None);
             self.sync_display_contents(None);
 
             // Detect and set up inline formatting contexts
             self.setup_inline_formatting_contexts(None);
 
-            // Sync font-size and the rest of the inherited text properties from
-            // parent elements into text node contexts.
-            //
-            // **Before `compute_inline_block_layouts`, and that ordering is
-            // #625.** A `NodeContext::Text` is created with `font_size: 16.0`,
-            // `font_weight: 400.0` and empty `font_family`/`line_height_css` —
-            // placeholders this pass replaces. An atomic inline whose interior
-            // is a *flex* or *grid* container measures its text through that
-            // context, so running the measure first measured every one of them
-            // with the placeholders: `font-size: 32px` produced the same 211x22
-            // box as 16px, and the declared `line-height: 20px` came out 22,
-            // Parley's default for an undeclared 16px line, while paint used the
-            // real style and overflowed the box by 240px.
-            //
-            // It ran after for as long as the pass has existed, and only
-            // `inline-block` hid it: **that** interior is an inline formatting
-            // context (#592), and `build_inline_layout` reads the computed
-            // styles directly rather than the Taffy context, so the inline-block
-            // arm of #625 is fixed twice over. `inline-flex` and `inline-grid`
-            // have no second route and this line is the whole of their fix —
-            // measured, by putting the two calls back in their old order with
-            // everything else in #592 kept: `inline-block` stays correct and the
-            // other two regress to 211x22.
-            self.sync_text_contexts();
+            // A text leaf an atomic inline's flex or grid interior measures
+            // reads its parent's style when it is measured
+            // (`TextMeasure::of`), so it is right whatever ran before. It was
+            // a copy refreshed by a sync pass here, which had to run before
+            // the line below: measured first, the copy's create-time
+            // placeholders sized every `inline-flex` and `inline-grid` at
+            // 16px (#625).
 
             // Pre-compute layout for inline-block children that were detached from Taffy.
             // They need their own subtree measured so walk_inline_children can read dimensions.
@@ -432,9 +306,9 @@ impl RinchDocument {
             // above has only just decided.
             self.refresh_ifc_signatures(None);
 
-            self.tree.ifc_dirty = false;
+            self.tree.ifc.ifc_dirty = false;
             self.tree.perf.add_elapsed(Counter::TimeIfcSetupNs, t_ifc);
-        } else if !self.tree.ifc_seeds.is_empty() {
+        } else if !self.tree.ifc.ifc_seeds.is_empty() {
             // The scoped structural pass (`crate::ifc_scope`): the same passes,
             // in the same order, over only the formatting containers the
             // recorded mutations reached. Everything else keeps its splices,
@@ -451,15 +325,11 @@ impl RinchDocument {
                 self.tree
                     .perf
                     .add(Counter::IfcScopeNodes, scope.nodes.len() as u64);
+                self.materialize_text_leaves(Some(&scope));
                 self.sync_display_contents(Some(&scope));
                 self.setup_inline_formatting_contexts(Some(&scope));
-                // Before the atomic inlines are sized, for #625's reason (see
-                // the whole-document branch above).
-                self.sync_scoped_text_contexts(&scope);
                 self.measure_scoped_atomic_inlines(&scope);
                 self.refresh_ifc_signatures(Some(&scope));
-            } else {
-                self.sync_dirty_text_contexts();
             }
             // What the scope queued (the atomic inlines around its
             // containers), what `refresh_ifc_signatures` queued, and what any
@@ -467,9 +337,6 @@ impl RinchDocument {
             self.remeasure_dirty_atomic_inlines();
             self.tree.perf.add_elapsed(Counter::TimeIfcSetupNs, t_ifc);
         } else {
-            // IFC structure unchanged — only sync text contexts for dirty nodes
-            self.sync_dirty_text_contexts();
-
             // An atomic inline is detached from its parent's Taffy child list,
             // so the compute below cannot reach it and the branch above — the
             // only thing that ever sized one — has been skipped. Re-measure the
@@ -507,7 +374,7 @@ impl RinchDocument {
         while inline_rounds_left > 0 && self.resolve_percentage_inline_blocks() {
             text_layout_cache = self.run_taffy_compute(root_taffy, available_space);
             inline_rounds_left -= 1;
-            if !self.tree.atomic_contributions_changed {
+            if !self.tree.atomic.atomic_contributions_changed {
                 break;
             }
         }
@@ -598,7 +465,7 @@ impl RinchDocument {
                         while inline_rounds_left > 0 && self.resolve_percentage_inline_blocks() {
                             text_layout_cache = self.run_taffy_compute(root_taffy, available_space);
                             inline_rounds_left -= 1;
-                            if !self.tree.atomic_contributions_changed {
+                            if !self.tree.atomic.atomic_contributions_changed {
                                 break;
                             }
                         }
@@ -627,11 +494,11 @@ impl RinchDocument {
                 // so a box tree walk that replaced them would lose that, and a walk
                 // that unioned them would cost every node a merge for the sake of a
                 // handful of boxes. This is O(boxes) and off the per-node path.
-                for anon_id in self.tree.anonymous_block_boxes.clone() {
+                for anon_id in self.tree.blocks.anonymous_block_boxes.clone() {
                     self.read_layout_results_for_box(anon_id);
                 }
-                if reread || !std::mem::take(&mut self.tree.abs_resolve_owed) {
-                    self.tree.abs_resolve_owed = false;
+                if reread || !std::mem::take(&mut self.tree.out_of_flow.abs_resolve_owed) {
+                    self.tree.out_of_flow.abs_resolve_owed = false;
                     break;
                 }
                 reread = true;
@@ -644,12 +511,12 @@ impl RinchDocument {
             self.build_ifc_layouts(&mut temp_layout_cx);
             self.layout_cx = temp_layout_cx;
             self.tree.perf.add_elapsed(Counter::TimeBuildIfcNs, t);
-            self.tree.dirty_ifc_text_roots.clear();
+            self.tree.ifc.dirty_ifc_text_roots.clear();
 
-            if self.tree.abs_inline_cb_seen {
+            if self.tree.out_of_flow.abs_inline_cb_seen {
                 self.measure_inline_containing_blocks();
             }
-            let spans_changed = self.tree.abs_inline_cb_seen
+            let spans_changed = self.tree.out_of_flow.abs_inline_cb_seen
                 && inline_rounds < 8
                 && self.resolve_ancestor_absolutes(true);
             // #1404: a box shrunk to fit from its static position has the
@@ -675,7 +542,7 @@ impl RinchDocument {
         // ones the detached atomic-inline computes measured this pass (an
         // `inline-flex` label), which the root compute never reaches.
         let mut text_layout_cache = text_layout_cache;
-        text_layout_cache.extend(std::mem::take(&mut self.tree.atomic_leaf_layouts));
+        text_layout_cache.extend(std::mem::take(&mut self.tree.atomic.atomic_leaf_layouts));
         self.copy_cached_text_layouts(text_layout_cache);
 
         // Clamp scroll offsets to the valid range after layout. When a scroll
@@ -697,8 +564,8 @@ impl RinchDocument {
         // inline span's fragments — a containing block with no box of its
         // own, #631 — are measured in; a box resolved against one was read
         // back before this layout's lines existed.
-        if self.tree.abs_inline_cb_seen {
-            self.tree.abs_late_moves = true;
+        if self.tree.out_of_flow.abs_inline_cb_seen {
+            self.tree.out_of_flow.abs_late_moves = true;
         }
         crate::out_of_flow::replace_all(&mut self.tree);
 
@@ -719,8 +586,8 @@ impl RinchDocument {
         // animation half of `apply_stylo_styles_to_taffy` deliberately reads no
         // flag. It used to read this one, and an animation present in the first
         // frame therefore never started at all.
-        if !self.tree.transitions_enabled {
-            self.tree.transitions_enabled = true;
+        if !self.tree.animations.transitions_enabled {
+            self.tree.animations.transitions_enabled = true;
         }
 
         // `RINCH_TREE_CHECK=1` sweeps every Taffy-tree inconsistency, every
@@ -787,6 +654,9 @@ impl RinchDocument {
                     for line in self.dom_tree_violations() {
                         eprintln!("TREECHECK {line}");
                     }
+                    for line in self.tree.layout_tree_violations() {
+                        eprintln!("TREECHECK {line}");
+                    }
                 }
                 TreeCheckMode::Fail => {
                     let verdict = self.tree_check_verdict();
@@ -843,10 +713,10 @@ impl RinchDocument {
         let layout_cx = &mut self.layout_cx;
         let nodes = &self.tree.nodes;
         let (min_content, resolved_at, percent_resolved_at, min_requests) = (
-            &self.tree.atomic_min_content,
-            &self.tree.keyword_inline_cb_width,
-            &self.tree.percent_inline_cb_width,
-            &self.tree.atomic_min_requests,
+            &self.tree.atomic.atomic_min_content,
+            &self.tree.atomic.keyword_inline_cb_width,
+            &self.tree.atomic.percent_inline_cb_width,
+            &self.tree.atomic.atomic_min_requests,
         );
         // A root in `dirty_ifc_text_roots` must not be answered from a size
         // measured before it went dirty. That used to be spelled as a bypass —
@@ -856,8 +726,8 @@ impl RinchDocument {
         // the same thing and lets this compute reuse what it shapes itself.
         // (Most routes into the set already dropped them; the virtualized
         // editor's materialisation is one that does not.)
-        for root in &self.tree.dirty_ifc_text_roots {
-            if let Some(entry) = self.tree.ifc_measure_cache.get_mut(root) {
+        for root in &self.tree.ifc.dirty_ifc_text_roots {
+            if let Some(entry) = self.tree.ifc.ifc_measure_cache.get_mut(root) {
                 entry.sizes.clear();
             }
         }
@@ -870,10 +740,10 @@ impl RinchDocument {
             RefCell::new(HashMap::new());
         // Persistent IFC measure cache — survives across frames.
         // Only invalidated when an IFC root's text content changes.
-        let ifc_measure_cache = RefCell::new(std::mem::take(&mut self.tree.ifc_measure_cache));
+        let ifc_measure_cache = RefCell::new(std::mem::take(&mut self.tree.ifc.ifc_measure_cache));
         // The bands each IFC root was finally laid out beside, for the paint
         // layout; a root laid out with no float beside it drops its entry.
-        let ifc_float_bands = RefCell::new(std::mem::take(&mut self.tree.ifc_float_bands));
+        let ifc_float_bands = RefCell::new(std::mem::take(&mut self.tree.blocks.ifc_float_bands));
 
         let t = web_time::Instant::now();
         let measure = measure_fn(|inputs, measured_id, context, style, block_ctx| {
@@ -908,12 +778,7 @@ impl RinchDocument {
             // `with_first_baseline` hands it to Taffy (#1013).
             // Whether its containing block's height is definite, as this
             // final layout takes it (#2427).
-            crate::ifc::note_containing_block_height(
-                nodes,
-                measured_id,
-                context.as_deref(),
-                &inputs,
-            );
+            crate::ifc::note_containing_block_height(nodes, measured_id, context, &inputs);
             let mut first_baseline: Option<f32> = None;
             // Offered a room, not given a width (#2425): no width known to
             // the caller and none of the box's own, so its width is its
@@ -936,7 +801,7 @@ impl RinchDocument {
             // (`AtomicContributions::percent_cyclic`).
             let percent_cyclic = sizing_to_fit;
             let compressed = match context {
-                Some(NodeContext::Replaced { .. } | NodeContext::Image { .. }) => {
+                Some(NodeContext::Replaced(_) | NodeContext::Image(_)) => {
                     crate::replaced::min_content_style(&inputs, style)
                 }
                 _ => None,
@@ -955,7 +820,12 @@ impl RinchDocument {
                     };
 
                     match context {
-                        Some(NodeContext::Text(text)) => {
+                        Some(NodeContext::Text(text_id)) => {
+                            // The text and its parent's style, read off the
+                            // DOM (`TextMeasure::of`).
+                            let Some(text) = crate::node::TextMeasure::of(nodes, *text_id) else {
+                                return taffy::Size::ZERO;
+                            };
                             if text.content.is_empty() {
                                 return taffy::Size {
                                     width: 0.0,
@@ -982,7 +852,7 @@ impl RinchDocument {
                             let leaf = crate::ifc::shape_text_leaf(
                                 font_cx,
                                 layout_cx,
-                                text,
+                                &text,
                                 wrap_width,
                                 known_dims.width.unwrap_or(0.0),
                             );
@@ -1003,15 +873,10 @@ impl RinchDocument {
                                 height: known_dims.height.unwrap_or(leaf.height),
                             }
                         }
-                        Some(NodeContext::Image {
-                            natural,
-                            aspect,
-                            alt,
-                            ..
-                        }) => crate::replaced::measure_image(
-                            *natural,
-                            *aspect,
-                            alt.as_ref(),
+                        Some(NodeContext::Image(image)) => crate::replaced::measure_image(
+                            image.natural,
+                            image.aspect,
+                            image.alt.as_ref(),
                             known_dims,
                             style,
                             inputs.parent_size,
@@ -1288,8 +1153,7 @@ impl RinchDocument {
                                 at_width
                             });
                             let room_height = inline_layout.content_height();
-                            let room_baseline =
-                                crate::ifc::first_line_baseline(&inline_layout.layout);
+                            let room_baseline = inline_layout.layout.first_baseline();
                             let at_width = rebroken
                                 .as_ref()
                                 .map(|lines| {
@@ -1345,23 +1209,15 @@ impl RinchDocument {
                                 height: known_dims.height.unwrap_or(h),
                             }
                         }
-                        Some(NodeContext::FormControl {
-                            content_width,
-                            content_height,
-                        }) => crate::form_control::measure(
-                            *content_width,
-                            *content_height,
+                        Some(NodeContext::FormControl(m)) => crate::form_control::measure(
+                            m.content_width,
+                            m.content_height,
                             known_dims,
                         ),
-                        Some(NodeContext::Replaced {
-                            width,
-                            height,
-                            ratio,
-                            aspect,
-                        }) => crate::replaced::contribution(
+                        Some(NodeContext::Replaced(m)) => crate::replaced::contribution(
                             crate::replaced::measure(
-                                (*width, *height),
-                                aspect.used_ratio(*ratio),
+                                (m.width, m.height),
+                                m.aspect.used_ratio(m.ratio),
                                 known_dims,
                                 style,
                                 inputs.parent_size,
@@ -1391,8 +1247,8 @@ impl RinchDocument {
             .unwrap();
 
         // Restore the persistent IFC measure cache (dirty_ifc_text_roots cleared after build_ifc)
-        self.tree.ifc_measure_cache = ifc_measure_cache.into_inner();
-        self.tree.ifc_float_bands = ifc_float_bands.into_inner();
+        self.tree.ifc.ifc_measure_cache = ifc_measure_cache.into_inner();
+        self.tree.blocks.ifc_float_bands = ifc_float_bands.into_inner();
 
         let perf = &self.tree.perf;
         perf.add(Counter::TaffyMeasureCalls, measure_calls.get());
@@ -1410,109 +1266,8 @@ impl RinchDocument {
         text_layout_cache.into_inner()
     }
 
-    /// Incremental version of `sync_text_contexts` — only processes text nodes
-    /// that are in `dirty_nodes` or `dirty_text_contexts`. Used when IFC
-    /// structure is unchanged (ifc_dirty=false) to avoid walking all text nodes.
-    ///
-    /// The second set is the one a **restyle** fills (#678): `dirty_nodes`
-    /// records DOM mutations, and a recascade is not one, so a text node whose
-    /// parent's `font-size` changed was measured out of a context built from the
-    /// old one. See `NodeTree::dirty_text_contexts`.
-    pub(crate) fn sync_dirty_text_contexts(&mut self) {
-        let mut updates: Vec<(taffy::NodeId, RawNodeId, TextContextFields)> = Vec::new();
-
-        for id in self
-            .tree
-            .dirty_nodes
-            .iter()
-            .copied()
-            .chain(self.tree.dirty_text_contexts.iter().copied())
-        {
-            let Some(node) = self.tree.nodes.get(id) else {
-                continue;
-            };
-            if !matches!(&node.kind, NodeKind::Text(_)) {
-                continue;
-            }
-            let Some(taffy_id) = node.taffy_id else {
-                continue;
-            };
-            let parent = node.parent.and_then(|p| self.tree.nodes.get_live(p));
-            updates.push((taffy_id, id, TextContextFields::from_parent(parent)));
-        }
-        self.tree.dirty_text_contexts.clear();
-
-        for (taffy_id, node_id, fields) in updates {
-            if let Some(ctx) = self.tree.taffy.get_node_context_mut(taffy_id)
-                && let NodeContext::Text(tm) = ctx
-            {
-                fields.apply_to(tm, node_id);
-            }
-        }
-    }
-
-    /// Refresh every text node's `TextMeasure` from its parent's computed
-    /// style — the full pass, run when the IFC structure changed.
-    ///
-    /// [`TextContextFields`] is the property list, shared with
-    /// [`Self::sync_dirty_text_contexts`] so the full and incremental passes
-    /// cannot disagree about what a text node is measured with.
-    /// [`Self::sync_text_contexts`] over a scoped pass's regions (the text
-    /// nodes whose parent — and so whose inherited text style — can have
-    /// changed with the structure), plus whatever a restyle queued in
-    /// `dirty_text_contexts`.
-    pub(crate) fn sync_scoped_text_contexts(&mut self, scope: &crate::ifc_scope::IfcScope) {
-        let mut updates: Vec<(taffy::NodeId, RawNodeId, TextContextFields)> = Vec::new();
-        for &(id, _, _) in &scope.region {
-            let Some(node) = self.tree.nodes.get_live(id) else {
-                continue;
-            };
-            if !matches!(&node.kind, NodeKind::Text(_)) {
-                continue;
-            }
-            let Some(taffy_id) = node.taffy_id else {
-                continue;
-            };
-            let parent = node.parent.and_then(|p| self.tree.nodes.get_live(p));
-            updates.push((taffy_id, id, TextContextFields::from_parent(parent)));
-        }
-        for (taffy_id, node_id, fields) in updates {
-            if let Some(ctx) = self.tree.taffy.get_node_context_mut(taffy_id)
-                && let NodeContext::Text(tm) = ctx
-            {
-                fields.apply_to(tm, node_id);
-            }
-        }
-        self.sync_dirty_text_contexts();
-    }
-
-    pub(crate) fn sync_text_contexts(&mut self) {
-        // Every text node is refreshed below, so nothing stays owed.
-        self.tree.dirty_text_contexts.clear();
-        let mut updates: Vec<(taffy::NodeId, RawNodeId, TextContextFields)> = Vec::new();
-
-        for (id, node) in &self.tree.nodes {
-            if let NodeKind::Text(_) = &node.kind {
-                let Some(taffy_id) = node.taffy_id else {
-                    continue;
-                };
-                // Read from the parent's parsed computed_style, not from CSS strings.
-                let parent = node.parent.and_then(|p| self.tree.nodes.get_live(p));
-                updates.push((taffy_id, id, TextContextFields::from_parent(parent)));
-            }
-        }
-
-        for (taffy_id, node_id, fields) in updates {
-            if let Some(ctx) = self.tree.taffy.get_node_context_mut(taffy_id)
-                && let NodeContext::Text(tm) = ctx
-            {
-                fields.apply_to(tm, node_id);
-            }
-        }
-    }
-
     /// The `<textarea>`s whose value changed since the last resolve
-    /// (`NodeTree::textarea_extent_dirty`), on a resolve that runs no layout:
+    /// (`Invalidation::textarea_extent_dirty`), on a resolve that runs no layout:
     /// shape each one's text for its scroll range, so `scroll_height`, the
     /// wheel and the bars read the new value's height right after the write,
     /// and hold its scroll offset inside that range — a value that shrank to
@@ -1520,7 +1275,7 @@ impl RinchDocument {
     /// like layout's clamp (review of #2023). A value that grew moves
     /// nothing: Chrome keeps the offset.
     fn refresh_value_changed_textareas(&mut self) {
-        let ids = std::mem::take(&mut self.tree.textarea_extent_dirty);
+        let ids = std::mem::take(&mut self.tree.invalidation.textarea_extent_dirty);
         for id in ids {
             if !self
                 .tree
@@ -1564,7 +1319,7 @@ impl RinchDocument {
         // `scroll_height` until the next layout. Shaped only when its text,
         // caret, width or font changed (`form_control::displayed_metrics`).
         // A document that never made a textarea scans nothing.
-        if self.tree.textarea_elements > 0 {
+        if self.tree.counts.textarea_elements > 0 {
             for (id, node) in self.tree.nodes.iter() {
                 if node.tag() == Some("textarea") {
                     crate::form_control::refresh_textarea_extent(
@@ -1629,7 +1384,7 @@ impl RinchDocument {
             self.tree.nodes[node_id].scroll_remainder = (0.0, 0.0);
             // An absolute box placed past this scroller summed the old
             // offset (`out_of_flow::replace_all`).
-            self.tree.abs_late_moves = true;
+            self.tree.out_of_flow.abs_late_moves = true;
             // Queue a deferred scroll notification so the clamp isn't a silent
             // mutation (#144).
             self.tree.queue_scroll_clamp(node_id, max_scroll);
@@ -1791,11 +1546,11 @@ impl RinchDocument {
             let resized =
                 node.layout.width != new_layout.width || node.layout.height != new_layout.height;
             node.layout = new_layout;
-            self.tree.paint_dirty_nodes.push(anon_id);
+            self.tree.damage.paint_dirty_nodes.push(anon_id);
             self.tree.note_marker_move(anon_id, resized);
             // Read back after the element walk placed the absolute boxes
             // (`out_of_flow::replace_all`).
-            self.tree.abs_late_moves = true;
+            self.tree.out_of_flow.abs_late_moves = true;
             // The out-of-flow boxes whose static position is in this box's
             // lines (#632) were read with it where it was. One of them is in
             // no list `replace_all` walks: an absolute box whose layout
@@ -1828,7 +1583,7 @@ impl RinchDocument {
             };
             if node.layout != zero {
                 node.layout = zero;
-                self.tree.paint_dirty_nodes.push(id);
+                self.tree.damage.paint_dirty_nodes.push(id);
             }
             // A hidden cell's children carry no `vertical-align` offset now.
             if let Some(cell) = node.table_cell.as_mut() {
@@ -1867,7 +1622,7 @@ impl RinchDocument {
             let zero = LayoutResult::default();
             if node.layout != zero {
                 node.layout = zero;
-                self.tree.paint_dirty_nodes.push(node_id);
+                self.tree.damage.paint_dirty_nodes.push(node_id);
             }
             for child_id in children {
                 self.read_layout_results(child_id);
@@ -1905,7 +1660,7 @@ impl RinchDocument {
             let zero = LayoutResult::default();
             if node.layout != zero {
                 node.layout = zero;
-                self.tree.paint_dirty_nodes.push(node_id);
+                self.tree.damage.paint_dirty_nodes.push(node_id);
             }
             for child_id in children {
                 self.read_layout_results(child_id);
@@ -1938,7 +1693,7 @@ impl RinchDocument {
             let zero = LayoutResult::default();
             if node.layout != zero {
                 node.layout = zero;
-                self.tree.paint_dirty_nodes.push(node_id);
+                self.tree.damage.paint_dirty_nodes.push(node_id);
             }
             for child_id in children {
                 self.read_layout_results(child_id);
@@ -1983,9 +1738,16 @@ impl RinchDocument {
             return;
         }
 
-        if let Some(taffy_id) = self.tree.nodes[node_id].taffy_id
-            && let Ok(taffy_layout) = self.tree.taffy.layout(taffy_id)
-        {
+        // A text node with no Taffy leaf is IFC content (`text_leaf.rs`): Taffy
+        // never laid it out, and it reads as the zero layout a detached,
+        // never-computed leaf answered, adjusted below like any other box (a
+        // root's direct text spans the root's lines).
+        let taffy_layout = match self.tree.nodes[node_id].taffy_id {
+            Some(taffy_id) => self.tree.taffy.layout(taffy_id).ok(),
+            None if self.tree.nodes[node_id].is_text() => Some(taffy::Layout::new()),
+            None => None,
+        };
+        if let Some(taffy_layout) = taffy_layout {
             let mut new_layout = LayoutResult {
                 x: taffy_layout.location.x,
                 y: taffy_layout.location.y,
@@ -2033,6 +1795,7 @@ impl RinchDocument {
                 };
                 if static_x.is_some() || static_y.is_some() {
                     self.tree
+                        .out_of_flow
                         .placed_absolutes
                         .push((node_id, crate::out_of_flow::OutOfFlowKind::Fixed));
                     self.tree.perf.bump(crate::perf::Counter::AbsBoxesVisited);
@@ -2043,6 +1806,7 @@ impl RinchDocument {
                         &self.tree.nodes[node_id].computed_style,
                     ) {
                         self.tree
+                            .out_of_flow
                             .abs_static_fits
                             .push((node_id, Some(crate::out_of_flow::OutOfFlowKind::Fixed)));
                     }
@@ -2051,7 +1815,7 @@ impl RinchDocument {
                     // Against the viewport as an ICB box is placed: margins
                     // added, `auto` margins sharing what two insets leave
                     // (#1980, #2002). The size is Taffy's: the pre-layout
-                    // bake (`out_of_flow::apply_out_of_flow_size_overrides`)
+                    // bake (`out_of_flow::size::apply_out_of_flow_size_overrides`)
                     // gave an `auto` or `stretch` size the room between two
                     // insets less the margins, and shrank one with fewer to
                     // fit in the viewport (#893); Taffy applied `min-`/`max-`
@@ -2107,9 +1871,13 @@ impl RinchDocument {
                 // (`paint::scrollbar::OverflowAbsolutes`), which also passes
                 // over a box with no area, as a box in a `display: none`
                 // subtree is — so nothing is asked here.
-                self.tree.overflow_absolutes.listed.push((node_id, kind));
+                self.tree
+                    .out_of_flow
+                    .overflow_absolutes
+                    .listed
+                    .push((node_id, kind));
                 if crate::out_of_flow::has_inline_containing_block(&self.tree, kind) {
-                    self.tree.abs_inline_cb_seen = true;
+                    self.tree.out_of_flow.abs_inline_cb_seen = true;
                 }
                 if let Some(kind) = kind
                     && crate::out_of_flow::is_laid_out(
@@ -2118,14 +1886,17 @@ impl RinchDocument {
                         (new_layout.width, new_layout.height),
                     )
                 {
-                    self.tree.placed_absolutes.push((node_id, kind));
+                    self.tree.out_of_flow.placed_absolutes.push((node_id, kind));
                     self.tree.perf.bump(crate::perf::Counter::AbsBoxesVisited);
                     // One shrunk to fit from its static position is looked
                     // at again once the lines say where that is (#1404).
                     if crate::out_of_flow::fits_from_static_position(
                         &self.tree.nodes[node_id].computed_style,
                     ) {
-                        self.tree.abs_static_fits.push((node_id, Some(kind)));
+                        self.tree
+                            .out_of_flow
+                            .abs_static_fits
+                            .push((node_id, Some(kind)));
                     }
                     // Its static position: Taffy's, or its place in a line
                     // (#632).
@@ -2157,9 +1928,14 @@ impl RinchDocument {
                     // Shrunk to fit in its parent from its static position,
                     // or in a grid: sized from the parent's last layout,
                     // which is checked once the lines are built (#1404).
-                    self.tree.abs_static_fits.push((node_id, None));
+                    self.tree.out_of_flow.abs_static_fits.push((node_id, None));
                 }
-                if kind.is_none() && self.tree.nodes[node_id].static_ifc_root.is_some() {
+                if kind.is_none()
+                    && self.tree.nodes[node_id]
+                        .rare_layout()
+                        .static_ifc_root
+                        .is_some()
+                {
                     // Taffy's own answer — the layout parent is the
                     // containing block — except on an axis with no inset,
                     // when the box sits among inline content: its static
@@ -2187,7 +1963,7 @@ impl RinchDocument {
             // same on every read.
             // Gated on the document having met the attribute at all: the
             // parent lookup per box per layout is otherwise measurable.
-            if self.tree.html_align_seen {
+            if self.tree.out_of_flow.html_align_seen {
                 new_layout.x += self.html_align_dx(node_id);
             }
 
@@ -2254,7 +2030,7 @@ impl RinchDocument {
                 let resized = node.layout.width != new_layout.width
                     || node.layout.height != new_layout.height;
                 node.layout = new_layout;
-                self.tree.paint_dirty_nodes.push(node_id);
+                self.tree.damage.paint_dirty_nodes.push(node_id);
                 self.tree.note_marker_move(node_id, resized);
             }
         }
@@ -2507,20 +2283,7 @@ impl RinchDocument {
         nodes: &crate::node_slab::NodeSlab,
         node_id: RawNodeId,
     ) -> Option<RawNodeId> {
-        let node = nodes.get_live(node_id)?;
-        // A hoisted out-of-flow box is held by its host's lists, not its DOM
-        // parent's (#591): its `layout` is relative to the host, so every
-        // coordinate sum steps there. `Node::hoisted_out_of_flow_to`.
-        if let Some(host) = node.hoisted_out_of_flow_to {
-            return Some(host);
-        }
-        if let Some(b) = node.run_box {
-            return Some(b);
-        }
-        // A box needs no arm of its own: it keeps a real `parent` edge to its
-        // container (it is simply absent from that container's `children`), so
-        // the ordinary answer is already right.
-        node.parent
+        nodes.get_live(node_id)?.box_tree_parent()
     }
 
     /// `node_id`'s children as the **box tree** sees them: its DOM children,
@@ -2614,7 +2377,7 @@ impl RinchDocument {
                 nodes.get_live(c).is_some_and(|child| {
                     child.is_split_inline()
                         || child.hosts_hoisted_out_of_flow
-                        || child.hoisted_out_of_flow_to.is_some()
+                        || child.hoisted_out_of_flow_to().is_some()
                 })
             })
         {
@@ -2909,7 +2672,7 @@ impl RinchDocument {
                 let Some(n) = nodes.get_live(id) else {
                     continue;
                 };
-                if n.hoisted_out_of_flow_to.is_some()
+                if n.hoisted_out_of_flow_to().is_some()
                     && let Some(t) = n.taffy_id
                 {
                     out.push(t);
@@ -3020,12 +2783,10 @@ impl RinchDocument {
     ///    (#513) and so is reached by no ancestor walk;
     /// 2. the box of any atomic inline above it, which no Taffy compute reaches
     ///    — [`Self::mark_atomic_inline_dirty`];
-    /// 3. the `NodeContext::Text` a text child is measured through when it is a
-    ///    flex or grid item, which is a *copy* of this node's typography and
-    ///    which the incremental sync would not refresh, because the set it reads
-    ///    records DOM mutations and a restyle is not one. Taffy caches a leaf
-    ///    measure per available space, so the leaf is marked as well as the
-    ///    context — refreshing one without the other changes nothing.
+    /// 3. the Taffy leaf (`NodeContext::Text`) a text child is measured through
+    ///    when it is a flex or grid item. Its measure reads this node's
+    ///    typography live (`TextMeasure::of`), but Taffy caches a leaf measure
+    ///    per available space and serves it back, so the leaf is marked dirty.
     ///
     /// Called from the cascade (`apply_stylo_styles_to_taffy`, gated on
     /// `ComputedStyle::same_text_layout_inputs`) and from the transition and
@@ -3072,7 +2833,6 @@ impl RinchDocument {
             {
                 self.invalidate_ifc_root(root);
             }
-            self.tree.dirty_text_contexts.insert(child);
             if let Some(t) = taffy_id {
                 let _ = self.tree.taffy.mark_dirty(t);
             }
@@ -3089,12 +2849,18 @@ impl RinchDocument {
         // boxes start from that style's strut (font size, line height), so a
         // `font-size` change of the container laid its text out against the
         // old strut (#663: 22px lines where a fresh layout made 20).
+        // One style for all of them, shared (`SharedComputedStyle`), made
+        // only when there is a box to take it.
+        let mut style: Option<crate::computed_style::SharedComputedStyle> = None;
         for b in self.tree.nodes[node_id].run_boxes.clone() {
             if self.tree.nodes.contains(b) {
-                let style = crate::computed_style::ComputedStyle::for_anonymous_box(
-                    &self.tree.nodes[node_id].computed_style,
-                );
-                self.tree.nodes[b].computed_style = style;
+                let style = style.get_or_insert_with(|| {
+                    crate::computed_style::ComputedStyle::for_anonymous_box(
+                        &self.tree.nodes[node_id].computed_style,
+                    )
+                    .into()
+                });
+                self.tree.nodes[b].computed_style = style.clone();
             }
             self.invalidate_ifc_root(b);
         }
@@ -3203,6 +2969,7 @@ impl RinchDocument {
             .is_some_and(|n| n.text_layout.is_some())
             || self
                 .tree
+                .ifc
                 .ifc_measure_cache
                 .get(&node_id)
                 .is_some_and(|e| !e.sizes.is_empty())
@@ -3226,7 +2993,7 @@ impl RinchDocument {
         if let Some(root) = self.tree.nodes.get_mut(root_id) {
             root.text_layout = None;
         }
-        self.tree.dirty_ifc_text_roots.insert(root_id);
+        self.tree.ifc.dirty_ifc_text_roots.insert(root_id);
         self.tree.forget_ifc_measures(root_id);
         if let Some(taffy_id) = self.tree.nodes.get(root_id).and_then(|n| n.taffy_id) {
             let _ = self.tree.taffy.mark_dirty(taffy_id);
@@ -3454,7 +3221,7 @@ impl RinchDocument {
     ///   declaration, and resolution reaches it by its own recursion.
     /// - **Any running `ActiveTransition`**, for the same nodes. Without this
     ///   the fix would not hold: `tick_transitions` walks
-    ///   `tree.active_transitions`, not the document, so a transition left
+    ///   `tree.animations.active_transitions`, not the document, so a transition left
     ///   behind by a detach keeps writing interpolated values into
     ///   `computed_style` — and would go on doing so after the re-insertion,
     ///   reinstating the very animation the flag reset removes. Cancelling on
@@ -3465,7 +3232,7 @@ impl RinchDocument {
     ///   `has_been_styled` either way — but a `@keyframes` animation has no
     ///   150ms bound to self-limit against, and the desktop shell decides
     ///   whether to keep asking for frames from
-    ///   whether `tree.active_animations` holds a running (not paused, #763)
+    ///   whether `tree.animations.active_animations` holds a running (not paused, #763)
     ///   animation (`rinch/src/app/event_dispatch.rs`).
     ///   A removed `Loader` kept a desktop app rendering forever, and on **every
     ///   removal route that leaves the subtree alive** this is now what stops
@@ -3498,7 +3265,7 @@ impl RinchDocument {
     ///
     /// # Where this is called from
     ///
-    /// **Five places in `dom_impl/dom_document_impl.rs` write `parent = None`.**
+    /// **Five places in `dom_impl/` (`tree.rs`, `content.rs`) write `parent = None`.**
     /// Four of them call this; the fifth does not need to. That count is the
     /// claim to check against `grep -n '\.parent = None'` if this file ever
     /// grows a sixth — an unhooked one is silent, which is how the fourth row
@@ -3542,12 +3309,12 @@ impl RinchDocument {
             };
             node.has_been_styled = false;
             stack.extend(node.children.iter().copied());
-            self.tree.active_transitions.remove(&id);
-            self.tree.active_animations.remove(&id);
+            self.tree.animations.active_transitions.remove(&id);
+            self.tree.animations.active_animations.remove(&id);
             // Guarded: `remove` hashes the key even on an empty map, and this
             // walk visits every node of a hidden branch (#783's Perf report).
-            if !self.tree.finished_animations.is_empty() {
-                self.tree.finished_animations.remove(&id);
+            if !self.tree.animations.finished_animations.is_empty() {
+                self.tree.animations.finished_animations.remove(&id);
             }
         }
     }
@@ -3629,7 +3396,7 @@ impl RinchDocument {
     ///
     /// # Where this is called from
     ///
-    /// **Four places in `dom_impl/dom_document_impl.rs` write
+    /// **Four places in `dom_impl/tree.rs` write
     /// `nodes[..].parent = Some(..)` for a node that may already be mounted**,
     /// and all four call this: `append_child`, `insert_before`, `insert_child`,
     /// and `replace_node` for its incoming `new`. `grep -n '\.parent = Some('`
@@ -3749,7 +3516,7 @@ where
     F: FnMut(
         taffy::LayoutInput,
         taffy::NodeId,
-        Option<&mut NodeContext>,
+        Option<&NodeContext>,
         &taffy::Style,
         Option<&mut taffy::BlockContext<'_>>,
     ) -> taffy::LayoutOutput,

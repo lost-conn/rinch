@@ -118,7 +118,7 @@ pub(super) fn set_child_text(text: &str) {
 
 pub(super) fn nothing_waiting(app: &RinchApp) -> bool {
     let d = app.doc.as_ref().unwrap().borrow();
-    d.tree.dirty_nodes.is_empty() && d.tree.style_dirty_nodes.is_empty()
+    d.tree.invalidation.dirty_nodes.is_empty() && d.tree.invalidation.style_dirty_nodes.is_empty()
 }
 
 /// Text that grows after a grant of what was asked asks for more, up to the
@@ -217,7 +217,7 @@ fn an_ordinary_window_is_not_content_sized() {
     assert!(
         d.tree
             .get(body)
-            .and_then(|n| n.attributes.get("style"))
+            .and_then(|n| n.attributes().get("style"))
             .is_none(),
         "rinch writes nothing on an ordinary window's body"
     );

@@ -9,7 +9,7 @@ use super::hit_testing::{
     find_scroll_container, find_scroll_container_at_point,
 };
 use super::*;
-use rinch_core::dom::{DomDocument, NodeId};
+use rinch_core::dom::NodeId;
 use rinch_dom::RinchDocument;
 use rinch_dom::paint::scrollbar::scrollbars;
 
@@ -173,7 +173,7 @@ fn scroller_offset(app: &RinchApp) -> (f64, f64) {
         .tree
         .nodes
         .iter()
-        .find(|(_, n)| n.attributes.get("class").is_some_and(|c| c == "scroller"))
+        .find(|(_, n)| n.attributes().get("class").is_some_and(|c| c == "scroller"))
         .map(|(id, _)| id)
         .unwrap();
     d.tree.nodes[id].scroll_offset

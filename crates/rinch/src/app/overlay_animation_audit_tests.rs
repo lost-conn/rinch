@@ -102,7 +102,7 @@ fn snapshot(app: &RinchApp) -> HashMap<u64, ComputedStyle> {
     d.tree
         .nodes
         .iter()
-        .map(|(id, n)| (id, n.computed_style.clone()))
+        .map(|(id, n)| (id, rinch_dom::ComputedStyle::clone(&n.computed_style)))
         .collect()
 }
 
@@ -112,7 +112,7 @@ fn class_of(app: &RinchApp, node: u64) -> String {
     let d = doc.borrow();
     d.tree
         .get(node)
-        .and_then(|n| n.attributes.get("class").cloned())
+        .and_then(|n| n.attributes().get("class").map(str::to_owned))
         .unwrap_or_else(|| format!("<node {node}, no class>"))
 }
 
@@ -120,6 +120,7 @@ fn running(app: &RinchApp, node: u64) -> usize {
     let doc = app.doc.as_ref().unwrap();
     let d = doc.borrow();
     d.tree
+        .animations
         .active_transitions
         .get(&node)
         .map(|m| m.len())
@@ -146,7 +147,7 @@ fn nodes_with_class(app: &RinchApp, class: &str) -> Vec<u64> {
         .nodes
         .iter()
         .filter(|(_, n)| {
-            n.attributes
+            n.attributes()
                 .get("class")
                 .is_some_and(|c| c.split_whitespace().any(|one| one == class))
         })
@@ -164,7 +165,7 @@ fn fire(app: &RinchApp, node: u64, attr: &str) {
         let d = doc.borrow();
         d.tree
             .get(node)
-            .and_then(|n| n.attributes.get(attr).cloned())
+            .and_then(|n| n.attributes().get(attr).map(str::to_owned))
             .unwrap_or_else(|| panic!("node {node} carries no `{attr}`"))
             .parse::<usize>()
             .expect("a handler id")
@@ -223,7 +224,7 @@ fn assert_nothing_was_refused(
         let doc = app.doc.as_ref().unwrap();
         let d = doc.borrow();
         for (id, node) in d.tree.nodes.iter() {
-            if node.transition_specs.is_empty() {
+            if node.transition_specs().is_empty() {
                 continue;
             }
             declaring += 1;
@@ -233,9 +234,9 @@ fn assert_nothing_was_refused(
                 // business.
                 continue;
             };
-            let live = d.tree.active_transitions.get(&id);
+            let live = d.tree.animations.active_transitions.get(&id);
             for change in diff_animatable(old, &node.computed_style) {
-                if find_matching_spec(&node.transition_specs, change.property).is_none() {
+                if find_matching_spec(node.transition_specs(), change.property).is_none() {
                     continue;
                 }
                 if live.is_some_and(|m| m.contains_key(&change.property)) {
@@ -244,9 +245,9 @@ fn assert_nothing_was_refused(
                 refused.push(format!(
                     "  {:?} on `{}` (node {id}) changed with no transition running",
                     change.property,
-                    node.attributes
+                    node.attributes()
                         .get("class")
-                        .cloned()
+                        .map(str::to_owned)
                         .unwrap_or_else(|| "<no class>".into()),
                 ));
             }
@@ -521,7 +522,7 @@ fn popover_fades_its_dropdown_out() {
     let start = {
         let doc = app.doc.as_ref().unwrap();
         let d = doc.borrow();
-        d.tree.active_transitions[&panel][&TransitionProperty::Visibility].start_time_ms
+        d.tree.animations.active_transitions[&panel][&TransitionProperty::Visibility].start_time_ms
     };
     {
         let doc = app.doc.as_ref().unwrap();

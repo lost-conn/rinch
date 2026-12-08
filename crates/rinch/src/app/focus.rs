@@ -145,7 +145,7 @@ pub(crate) struct PendingFocusWork {
 
 impl RinchApp {
     /// Mirror an editor claim into the document's `keyboard_editor` (issue
-    /// #1126), which `DomDocument::active_element` answers: an editor takes no
+    /// #1126), which `DomFocus::active_element` answers: an editor takes no
     /// CSS `:focus`, so `focused_node` never names it, and an overlay opened
     /// from it remembered no opener. Called wherever `focus_target` is written.
     pub(crate) fn sync_keyboard_editor(&self) {
@@ -158,7 +158,7 @@ impl RinchApp {
         // document borrow held (the arbiter's teardown borrows it too), and a
         // skipped write would leave the mirror naming the wrong editor.
         if let Some(doc) = &self.doc {
-            doc.borrow_mut().tree.keyboard_editor = editor;
+            doc.borrow_mut().tree.interaction.keyboard_editor = editor;
         }
     }
 
@@ -275,11 +275,10 @@ impl RinchApp {
         };
         let (new, blur, focusout, focus, focusin) = {
             let d = doc.borrow();
-            let connected = |id: u64| {
-                rinch_core::dom::DomDocument::is_connected(&*d, rinch_core::dom::NodeId(id))
-            };
+            let connected =
+                |id: u64| rinch_core::dom::DomTree::is_connected(&*d, rinch_core::dom::NodeId(id));
             let new = if self.window_focused {
-                rinch_core::dom::DomDocument::active_element(&*d)
+                rinch_core::dom::DomFocus::active_element(&*d)
                     .map(|n| n.0)
                     .filter(|&id| connected(id))
             } else {
@@ -316,7 +315,9 @@ impl RinchApp {
         bubbling: &str,
     ) -> (Vec<usize>, Vec<usize>) {
         let parse = |n: &rinch_dom::node::Node, attr: &str| {
-            n.attributes.get(attr).and_then(|v| v.parse::<usize>().ok())
+            n.attributes()
+                .get(attr)
+                .and_then(|v| v.parse::<usize>().ok())
         };
         let own = tree
             .get(node)
@@ -365,7 +366,7 @@ impl RinchApp {
         let mut cur = Some(start);
         while let Some(nid) = cur {
             let node = tree.get(nid)?;
-            if let Some(s) = node.attributes.get(attr) {
+            if let Some(s) = node.attributes().get(attr) {
                 return s.parse::<usize>().ok();
             }
             cur = node.parent;
@@ -484,7 +485,7 @@ impl RinchApp {
                 if let Some(doc) = &self.doc {
                     let mut d = doc.borrow_mut();
                     d.set_focus_visible(prev, false);
-                    if d.tree.focused_node == Some(prev) {
+                    if d.tree.interaction.focused_node == Some(prev) {
                         d.update_focus(None);
                     }
                 }
@@ -502,7 +503,7 @@ impl RinchApp {
                 if let Some(doc) = &self.doc {
                     let mut d = doc.borrow_mut();
                     d.set_focus_visible(prev, false);
-                    if d.tree.focused_node == Some(prev) {
+                    if d.tree.interaction.focused_node == Some(prev) {
                         d.update_focus(None);
                     }
                 }
@@ -861,7 +862,7 @@ impl RinchApp {
                 d.tree.get(id).map_or((None, None), |node| {
                     (
                         node.tag().map(str::to_string),
-                        node.attributes.get("type").cloned(),
+                        node.attributes().get("type").map(str::to_owned),
                     )
                 })
             })

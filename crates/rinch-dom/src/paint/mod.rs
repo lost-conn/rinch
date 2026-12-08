@@ -9,9 +9,14 @@ mod blur;
 mod border_dashes;
 mod borders;
 pub mod clip;
+#[cfg(feature = "glyph-atlas")]
+mod colr;
 mod contenteditable;
 pub mod damage;
+mod drawn_text;
+mod evicted_ink;
 pub(crate) mod filter;
+mod frame_blob;
 #[cfg(feature = "glyph-atlas")]
 pub mod glyph_atlas;
 mod gradient;
@@ -28,6 +33,7 @@ pub use raster_cache::BUDGET_BYTES as RASTER_CACHE_BUDGET_BYTES;
 pub mod scrollbar;
 mod select;
 pub mod slicing;
+mod subtree;
 mod svg;
 mod text;
 mod text_clip;
@@ -51,6 +57,7 @@ pub use layer_bounds::{UNBOUNDED, opacity_layer_bounds};
 use layer_bounds::{
     clip_cuts_nothing, opacity_layer_shape, subtree_is_entirely_outside, subtree_paint_extent,
 };
+pub use subtree::{paint_subtree, paint_subtree_at, paint_subtree_bounds};
 pub(crate) use svg::parse_paint_order;
 use svg::*;
 pub(crate) use text::LayeredSpans;
@@ -137,7 +144,7 @@ pub fn compute_dirty_region(
     viewport_w: f64,
     viewport_h: f64,
 ) -> Option<Rect> {
-    if tree.paint_dirty_nodes.is_empty() {
+    if tree.damage.paint_dirty_nodes.is_empty() {
         return None;
     }
     let damage = compute_damage(tree, scale, viewport_w, viewport_h);
@@ -203,7 +210,7 @@ fn compute_damage_impl(
     mut by_node: Option<&mut Vec<NodeDamage>>,
 ) -> DamageRegion {
     let mut region = DamageRegion::new(viewport_w, viewport_h);
-    if tree.paint_dirty_nodes.is_empty() {
+    if tree.damage.paint_dirty_nodes.is_empty() {
         return region;
     }
     // The rects the node being measured names, and the node that paints
@@ -260,10 +267,11 @@ fn compute_damage_impl(
                 let mut above = Vec::new();
                 let mut last = None;
                 let starts = tree
+                    .damage
                     .paint_dirty_nodes
                     .iter()
                     .map(|&d| tree.get(d).and_then(|n| n.parent))
-                    .chain(tree.bar_check_parents.iter().map(|&p| Some(p)));
+                    .chain(tree.damage.bar_check_parents.iter().map(|&p| Some(p)));
                 for start in starts {
                     // A sibling of the last one: its chain is in already.
                     if start.is_none() || start == last {
@@ -286,7 +294,7 @@ fn compute_damage_impl(
 
     // Deduplicate — paint_dirty_nodes may have duplicates
     let mut seen = HashSet::new();
-    for &node_id in &tree.paint_dirty_nodes {
+    for &node_id in &tree.damage.paint_dirty_nodes {
         if !seen.insert(node_id) {
             continue;
         }
@@ -312,8 +320,19 @@ fn compute_damage_impl(
         // A box that moved carries its whole painted subtree with it, static
         // or positioned (see the doc above, #2222). A subtree the walk cannot
         // bound answers `UNBOUNDED` and the frame repaints in full.
-        let moved = node.painted.is_some()
-            && (node.prev_layout.x != node.layout.x || node.prev_layout.y != node.layout.y);
+        // A transform that changed carries it too: a translate written frame
+        // by frame by a `transform` transition moves no layout, and the box
+        // stays a stacking context throughout, so neither the layout test
+        // nor `reordered` below sees what its subtree painted past the box
+        // (a sortable item's `::before` slot, left at the item's old place).
+        // Asked only of a box with a transform of its own, now or as painted.
+        let moved = node.painted.as_ref().is_some_and(|p| {
+            node.prev_layout.x != node.layout.x
+                || node.prev_layout.y != node.layout.y
+                || ((p.transform.is_some() || node.has_applied_transform())
+                    && position_and_transform_in(tree, node_id, scale, Frame::Painted).2
+                        != transform)
+        });
         // A box that started or stopped clipping its content since it was
         // painted: what it painted unclipped is cleared or what it paints
         // unclipped now is drawn, past its own rect (#2222). Walked with its
@@ -665,7 +684,7 @@ fn compute_damage_impl(
     // by their ancestors' filter reach.
     spread.set(0.0);
     named_rects.borrow_mut().clear();
-    for &(rx, ry, rw, rh) in &tree.paint_dirty_removed_rects {
+    for &(rx, ry, rw, rh) in &tree.damage.paint_dirty_removed_rects {
         // Rects stored at scale=1; apply current scale
         if rw > 0.0
             && rh > 0.0
@@ -693,15 +712,16 @@ fn compute_damage_impl(
         let now = scrollbar::scrollbars(tree, scroller, 1.0);
         // A container with no record painted no bar: every scroll container
         // a paint draws is recorded (`NodeTree::consume_paint_dirty`).
-        let was = tree
-            .painted_bars
-            .get(&scroller)
-            .copied()
-            .unwrap_or(scrollbar::Scrollbars {
-                vertical: None,
-                horizontal: None,
-                ..now
-            });
+        let was =
+            tree.damage
+                .painted_bars
+                .get(&scroller)
+                .copied()
+                .unwrap_or(scrollbar::Scrollbars {
+                    vertical: None,
+                    horizontal: None,
+                    ..now
+                });
         if was == now {
             continue;
         }
@@ -801,18 +821,18 @@ fn compute_damage_impl(
 /// axis) that is an ancestor of a paint-dirty node whose **geometry** may have
 /// changed — never painted, its box moved or resized since, its `position`
 /// changed, or a transform on it now or when painted — or of a parent a
-/// subtree was removed or moved from (`NodeTree::bar_check_parents`). Any box
+/// subtree was removed or moved from (`PaintDamage::bar_check_parents`). Any box
 /// whose range a node can reach is an ancestor of it: an absolute box's
 /// container is at or above its containing block. A dirty node whose geometry
 /// held (a colour, a caret blink) asks nothing, so it measures no range. Each
 /// ancestor is walked once.
 ///
-/// The damage compares each one's bars now against `NodeTree::painted_bars`
+/// The damage compares each one's bars now against `PaintDamage::painted_bars`
 /// and names its two bar strips when they differ (or were never recorded);
 /// `NodeTree::consume_paint_dirty` records them.
 pub(crate) fn bar_watch_scrollers(tree: &NodeTree) -> Vec<RawNodeId> {
     let mut out = Vec::new();
-    if tree.paint_dirty_nodes.is_empty() && tree.bar_check_parents.is_empty() {
+    if tree.damage.paint_dirty_nodes.is_empty() && tree.damage.bar_check_parents.is_empty() {
         return out;
     }
     let mut seen: HashSet<RawNodeId> = HashSet::new();
@@ -835,7 +855,7 @@ pub(crate) fn bar_watch_scrollers(tree: &NodeTree) -> Vec<RawNodeId> {
     // freed since it was pushed (`NodeTree::remove_subtree` leaves these
     // frame-scoped lists to their readers, #723). The climb from a live node
     // follows `parent` links, which are live.
-    for &id in &tree.paint_dirty_nodes {
+    for &id in &tree.damage.paint_dirty_nodes {
         let Some(node) = tree.get(id) else {
             continue;
         };
@@ -847,7 +867,7 @@ pub(crate) fn bar_watch_scrollers(tree: &NodeTree) -> Vec<RawNodeId> {
             climb(node.parent, &mut out);
         }
     }
-    for &id in &tree.bar_check_parents {
+    for &id in &tree.damage.bar_check_parents {
         if tree.nodes.contains(id) {
             climb(Some(id), &mut out);
         }
@@ -862,7 +882,7 @@ pub(crate) fn bar_watch_scrollers(tree: &NodeTree) -> Vec<RawNodeId> {
 /// a scroller's range is measured unrounded (#2116), so 100.4px of content
 /// growing to 100.55px gives it a pixel's range with no rounded rect moving.
 /// The unrounded rect is read only when everything else held.
-fn geometry_may_have_moved(tree: &NodeTree, node: &Node) -> bool {
+pub(crate) fn geometry_may_have_moved(tree: &NodeTree, node: &Node) -> bool {
     let Some(painted) = node.painted.as_ref() else {
         return true;
     };
@@ -1326,7 +1346,7 @@ fn ink_rect(tree: &NodeTree, node: &Node, x: f64, y: f64, w: f64, h: f64, scale:
 /// `node`'s own: those an inline element on the way down to a text run
 /// declared (#1048). Empty for anything that is not an IFC root, and for a
 /// root whose every run inherits its list. `get` looks a node up; `enabled` is
-/// [`NodeTree::inline_text_shadows`] — while no inline element has ever cast
+/// [`PaintFeatures::inline_text_shadows`](crate::PaintFeatures::inline_text_shadows) — while no inline element has ever cast
 /// a list of its own, nothing is walked.
 pub(crate) fn member_text_shadows<'a>(
     node: &'a Node,
@@ -2843,7 +2863,7 @@ fn paint_img(
         // same clip. The insets are the resolved ones, so a percentage
         // padding counts.
         let decoded = node
-            .attributes
+            .attributes()
             .get("src")
             .and_then(|src| tree.image_cache.get(src));
         let owes_placeholder = decoded.is_none()
@@ -2920,7 +2940,7 @@ fn paint_surface_frame(
     node_transform: Affine,
 ) {
     let Some(surface_id) = node
-        .attributes
+        .attributes()
         .get("data-render-surface")
         .and_then(|id| id.parse::<usize>().ok())
     else {
@@ -3019,7 +3039,7 @@ fn paint_host_texture(
     radii: BorderRadii,
     node_transform: Affine,
 ) {
-    let Some(name) = node.attributes.get("data-host-texture") else {
+    let Some(name) = node.attributes().get("data-host-texture") else {
         return;
     };
     let Some(image) =
@@ -3575,7 +3595,7 @@ fn compose_transform_parts(
 /// branch hands `parent_transform` straight down to the children rather than
 /// composing anything for it — a transform declared on such a node has no box
 /// to apply about and is simply not drawn. Hit testing makes the same exception
-/// (`local_point`, `crates/rinch/src/app/hit_testing.rs`); a forward walk that
+/// (`local_point`, `crates/rinch/src/app/hit_testing/walk.rs`); a forward walk that
 /// composed it anyway would place the node's descendants somewhere paint never
 /// puts them.
 fn compose_transform_step(
@@ -4036,7 +4056,7 @@ fn offer_base_split(
     node_transform: Affine,
 ) -> bool {
     let named = node
-        .attributes
+        .attributes()
         .get("data-viewport")
         .and_then(|name| BASE_VIEWPORTS.with(|v| v.borrow().as_ref()?.get(name).copied()));
     let Some(base) = named.or_else(|| {
@@ -4105,7 +4125,7 @@ fn paint_viewport_frame(
         // rejected outright.
         let Some((pixels, bytes)) = guard
             .as_ref()
-            .and_then(|map| map.get(node.attributes.get("data-viewport")?))
+            .and_then(|map| map.get(node.attributes().get("data-viewport")?))
             .and_then(|pixels| Some((pixels, viewport_frame_bytes(pixels)?)))
         else {
             return;
@@ -4169,11 +4189,11 @@ pub fn take_viewport_warnings() -> Vec<String> {
 #[cfg(debug_assertions)]
 fn describe_element(node: &Node) -> String {
     let mut s = node.tag().unwrap_or("node").to_string();
-    if let Some(id) = node.attributes.get("id") {
+    if let Some(id) = node.attributes().get("id") {
         s.push('#');
         s.push_str(id);
     }
-    if let Some(class) = node.attributes.get("class") {
+    if let Some(class) = node.attributes().get("class") {
         for c in class.split_whitespace() {
             s.push('.');
             s.push_str(c);
@@ -4241,11 +4261,7 @@ fn warn_where_the_viewport_cannot_be_the_base(
     node_transform: Affine,
     composited: bool,
 ) {
-    let name = node
-        .attributes
-        .get("data-viewport")
-        .map(String::as_str)
-        .unwrap_or_default();
+    let name = node.attributes().get("data-viewport").unwrap_or_default();
     let seen = |kind: &'static str| {
         VIEWPORT_WARNINGS.with(|w| w.borrow().warned.contains(&(name.to_string(), kind)))
     };
@@ -4349,47 +4365,9 @@ fn viewport_punches(node: &Node, viewport_name: &str) -> bool {
 /// is, its own `background` included. The shell asks the same question before
 /// it hands the GPU compositor a layer.
 pub fn viewport_ready(node: &Node) -> bool {
-    node.attributes
+    node.attributes()
         .get("data-viewport-ready")
         .is_none_or(|v| v == "true")
-}
-
-/// Paint a subtree rooted at `root_node_id` into `painter`, positioned at (0, 0).
-///
-/// Used for drag-and-drop snapshot capture. The subtree is translated so its
-/// top-left corner is at the scene origin, making it easy to reposition later.
-pub fn paint_subtree(
-    tree: &NodeTree,
-    painter: &mut dyn Painter,
-    root_node_id: RawNodeId,
-    scale: f64,
-    font_cx: &mut parley::FontContext,
-    layout_cx: &mut parley::LayoutContext<Brush>,
-) {
-    // paint_node computes each node's position as: offset + layout.x * scale.
-    // To place the subtree root at (0, 0), we negate just the root's own
-    // layout position — NOT the full absolute position (which would over-shift
-    // by the entire ancestor chain).
-    let Some(node) = tree.get(root_node_id) else {
-        return;
-    };
-    let offset_x = -(node.layout.x as f64 * scale);
-    let offset_y = -(node.layout.y as f64 * scale);
-    let _snapshot = SnapshotPaintScope::enter(root_node_id);
-    ClipTrackingPainter::run(painter, scale, &tree.perf, |painter| {
-        paint_node(
-            tree,
-            root_node_id,
-            painter,
-            scale,
-            offset_x,
-            offset_y,
-            font_cx,
-            layout_cx,
-            Affine::IDENTITY,
-        )
-    });
-    fold_span_line_visits(tree);
 }
 
 /// Add the inline-ink walks' (span, line) visits made on this thread since
@@ -4454,21 +4432,28 @@ pub fn paint_document(
             None
         })
     });
+    // One painted frame on text residency's clock, with what it repaints:
+    // the roots this frame would have drawn and does not reach are the ones
+    // that left the view (`crate::text_residency`).
+    DIRTY_REGION.with(|d| tree.text_residency.begin_frame(d.borrow().as_deref()));
     // Kept rasters a change made stale (#2719), for a caller that paints
     // before it drains the change lists; the shell drains first, and
     // `consume_paint_dirty` has already done this.
     raster_cache::invalidate(tree);
-    tree.raster_serial.set(tree.raster_serial.get() + 1);
+    tree.damage
+        .raster_serial
+        .set(tree.damage.raster_serial.get() + 1);
     // One painted frame on the background-tile cache's clock: tiles unused
     // for a while are forgotten (#1157).
     #[cfg(feature = "software-renderer")]
-    tree.background_tiles.borrow_mut().begin_frame();
+    tree.damage.background_tiles.borrow_mut().begin_frame();
     // And the SVG rasters (#2111): ones this frame draws are kept.
     crate::svg_image::begin_frame();
     // And the minified image copies (#2456).
     crate::image_minify::begin_frame();
     // The document is the outermost backdrop root (#2719).
     let _backdrop_root = tree
+        .paint_features
         .backdrop_filters
         .then(|| backdrop::RootGuard::push(tree.body_id, 0.0, 0.0, Affine::IDENTITY));
     ClipTrackingPainter::run(painter, scale, &tree.perf, |painter| {
@@ -5164,7 +5149,11 @@ fn paint_layered_span(
     let Some(span) = tree.get(span_id) else {
         return;
     };
-    let Some(root) = span.ifc_root.and_then(|r| tree.get_live(r)) else {
+    let Some(root_id) = span.ifc_root else {
+        return;
+    };
+    drawn_text::ensure_drawn_somewhere(tree, root_id);
+    let Some(root) = tree.get_live(root_id) else {
         return;
     };
     let Some(inline_layout) = root.text_layout.as_ref() else {
@@ -5189,7 +5178,7 @@ fn paint_layered_span(
             span_id,
             span.computed_style.font_size as f64,
             scale,
-            tree.inline_outlines,
+            tree.paint_features.inline_outlines,
         )
     {
         filter::paint_filtered_span(
@@ -5298,7 +5287,7 @@ fn paint_layered_span(
 
 /// A highlight box held back from its place in a stacking sequence until the
 /// box whose content it highlights is painted (#2666,
-/// [`rinch_core::dom::DomDocument::set_highlight_owner`]): what
+/// [`rinch_core::dom::DomContent::set_highlight_owner`]): what
 /// [`paint_sequence_entry`] would have drawn it with.
 #[derive(Clone, Copy)]
 struct HeldHighlight {
@@ -5829,7 +5818,7 @@ fn paint_node(
         return;
     };
     // A backdrop being painted stops at its element (#2719).
-    if tree.backdrop_filters && backdrop::stop_here(node_id) {
+    if tree.paint_features.backdrop_filters && backdrop::stop_here(node_id) {
         return;
     }
     // Paint's own callers ask this one level up, without a visit
@@ -5844,7 +5833,7 @@ fn paint_node(
     // through an offscreen raster, which paints it again through here.
     // A backdrop root, while there is a `backdrop-filter` anywhere: a
     // backdrop inside it is painted again from here (#2719).
-    let _backdrop_root = (tree.backdrop_filters
+    let _backdrop_root = (tree.paint_features.backdrop_filters
         && node.computed_style.display != DisplayValue::Contents
         && backdrop::is_root(node))
     .then(|| backdrop::RootGuard::push(node_id, offset_x, offset_y, parent_transform));
@@ -5853,7 +5842,7 @@ fn paint_node(
         && node.computed_style.has_raster_filter()
         && node.computed_style.display != DisplayValue::Contents
         && !filter::is_filtering(node_id)
-        && !(tree.backdrop_filters && backdrop::is_bare(node_id))
+        && !(tree.paint_features.backdrop_filters && backdrop::is_bare(node_id))
     {
         filter::paint_filtered(
             tree,
@@ -5871,7 +5860,7 @@ fn paint_node(
     let mask = &node.computed_style.mask_image;
     if mask.is_empty()
         || node.computed_style.display == DisplayValue::Contents
-        || (tree.backdrop_filters && backdrop::is_bare(node_id))
+        || (tree.paint_features.backdrop_filters && backdrop::is_bare(node_id))
     {
         paint_node_unmasked(
             tree,
@@ -6013,7 +6002,7 @@ fn parent_weight_synthesis(tree: &NodeTree, node: &Node) -> bool {
 /// refused one of its pictures since `refused` was read (#2456).
 fn defer_if_refused(tree: &NodeTree, node_id: RawNodeId, refused: u64) {
     if crate::image_minify::refusals() != refused {
-        tree.minify_deferred.borrow_mut().push(node_id);
+        tree.damage.minify_deferred.borrow_mut().push(node_id);
     }
 }
 
@@ -6261,6 +6250,10 @@ fn paint_node_unmasked(
             // degenerate box too, as in Chrome 155. `paint_children_with_stacking`
             // skips every child its IFC draws, so it is drawn here, as the
             // generic arm draws it.
+            if phase.draws_content() {
+                // Its glyphs, shaped again if they were evicted.
+                drawn_text::ensure_drawn_somewhere(tree, node_id);
+            }
             if let Some(inline_layout) = node.text_layout.as_ref().filter(|_| phase.draws_content())
             {
                 let (off_x, off_y) = ifc_root_content_origin(node);
@@ -6535,7 +6528,7 @@ fn paint_node_unmasked(
         // the compositor.
         NodeKind::Element(_)
             if viewport_ready(node)
-                && node.attributes.get("data-viewport").is_some_and(|name| {
+                && node.attributes().get("data-viewport").is_some_and(|name| {
                     has_viewport_pixels(name) && !viewport_punches(node, name)
                 }) =>
         {
@@ -6585,7 +6578,7 @@ fn paint_node_unmasked(
                     AlphaColor::<Srgb>::BLACK,
                     &backdrop,
                 );
-                let viewport_name = node.attributes.get("data-viewport").map(String::as_str);
+                let viewport_name = node.attributes().get("data-viewport");
                 // On the GPU window a video frame is offered to the split-layer
                 // path first (#1865): taken, it is composited, not drawn here;
                 // its black backdrop above stays in the scene beneath it.
@@ -6695,7 +6688,7 @@ fn paint_node_unmasked(
             // for another backdrop, whose own backdrop is not in its image.
             #[cfg(feature = "filter-raster")]
             if visible
-                && tree.backdrop_filters
+                && tree.paint_features.backdrop_filters
                 && !node.computed_style.backdrop_filter.is_empty()
                 && node.computed_style.has_backdrop_effect()
                 && !backdrop::is_bare(node_id)
@@ -6849,7 +6842,7 @@ fn paint_node_unmasked(
             // `Drawer`) is its own visual, and clears nothing (#854's paint
             // half; the old hole was cut regardless).
             let clears_for_viewport = node
-                .attributes
+                .attributes()
                 .get("data-viewport")
                 .is_some_and(|name| viewport_punches(node, name));
 
@@ -6968,11 +6961,7 @@ fn paint_node_unmasked(
                         scale,
                         rect,
                         node_transform,
-                        !has_viewport_pixels(
-                            node.attributes
-                                .get("data-viewport")
-                                .map_or("", String::as_str),
-                        ),
+                        !has_viewport_pixels(node.attributes().get("data-viewport").unwrap_or("")),
                     );
                     // The software window's frame (#361), drawn over the
                     // erase in the border box, as the GPU window's layer is
@@ -7002,7 +6991,7 @@ fn paint_node_unmasked(
                 // A `RenderSurface`'s frame is its content, as an `<img>`'s
                 // picture is (#1768): in the content box, over the background
                 // and inside the border, rounded by the inner radius.
-                if node.attributes.contains_key("data-render-surface") {
+                if node.attributes().contains_key("data-render-surface") {
                     // The box's ink, where the window draws it: what the paint
                     // cull tests, so a split's runtime damages the surface's
                     // region before any frame paints it (#1899 review).
@@ -7022,7 +7011,7 @@ fn paint_node_unmasked(
                 // A host-owned GPU texture (#2082) is the element's content
                 // the same way, sized by the element's own box.
                 if HOST_TEXTURES_ON.with(Cell::get)
-                    && node.attributes.contains_key("data-host-texture")
+                    && node.attributes().contains_key("data-host-texture")
                 {
                     paint_host_texture(
                         painter,
@@ -7092,6 +7081,10 @@ fn paint_node_unmasked(
             // The read-only one highlights this box's own text, so it goes
             // with it (#829), and is moved by the box's scroll offset as that
             // text is (#1707).
+            // Its glyphs, shaped again if they were evicted: drawn below,
+            // and read by the selection highlight. Residency keeps what
+            // paint draws (`drawn_text`).
+            drawn_text::ensure_drawn(tree, node_id, node, ink, scale, node_transform);
             let mut under_text =
                 |painter: &mut dyn Painter,
                  font_cx: &mut parley::FontContext,
@@ -7195,7 +7188,7 @@ fn paint_node_unmasked(
             // draws none (#829) — hit testing already offers none to press.
             // Past the element of a backdrop being painted, nothing is drawn
             // (#2719).
-            let past_backdrop = tree.backdrop_filters && backdrop::stopped();
+            let past_backdrop = tree.paint_features.backdrop_filters && backdrop::stopped();
             if visible
                 && phase.draws_content()
                 && !past_backdrop
@@ -7399,6 +7392,9 @@ fn paint_text_leaf(
     // constraint below at fractional scale factors.)
     tree.perf.bump(crate::perf::Counter::ShapePaint);
     let mut builder = layout_cx.ranged_builder(font_cx, &text_data.content, 1.0, true);
+    builder.set_base_direction(
+        parent_computed.map_or(parley::BaseDirection::Ltr, |s| s.base_direction()),
+    );
     builder.set_line_break_override(Some(crate::ifc::CHROME_LINE_BREAKS));
     builder.push_default(parley::style::StyleProperty::FontSize(font_size));
     builder.push_default(parley::style::StyleProperty::Brush(Brush::Solid(color)));
@@ -7511,7 +7507,7 @@ fn paint_text_leaf(
 mod tests {
     use crate::RinchDocument;
     use peniko::kurbo::Affine;
-    use rinch_core::dom::DomDocument;
+    use rinch_core::dom::{DomContent, DomTree};
 
     // The correctness criterion for every test here: `painted_border_box`
     // returns the box the node is *painted* in. So the expected rects are
@@ -7880,8 +7876,8 @@ mod tests {
         doc.append_child(container, button);
         doc.resolve_layout(800.0, 600.0);
 
-        doc.tree.paint_dirty_nodes.clear();
-        doc.tree.paint_dirty_nodes.push(button.0);
+        doc.tree.damage.paint_dirty_nodes.clear();
+        doc.tree.damage.paint_dirty_nodes.push(button.0);
         let region =
             super::compute_dirty_region(&doc.tree, 1.0, 800.0, 600.0).expect("a dirty node");
         let painted = super::painted_border_box(&doc.tree, button.0, 1.0);
