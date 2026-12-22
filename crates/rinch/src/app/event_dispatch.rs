@@ -453,7 +453,7 @@ impl RinchApp {
                 PlatformEvent::MouseDown { x, y, .. } => self.composing_press(x, y),
                 _ => None,
             };
-            if self.finish_composition_before(&event) {
+            if self.finish_composition_before(&event, pressed_in.is_some()) {
                 actions.push(AppAction::RequestRedraw);
                 let press = match event {
                     PlatformEvent::MouseDown { x, y, button } => Some((x, y, button)),

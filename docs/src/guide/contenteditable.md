@@ -1436,7 +1436,11 @@ save(editor.to_html());
 editor.load_html(&next_chapter);
 ```
 
-It answers whether there was one, keeps the keyboard, and does nothing when nothing is
+An app that reacts to typing (hides its toolbars, brings the pane forward) can ask
+`rinch::editor::composition_left()` in `on_change`: `true` when the edit is only the
+runtime writing out a composition the user left.
+
+`finish_composition` answers whether there was one, keeps the keyboard, and does nothing when nothing is
 being composed. `load_doc`/`load_html` over a composition in progress drop its text on
 desktop, never carry it into the new document.
 

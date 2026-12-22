@@ -44,6 +44,8 @@ thread_local! {
     static BLUR_HANDLER: Cell<Option<fn(u64)>> = const { Cell::new(None) };
     /// See [`take_ended_composition`]: `(doc_key, text)`, at most one a document.
     static ENDED_COMPOSITIONS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+    /// See [`composition_left`].
+    static COMPOSITION_LEFT: Cell<bool> = const { Cell::new(false) };
     /// See [`set_unregister_listener`].
     static UNREGISTER_LISTENER: Cell<Option<UnregisterListener>> = const { Cell::new(None) };
     /// See [`set_overlay_pass_scheduler`].
@@ -196,6 +198,31 @@ pub fn take_ended_composition(doc_key: u64) -> Option<String> {
         let i = ended.iter().position(|(doc, _)| *doc == doc_key)?;
         Some(ended.swap_remove(i).1)
     })
+}
+
+/// Whether the edit being reported ([`EditorHandle::on_change`]) is the platform
+/// runtime writing out a composition because the user **left** it: pressed
+/// something other than its text, moved the keyboard, left or closed the window.
+/// The text is to be saved like any other, but it is not the user typing on, so
+/// an app that reacts to typing (brings the editor forward, hides its toolbars)
+/// can tell. `false` for a press in the text itself, for a
+/// [`finish_composition`](EditorHandle::finish_composition) of the app's own, and
+/// always on the web, where the browser ends the composition.
+pub fn composition_left() -> bool {
+    COMPOSITION_LEFT.with(Cell::get)
+}
+
+/// Run `f`, which ends a composition the user left: [`composition_left`] answers
+/// `true` inside it. What a platform runtime calls.
+pub fn while_composition_left<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMPOSITION_LEFT.with(|left| left.set(self.0));
+        }
+    }
+    let _restore = Restore(COMPOSITION_LEFT.with(|left| left.replace(true)));
+    f()
 }
 
 /// The registered [`set_focus_handler`], if any.
