@@ -11,7 +11,7 @@
 //! focus-arbiter authority (design A10). The runtime holds the focused editor's
 //! container id and resolves it to a handle via [`editor_for`].
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 // Whether a drag-select owned by `owner` may be read or ended while `caller`'s
 // events are being dispatched (issue #139). The rule lives in rinch-core so the
@@ -42,6 +42,8 @@ thread_local! {
     static FOCUS_HANDLER: Cell<Option<fn(u64)>> = const { Cell::new(None) };
     /// See [`set_blur_handler`].
     static BLUR_HANDLER: Cell<Option<fn(u64)>> = const { Cell::new(None) };
+    /// See [`take_ended_composition`]: `(doc_key, text)`, at most one a document.
+    static ENDED_COMPOSITIONS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
     /// See [`set_unregister_listener`].
     static UNREGISTER_LISTENER: Cell<Option<UnregisterListener>> = const { Cell::new(None) };
     /// See [`set_overlay_pass_scheduler`].
@@ -171,6 +173,29 @@ pub type UnregisterListener = fn(u64, u64);
 /// Per thread, like the rest of this registry; setting it again replaces it.
 pub fn set_unregister_listener(listener: UnregisterListener) {
     UNREGISTER_LISTENER.with(|slot| slot.set(Some(listener)));
+}
+
+/// Note that an editor of document `doc_key` ended a composition of `text`
+/// itself, the platform's input method not knowing.
+pub(crate) fn note_composition_ended(doc_key: u64, text: String) {
+    ENDED_COMPOSITIONS.with(|ended| {
+        let mut ended = ended.borrow_mut();
+        ended.retain(|(doc, _)| *doc != doc_key);
+        ended.push((doc_key, text));
+    });
+}
+
+/// The text of the last composition an editor of document `doc_key` ended itself
+/// ([`EditorHandle::finish_composition`], or a load over one in progress) since
+/// this was last asked. A platform runtime that gets one restarts its input
+/// method, which still believes it is composing. Never answers on the web, where
+/// the browser ends the composition.
+pub fn take_ended_composition(doc_key: u64) -> Option<String> {
+    ENDED_COMPOSITIONS.with(|ended| {
+        let mut ended = ended.borrow_mut();
+        let i = ended.iter().position(|(doc, _)| *doc == doc_key)?;
+        Some(ended.swap_remove(i).1)
+    })
 }
 
 /// The registered [`set_focus_handler`], if any.

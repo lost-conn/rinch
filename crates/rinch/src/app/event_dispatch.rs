@@ -443,6 +443,18 @@ impl RinchApp {
             self.drain_pending_text_selection();
             actions.push(AppAction::RequestRedraw);
         }
+        #[cfg(feature = "windowing")]
+        {
+            // Laid out before a press is hit-tested: the text is in the line now.
+            if self.finish_composition_before(&event) {
+                self.refresh_editor_overlays();
+                self.resolve_and_repaint(vp_w, vp_h);
+                actions.push(AppAction::RequestRedraw);
+            }
+            if self.is_ime_echo(&event) {
+                return actions;
+            }
+        }
         // Where the pointer is, before anything can take the move: the desktop
         // shell reads a press's position back out of `cursor_pos` (the move it
         // flushed just before is what set it). The text menu below takes every
