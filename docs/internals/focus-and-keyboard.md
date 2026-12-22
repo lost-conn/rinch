@@ -1460,9 +1460,11 @@ On desktop it inserts the text and notes `(doc_key, text)` in the registry
 (`take_ended_composition`), as does `load_doc_inner` when it drops one.
 
 Callers in the desktop loop: `RinchApp::finish_composition_before`, ahead of a `MouseDown`,
-`WindowFocus(false)`, `CloseRequested` and `Ime(Disabled)`, with a layout after it so the
-press is hit-tested on the text as committed; and `fire_focus_work`, for focus leaving the
-editor any other way (deferred, because `on_change` is user code). Before this the preedit
+`WindowFocus(false)`, `CloseRequested` and `Ime(Disabled)`; and `fire_focus_work`, for focus leaving the
+editor any other way (deferred, because `on_change` is user code). A press inside the
+composing text is hit-tested after a layout, so the caret goes where the committed text
+now is; any other press is hit-tested on the page as it was pressed, because an app may
+hide the very thing pressed when `on_change` runs. Before this the preedit
 was cleared, and an input method that committed late wrote into whatever the editor held.
 
 The input method is not told by any of that. `take_ime_restart` makes `sync_ime` ask winit

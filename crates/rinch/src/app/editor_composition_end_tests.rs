@@ -19,6 +19,7 @@ struct Page {
     b: crate::editor::EditorHandle,
     b_id: u64,
     input: u64,
+    row: NodeHandle,
     /// What a press on the row runs.
     on_row: Rc<RefCell<Box<dyn Fn()>>>,
     /// A's first line at each of its `on_change`s.
@@ -43,6 +44,8 @@ fn page() -> Page {
     let run = on_row.clone();
     let press = register_handler(Rc::new(move || (run.borrow())()));
     let oninput = register_input_handler(InputCallback::new(|_| {}));
+    let row_made: Rc<RefCell<Option<NodeHandle>>> = Rc::default();
+    let row_out = row_made.clone();
     let ids: Rc<Cell<(u64, u64, u64)>> = Rc::default();
     let (a_in, b_in, ids_in) = (a.clone(), b.clone(), ids.clone());
     let mut app = RinchApp::new(move |scope: &mut RenderScope| {
@@ -52,6 +55,7 @@ fn page() -> Page {
         row.set_attribute("style", "width: 400px; height: 30px");
         row.set_attribute("data-rid", &press.0.to_string());
         root.append_child(&row);
+        *row_out.borrow_mut() = Some(row);
         let input = scope.create_element("input");
         input.set_attribute(
             "style",
@@ -73,8 +77,10 @@ fn page() -> Page {
     app.mount_component(800.0, 600.0);
     app.resolve_and_repaint(800.0, 600.0);
     let (a_id, b_id, input) = ids.get();
+    let row = row_made.borrow_mut().take().unwrap();
     let mut p = Page {
         app,
+        row,
         a,
         a_id,
         b,
@@ -168,6 +174,22 @@ fn a_press_that_loads_another_document_leaves_the_text_in_the_first() {
     ime(&mut p.app, ImeEvent::Commit(TEXT.into()));
     assert_eq!(line(&p.a, 0), "second");
     assert!(!p.a.is_composing());
+}
+
+/// The press is on what the author saw, whatever the app does as it hears of the
+/// text (PlotWeb hides its sidebar at the first edit): the committed text must not
+/// cost them the press.
+#[test]
+fn a_press_on_something_the_edit_hides_still_lands() {
+    let mut p = composing();
+    let row = p.row.clone();
+    p.a.on_change(move || row.set_attribute("style", "display: none"));
+    let pressed = Rc::new(Cell::new(false));
+    let hit = pressed.clone();
+    *p.on_row.borrow_mut() = Box::new(move || hit.set(true));
+    press(&mut p.app, 10.0, 10.0);
+    assert_eq!(line(&p.a, 0), format!("one{TEXT}"));
+    assert!(pressed.get());
 }
 
 #[test]

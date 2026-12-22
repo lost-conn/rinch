@@ -445,10 +445,24 @@ impl RinchApp {
         }
         #[cfg(feature = "windowing")]
         {
-            // Laid out before a press is hit-tested: the text is in the line now.
+            // A press outside the composing text lands on the page as it was
+            // pressed: an app may hide what is under it as it hears of the edit.
+            // One inside is a caret in that text, which has to be laid out first.
+            let press_elsewhere = match event {
+                PlatformEvent::MouseDown { x, y, .. } => !matches!(
+                    (self.text_target_at(x, y), self.focus_target),
+                    (
+                        Some(super::text_context_menu::TextTarget::Editor(at)),
+                        FocusTarget::Editor(composing),
+                    ) if at == composing
+                ),
+                _ => false,
+            };
             if self.finish_composition_before(&event) {
-                self.refresh_editor_overlays();
-                self.resolve_and_repaint(vp_w, vp_h);
+                if !press_elsewhere {
+                    self.refresh_editor_overlays();
+                    self.resolve_and_repaint(vp_w, vp_h);
+                }
                 actions.push(AppAction::RequestRedraw);
             }
             if self.is_ime_echo(&event) {
