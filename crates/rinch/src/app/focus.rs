@@ -123,6 +123,18 @@ fn bounds(area: (f32, f32, f32, f32)) -> ElementBounds {
     }
 }
 
+/// See [`RinchApp::composing_press`].
+#[cfg(feature = "windowing")]
+pub(super) struct ComposingPress {
+    handle: crate::editor::EditorHandle,
+    /// The position pressed and where its caret was; `None` off every textblock.
+    at: Option<(rinch_editor_core::Pos, (f32, f32, f32))>,
+    /// The selection the text replaces.
+    from: rinch_editor_core::Pos,
+    to: rinch_editor_core::Pos,
+    size: usize,
+}
+
 /// How long after an editor committed a composition itself the input method's own
 /// commit of the same text is taken for that composition's.
 #[cfg(feature = "windowing")]
@@ -661,6 +673,52 @@ impl RinchApp {
             self.editor_goal_x = None;
         }
         finished
+    }
+
+    /// A press at `(x, y)` in the text of the focused editor while it is composing:
+    /// what it is on, for [`Self::moved_since`]. `None` for a press anywhere else.
+    #[cfg(feature = "windowing")]
+    pub(super) fn composing_press(&self, x: f32, y: f32) -> Option<ComposingPress> {
+        let FocusTarget::Editor(container) = self.focus_target else {
+            return None;
+        };
+        let handle = crate::editor::editor_for_doc(self.doc_key(), container)
+            .filter(|handle| handle.is_composing())?;
+        if !matches!(
+            self.text_target_at(x, y),
+            Some(super::text_context_menu::TextTarget::Editor(at)) if at == container
+        ) {
+            return None;
+        }
+        let at = self
+            .editor_point(x, y)
+            .filter(|hit| hit.container == container)
+            .and_then(|hit| hit.pos(&handle))
+            .and_then(|pos| Some((pos, self.editor_caret_point(&handle, pos)?)));
+        let selection = handle.selection();
+        Some(ComposingPress {
+            at,
+            from: selection.from(),
+            to: selection.to(),
+            size: handle.doc().content().size(),
+            handle,
+        })
+    }
+
+    /// How far what was pressed has moved in the window, now that the composition is
+    /// in the document and laid out: by the text itself, and by whatever the app
+    /// changed as it heard of the edit.
+    #[cfg(feature = "windowing")]
+    pub(super) fn moved_since(&self, press: &ComposingPress) -> Option<(f32, f32)> {
+        let (pos, (x, y, _)) = press.at?;
+        let now = if pos >= press.to {
+            let grown = press.handle.doc().content().size() as isize - press.size as isize;
+            rinch_editor_core::Pos(pos.0.checked_add_signed(grown)?)
+        } else {
+            pos.min(press.from)
+        };
+        let (now_x, now_y, _) = self.editor_caret_point(&press.handle, now)?;
+        Some((now_x - x, now_y - y))
     }
 
     /// The IME state the focused target wants — enable + caret rect for a text

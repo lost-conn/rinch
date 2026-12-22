@@ -192,6 +192,47 @@ fn a_press_on_something_the_edit_hides_still_lands() {
     assert!(pressed.get());
 }
 
+/// The other half: a press inside the text goes to the character pressed, though
+/// the app moves the text as it hears of the edit, and the pointer, still where it
+/// was, selects nothing from there.
+#[test]
+fn a_press_in_text_the_edit_moves_goes_to_what_was_pressed() {
+    for shift in ["0px", "150px"] {
+        let mut p = composing();
+        let row = p.row.clone();
+        p.a.on_change(move || {
+            row.set_attribute(
+                "style",
+                &format!("width: 400px; height: 30px; margin-bottom: {shift}"),
+            )
+        });
+        // The start of "two", the second line.
+        let (x, y) = (0.5, 60.0 + 36.0);
+        let y = p
+            .app
+            .editor_caret_point(&p.a, Pos(6))
+            .map_or(y, |(_, y, h)| y + h / 2.0);
+        let button = MouseButton::Left;
+        ev(&mut p.app, PlatformEvent::MouseMove { x, y });
+        ev(&mut p.app, PlatformEvent::MouseDown { x, y, button });
+        if shift != "0px" {
+            ev(&mut p.app, PlatformEvent::MouseMove { x: x + 1.0, y });
+        }
+        ev(
+            &mut p.app,
+            PlatformEvent::MouseUp {
+                x: x + 1.0,
+                y,
+                button,
+            },
+        );
+        assert!(p.a.selection().is_empty(), "{shift}");
+        type_key(&mut p.app, "x");
+        assert_eq!(line(&p.a, 0), format!("one{TEXT}"), "{shift}");
+        assert_eq!(line(&p.a, 1), "xtwo", "{shift}");
+    }
+}
+
 #[test]
 fn a_press_in_the_same_text_keeps_it_and_typing_goes_on_there() {
     let mut p = composing();
