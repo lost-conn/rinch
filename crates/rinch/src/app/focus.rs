@@ -137,8 +137,10 @@ pub(super) struct ComposingPress {
 
 /// How long after an editor committed a composition itself the input method's own
 /// commit of the same text is taken for that composition's.
+/// Long, because it is judged when the commit is handled, and the press may have had
+/// the app open a large document first; a key or a new composition ends it sooner.
 #[cfg(feature = "windowing")]
-const IME_ECHO: std::time::Duration = std::time::Duration::from_secs(1);
+const IME_ECHO: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// User code owed to the widget that just lost focus, collected during teardown
 /// and dispatched by [`RinchApp::fire_focus_work`] once the caller has finished

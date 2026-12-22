@@ -1472,7 +1472,7 @@ The input method is not told by any of that. `take_ime_restart` makes `sync_ime`
 for `Disable` then `Enable`, which resets the composition on every platform;
 `RinchContext::take_ime_change` answers them on two calls. Some input methods commit what
 they were composing as they are switched off, so `is_ime_echo` ignores **one** commit of
-exactly that text within a second, unless a key or a new preedit came first. A late commit
+exactly that text within five seconds, unless a key or a new preedit came first. A late commit
 of a *different* text (a converted candidate) is not recognised and is inserted.
 
 `rinch::exit()` and closing a window from code ask nobody: an app that saves there calls
