@@ -3907,6 +3907,11 @@ impl RinchDomEditorView {
         };
     }
 
+    /// The composition being shown, if any.
+    pub(crate) fn preedit(&self) -> Option<&str> {
+        self.preedit.as_deref()
+    }
+
     /// Position the IME composition overlay at `(x, y)` in container space — a span
     /// carrying the composing `text`, underlined, with an opaque background so it
     /// reads cleanly over any in-flow text it overlaps (the composition is an

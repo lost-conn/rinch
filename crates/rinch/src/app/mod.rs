@@ -421,6 +421,8 @@ mod popover_dropdown_transform_hit_test_tests;
 #[cfg(test)]
 mod stepper_window_2195_tests;
 // Uses `perf_expect` (software shell) and names the pointer (desktop).
+#[cfg(all(test, feature = "windowing"))]
+mod editor_composition_end_tests;
 #[cfg(all(test, software_shell, feature = "windowing"))]
 mod rehover_2766_tests;
 #[cfg(all(test, feature = "windowing"))]
@@ -1443,6 +1445,12 @@ pub struct RinchApp {
     /// Rendered inline at the input caret as an underlined overlay (via the
     /// `data-preedit` attribute) and never part of the input's committed value.
     pub(crate) focused_input_preedit: Option<(String, Option<(usize, usize)>)>,
+    /// See `take_ime_restart`.
+    #[cfg(any(feature = "windowing", feature = "embed", test))]
+    pub(crate) ime_restart: bool,
+    /// The last composition an editor ended itself, and when: see `is_ime_echo`.
+    #[cfg(feature = "windowing")]
+    pub(crate) ime_echo: Option<(String, Instant)>,
     /// The horizontal goal of the last ArrowUp/ArrowDown in a `<textarea>`
     /// (issue #307): `(node, caret generation after the move, x)`. A run of
     /// vertical moves keeps aiming at the column it started from, as a
@@ -1755,6 +1763,10 @@ impl RinchApp {
             focused_input_node_id: None,
             pending_text_selection: std::collections::HashMap::new(),
             focused_input_preedit: None,
+            #[cfg(any(feature = "windowing", feature = "embed", test))]
+            ime_restart: false,
+            #[cfg(feature = "windowing")]
+            ime_echo: None,
             input_vertical_goal: None,
             text_keymap: TextKeymap::host(),
             input_caret_generation: std::cell::Cell::new(0),

@@ -443,6 +443,43 @@ impl RinchApp {
             self.drain_pending_text_selection();
             actions.push(AppAction::RequestRedraw);
         }
+        #[cfg(feature = "windowing")]
+        {
+            // A press outside the composing text lands on the page as it was
+            // pressed: an app may hide what is under it as it hears of the edit.
+            // One inside is a caret in that text, which has to be laid out first,
+            // and which the app may have moved: it goes where the text went.
+            let pressed_in = match event {
+                PlatformEvent::MouseDown { x, y, .. } => self.composing_press(x, y),
+                _ => None,
+            };
+            if self.finish_composition_before(&event, pressed_in.is_some()) {
+                actions.push(AppAction::RequestRedraw);
+                let press = match event {
+                    PlatformEvent::MouseDown { x, y, button } => Some((x, y, button)),
+                    _ => None,
+                };
+                if press.is_none() || pressed_in.is_some() {
+                    self.refresh_editor_overlays();
+                    self.resolve_and_repaint(vp_w, vp_h);
+                }
+                if let (Some((x, y, button)), Some(pressed)) = (press, pressed_in)
+                    && let Some((dx, dy)) = self.moved_since(&pressed)
+                    && (dx.abs() >= 1.0 || dy.abs() >= 1.0)
+                {
+                    let (x, y) = (x + dx, y + dy);
+                    let moved = PlatformEvent::MouseDown { x, y, button };
+                    actions.extend(self.handle_event_inner(moved, window_size, scale_factor));
+                    // The pointer is not over the caret it placed, so its next move
+                    // would select from there to wherever it is.
+                    crate::editor::end_drag(self.input_doc());
+                    return actions;
+                }
+            }
+            if self.is_ime_echo(&event) {
+                return actions;
+            }
+        }
         // Where the pointer is, before anything can take the move: the desktop
         // shell reads a press's position back out of `cursor_pos` (the move it
         // flushed just before is what set it). The text menu below takes every

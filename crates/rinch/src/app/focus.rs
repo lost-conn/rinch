@@ -94,6 +94,17 @@ impl ImeState {
         None
     }
 
+    /// [`change_to`](Self::change_to), for an input method that must drop what it
+    /// is composing: if it is on and stays on, the answer is `Disable`, and the
+    /// next `change_to` is the `Enable` that brings it back.
+    pub(crate) fn restart_to(&mut self, desired: ImeState) -> Option<ImeChange> {
+        if self.enabled && desired.enabled {
+            *self = ImeState::default();
+            return Some(ImeChange::Disable);
+        }
+        self.change_to(desired)
+    }
+
     /// `cursor_area` as `(x, y, w, h)`, for the crate's own tests.
     #[cfg(test)]
     pub(crate) fn cursor_tuple(&self) -> Option<(f32, f32, f32, f32)> {
@@ -111,6 +122,25 @@ fn bounds(area: (f32, f32, f32, f32)) -> ElementBounds {
         height: area.3,
     }
 }
+
+/// See [`RinchApp::composing_press`].
+#[cfg(feature = "windowing")]
+pub(super) struct ComposingPress {
+    handle: crate::editor::EditorHandle,
+    /// The position pressed and where its caret was; `None` off every textblock.
+    at: Option<(rinch_editor_core::Pos, (f32, f32, f32))>,
+    /// The selection the text replaces.
+    from: rinch_editor_core::Pos,
+    to: rinch_editor_core::Pos,
+    size: usize,
+}
+
+/// How long after an editor committed a composition itself the input method's own
+/// commit of the same text is taken for that composition's.
+/// Long, because it is judged when the commit is handled, and the press may have had
+/// the app open a large document first; a key or a new composition ends it sooner.
+#[cfg(feature = "windowing")]
+const IME_ECHO: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// User code owed to the widget that just lost focus, collected during teardown
 /// and dispatched by [`RinchApp::fire_focus_work`] once the caller has finished
@@ -141,6 +171,10 @@ pub(crate) struct PendingFocusWork {
     /// check (`rinch_core::notify_focus_moved`, issue #434). Set on every
     /// transition.
     focus_moved: Option<u64>,
+    /// The blurred editor, if it was composing: the composition is committed into
+    /// it, as an `<input>`'s is. Deferred because its `on_change` is user code.
+    #[cfg(feature = "windowing")]
+    composition: Option<crate::editor::EditorHandle>,
 }
 
 impl RinchApp {
@@ -219,6 +253,12 @@ impl RinchApp {
     pub(crate) fn fire_focus_work(work: Option<PendingFocusWork>) -> bool {
         let Some(work) = work else { return false };
         let committed = work.input_commit.is_some();
+        // First, as `compositionend` comes before `blur`.
+        #[cfg(feature = "windowing")]
+        if let Some(editor) = work.composition {
+            crate::editor::while_composition_left(|| editor.finish_composition());
+            editor.hide_overlays();
+        }
         if let Some((handler_id, value)) = work.input_commit {
             events::dispatch_input_event(events::EventHandlerId(handler_id), value);
         }
@@ -408,6 +448,8 @@ impl RinchApp {
             focus_lost: None,
             freed_focus_lost: None,
             focus_moved: Some(self.doc_key()),
+            #[cfg(feature = "windowing")]
+            composition: None,
         };
         match self.focus_target {
             FocusTarget::None => {}
@@ -539,8 +581,10 @@ impl RinchApp {
                 // change doesn't dirty layout, so the post-layout caret pass may
                 // short-circuit; hide explicitly here at the focus choke-point.
                 if let Some(handle) = crate::editor::editor_for_doc(self.doc_key(), prev) {
-                    handle.ime_clear_preedit();
                     handle.hide_overlays();
+                    if handle.is_composing() {
+                        pending.composition = Some(handle);
+                    }
                 }
             }
         }
@@ -560,6 +604,133 @@ impl RinchApp {
             || pending.freed_focus_lost.is_some()
             || pending.focus_moved.is_some();
         (true, has_work.then_some(pending))
+    }
+
+    /// Whether an editor ended a composition itself since this was last asked
+    /// ([`EditorHandle::finish_composition`](crate::editor::EditorHandle::finish_composition)):
+    /// the input method still believes it is composing, so whoever drives it
+    /// switches it off and on again.
+    #[cfg(any(feature = "windowing", feature = "embed", test))]
+    pub(crate) fn take_ime_restart(&mut self) -> bool {
+        #[cfg(feature = "windowing")]
+        self.collect_ended_composition();
+        std::mem::take(&mut self.ime_restart)
+    }
+
+    /// Note a composition an editor ended itself: the restart owed, and the text
+    /// an input method may still deliver as it is restarted.
+    #[cfg(feature = "windowing")]
+    fn collect_ended_composition(&mut self) {
+        if let Some(text) = crate::editor::take_ended_composition(self.doc_key()) {
+            self.ime_restart = true;
+            self.ime_echo = Some((text, Instant::now()));
+        }
+    }
+
+    /// Whether `event` is an input method committing, late, the very text an
+    /// editor already committed itself. Answered once, and only for a commit that
+    /// follows with no key press and no new composition between, within
+    /// [`IME_ECHO`].
+    #[cfg(feature = "windowing")]
+    pub(super) fn is_ime_echo(&mut self, event: &PlatformEvent) -> bool {
+        self.collect_ended_composition();
+        match event {
+            PlatformEvent::KeyDown { .. } => self.ime_echo = None,
+            PlatformEvent::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty() => {
+                self.ime_echo = None;
+            }
+            PlatformEvent::Ime(ImeEvent::Commit(text)) => {
+                return self
+                    .ime_echo
+                    .take()
+                    .is_some_and(|(ended, at)| ended == *text && at.elapsed() < IME_ECHO);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// End the focused editor's composition as a commit before `event` is
+    /// handled, if `event` is one that ends it: a press anywhere (a browser's
+    /// `compositionend` comes before `mousedown` is acted on, and the press may
+    /// open another document in the same editor), the window losing the keyboard
+    /// or being closed, and the input method switched off with the composition
+    /// still showing (Wayland's `leave`). `in_text`: it is a press in the composing
+    /// text, so the user has not left it. Answers whether one was ended.
+    #[cfg(feature = "windowing")]
+    pub(super) fn finish_composition_before(
+        &mut self,
+        event: &PlatformEvent,
+        in_text: bool,
+    ) -> bool {
+        let ends = matches!(
+            event,
+            PlatformEvent::MouseDown { .. }
+                | PlatformEvent::WindowFocus(false)
+                | PlatformEvent::CloseRequested
+                | PlatformEvent::Ime(ImeEvent::Disabled)
+        );
+        let FocusTarget::Editor(id) = self.focus_target else {
+            return false;
+        };
+        let finished = ends
+            && crate::editor::editor_for_doc(self.doc_key(), id).is_some_and(|handle| {
+                if in_text {
+                    handle.finish_composition()
+                } else {
+                    crate::editor::while_composition_left(|| handle.finish_composition())
+                }
+            });
+        if finished {
+            self.editor_goal_x = None;
+        }
+        finished
+    }
+
+    /// A press at `(x, y)` in the text of the focused editor while it is composing:
+    /// what it is on, for [`Self::moved_since`]. `None` for a press anywhere else.
+    #[cfg(feature = "windowing")]
+    pub(super) fn composing_press(&self, x: f32, y: f32) -> Option<ComposingPress> {
+        let FocusTarget::Editor(container) = self.focus_target else {
+            return None;
+        };
+        let handle = crate::editor::editor_for_doc(self.doc_key(), container)
+            .filter(|handle| handle.is_composing())?;
+        if !matches!(
+            self.text_target_at(x, y),
+            Some(super::text_context_menu::TextTarget::Editor(at)) if at == container
+        ) {
+            return None;
+        }
+        let at = self
+            .editor_point(x, y)
+            .filter(|hit| hit.container == container)
+            .and_then(|hit| hit.pos(&handle))
+            .and_then(|pos| Some((pos, self.editor_caret_point(&handle, pos)?)));
+        let selection = handle.selection();
+        Some(ComposingPress {
+            at,
+            from: selection.from(),
+            to: selection.to(),
+            size: handle.doc().content().size(),
+            handle,
+        })
+    }
+
+    /// How far what was pressed has moved in the window, now that the composition is
+    /// in the document and laid out: by the text itself, and by whatever the app
+    /// changed as it heard of the edit.
+    #[cfg(feature = "windowing")]
+    pub(super) fn moved_since(&self, press: &ComposingPress) -> Option<(f32, f32)> {
+        let (pos, (x, y, _)) = press.at?;
+        let now = if pos >= press.to {
+            let grown = press.handle.doc().content().size() as isize - press.size as isize;
+            rinch_editor_core::Pos(pos.0.checked_add_signed(grown)?)
+        } else {
+            pos.min(press.from)
+        };
+        let (now_x, now_y, _) = self.editor_caret_point(&press.handle, now)?;
+        Some((now_x - x, now_y - y))
     }
 
     /// The IME state the focused target wants — enable + caret rect for a text
