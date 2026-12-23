@@ -8,7 +8,7 @@
 //!
 //! This walks the rendered tree of each overlay kind and demands the marker on
 //! every `__backdrop` / `__overlay` node that carries a `data-rid`. The desktop
-//! event path is pinned by `rinch/src/app/backdrop_any_button_1093_tests.rs`,
+//! event path is pinned by `rinch/src/app/tests/backdrop_any_button_1093_tests.rs`,
 //! the web one by `rinch-web/tests/it/focus/right_press_click_1093.rs`.
 //!
 //! The kinds are listed by hand, so a **new** overlay component that forgets
@@ -78,8 +78,10 @@ fn every_overlay_backdrop_answers_any_button() {
         (
             "Popover",
             backdrops(|s| {
+                // The backdrop mode (#2168); the default has no backdrop.
                 Popover {
                     onclose: Some(Callback::new(|| {})),
+                    outside_press_passthrough: false,
                     ..Default::default()
                 }
                 .render(s, &[])

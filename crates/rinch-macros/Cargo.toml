@@ -18,13 +18,16 @@ syn = { version = "2", features = ["full", "parsing", "extra-traits", "visit"] }
 # The desktop build without the GPU renderer (a default of `rinch`): codegen
 # needs no GPU shell, and leaving it out keeps `cargo test -p rinch-macros` as
 # short as it was. If integration tests fail to compile due
-# to windowing deps in headless environments, the parser unit tests in node.rs
-# and element.rs are the primary test suite.
+# to windowing deps in headless environments, the parser unit tests of node.rs
+# (node_tests.rs, node_arm_tests.rs) and element.rs are the primary test suite.
 rinch = { path = "../rinch", default-features = false, features = ["desktop", "components", "theme"] }
 # Test-only: the real desktop document, so `rsx_style_prop` can observe the
 # actual `set_style` merge a style shorthand performs rather than the mock's
 # approximation of it (issue #647).
 rinch-dom = { workspace = true }
+# Test-only: the layout context `rinch_dom::paint::paint_document` takes, for
+# `rsx_svg_children_3274`'s software paint (issue #3274).
+parley = { workspace = true }
 # Test-only: the headless DomDocument double, so the `for` loop's duplicate-key
 # behaviour (issue #185) can be asserted against a real rsx! expansion rather
 # than a hand-written mirror of the macro's fallback key.
@@ -32,3 +35,4 @@ rinch-core = { workspace = true, features = ["test-util"] }
 # Test-only: `TablerIcon`, for the #718 reactive-icon-prop fixture (not in the
 # rinch prelude; any crate naming a variant depends on it directly).
 rinch-tabler-icons = { workspace = true }
+trybuild = "1.0.127"

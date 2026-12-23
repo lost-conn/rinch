@@ -9,7 +9,7 @@ license.workspace = true
 rinch-words.workspace = true
 rinch-core = { workspace = true }
 slab = "0.4"
-# Taffy 0.14 from joeleaver/taffy-fork, branch `rinch-patch`: v0.14.0 plus fifty-nine commits (seven for floats, one
+# Taffy 0.14 from joeleaver/taffy-fork, branch `rinch-patch`: v0.14.0 plus eighty commits (eight for floats, one
 # laying a float out in its container's run mode, review of #2313, the last
 # keeping the tail of a float that reaches below the others, #2362; the measure
 # cache's sixteen entries, an auto-height grid's rows sized to their content,
@@ -33,7 +33,15 @@ slab = "0.4"
 # replaced grid item to `start` and measuring a replaced flex item with its
 # row's width, #2700 #1280, and seven shrinking a node (the measure cache grown
 # as it is filled, the style boxed and absent when default, three sharing equal
-# styles, two computing the rounded layout when it is read), after two for
+# styles, two computing the rounded layout when it is read), and one laying a
+# node that places floats out afresh in its block context, #3339, five
+# shrinking each level's stack on the layout recursion, #3177, and one inlining
+# its per-item helpers again in a release build, #3566, and six splitting
+# flexbox.rs, inlining the flex final layout's per-item helpers and fixing the
+# fork's generated-test check, #3595, and five splitting grid's and float
+# layout's long files, with their per-item helpers measured and kept out of
+# line, #3595, and two keeping the helpers the flex and block spines call to
+# lay children out (absolutely positioned ones first) out of line, #3623, after two for
 # aspect-ratio, `77ed3108` and `85244a41` (#1561 #1562 #1570 #1571 #2536); list in
 # `docs/internals/dependencies.md` "Taffy Fork"). `TaffyTree::compute_layout_with_block_measure` hands a
 # leaf's measure the `BlockContext` it is laid out in, so an IFC root wraps its
@@ -90,10 +98,13 @@ slab = "0.4"
 #   Taffy.
 # `float_layout` is on: Taffy places floats and clears (`floats.rs`).
 # Measured on `rinch-bench`'s 500-row list: about -4% instructions per
-# structural edit (append, remove, set_text_content). The dev-dependency below
-# must carry the same list, or `cargo test` unifies the defaults back in and
-# the suite runs a different Taffy than the build.
-taffy = { version = "0.14", git = "https://github.com/joeleaver/taffy-fork", rev = "02d4ac22d65e7d3cdb8a92781b5050fa6ed18fb1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "float_layout"] }
+# structural edit (append, remove, set_text_content). `taffy_tree` is off:
+# rinch lays out over its own layout tree (`node/layout_tree/`) and uses no
+# `TaffyTree` (stage 4 of `docs/design/taffy-own-storage.md`). The
+# dev-dependency below must carry the same list plus `taffy_tree`, or `cargo
+# test` unifies the defaults back in and the suite runs a different Taffy than
+# the build; `taffy_tree` gates only the `TaffyTree` type, not the algorithms.
+taffy = { version = "0.14", git = "https://github.com/joeleaver/taffy-fork", rev = "d5f98cf554d851a23e60514f453d17506c901e5f", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "float_layout"] }
 bitflags = "2"
 # Monotonic/wall clock usable on wasm32-unknown-unknown (layout perf timers + CSS
 # transition/animation clocks). Re-exports std::time on native — zero cost off web.
@@ -153,7 +164,7 @@ servo_arc = { workspace = true }
 # cssparser and selectors at the versions stylo 0.22 builds with (a mismatch
 # is a second copy and a type error at every boundary; see dependencies.md).
 cssparser = "0.38"
-selectors = "0.41"
+selectors = { workspace = true }
 precomputed-hash = "0.1"
 # A fast hasher for the scoped IFC pass's node-id sets: SipHash was ~1.5% of
 # a keyed-for reverse (#895). Already in the graph via stylo.
@@ -165,7 +176,16 @@ web_atoms = "0.3"
 # are the SIMD paths, chosen at run time.
 moxcms = { version = "0.8", optional = true }
 
-tiny-skia = { version = "0.12", optional = true }
+# The software painter's rasteriser: tiny-skia 0.12.0 from
+# `joeleaver/tiny-skia-fork` at a pinned rev (#3314), whose masks may be
+# smaller than the pixmap they clip and sit at an origin, so a clip mask covers
+# its clip's bounds rather than the surface, and (#3660) a full mask, coverage
+# 255 over a rect with no bytes, for a whole-pixel rect clip, and (#3757) fills
+# whose sides lie far past the surface. A dependency, not a `[patch]`:
+# resvg and sctk-adwaita keep crates.io's 0.12, a second copy in the binary,
+# and nothing of one crosses to the other (see `docs/internals/dependencies.md`
+# "tiny-skia Fork").
+tiny-skia = { git = "https://github.com/joeleaver/tiny-skia-fork", rev = "4b1ab30f301acd62c14b5a68c52ec633ad9c8414", optional = true }
 swash = { version = "0.2", optional = true }
 
 [features]
@@ -194,13 +214,19 @@ glyph-atlas = ["swash", "tiny-skia"]
 libc = "0.2"
 
 [dev-dependencies]
+# `rinch_core::test_program`: the `every_file_is_a_module` guard of the test
+# program (`tests/it/main.rs`), shared by every crate (#3196).
+rinch-core = { workspace = true, features = ["test-util"] }
 # The `#[ignore]`d GPU probes of `background_tiling_embed_tests.rs` (#1158)
 # block on wgpu's adapter request. Already in the lock through `rinch`.
 pollster = "0.4"
 # Integration tests name taffy types (the IFC leaf invariant tests, #466,
 # inspect `NodeTree::taffy` directly). The same fork and rev, with the same
-# features, as the dependency above (see there).
-taffy = { version = "0.14", git = "https://github.com/joeleaver/taffy-fork", rev = "02d4ac22d65e7d3cdb8a92781b5050fa6ed18fb1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "float_layout"] }
+# features as the dependency above (see there), plus `taffy_tree`: the tests
+# check the layout tree's edits and layouts against a `TaffyTree` built beside
+# it (`node/layout_tree/oracle.rs`), and two intrinsic-sizing tests lay out a
+# `TaffyTree` of their own.
+taffy = { version = "0.14", git = "https://github.com/joeleaver/taffy-fork", rev = "d5f98cf554d851a23e60514f453d17506c901e5f", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "float_layout"] }
 
 # What this package's sources read beyond its own directory, so that a pull
 # request changing those files runs this package's tests (`test-changed`,

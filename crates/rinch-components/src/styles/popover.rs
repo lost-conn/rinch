@@ -19,7 +19,12 @@ pub fn styles() -> String {
     border-radius: var(--rinch-radius-default);
     box-shadow: var(--rinch-shadow-md);
     padding: var(--rinch-spacing-sm);
-    width: var(--rinch-popover-width, auto);
+    /* `floating/` sets --rinch-floating-auto-width to `max-content` on a
+       placed dropdown whose width is its content's (#3690): it then keeps
+       its measured width as its `max-width` and narrows with its content.
+       Reset here so a dropdown nested inside does not inherit it. */
+    width: var(--rinch-popover-width, var(--rinch-floating-auto-width, auto));
+    --rinch-floating-auto-width: initial;
     min-width: 150px;
     /* #474: `Popover { z_index }` publishes --rinch-popover-z-index on the
        root, which inherits down to this separately-rendered dropdown. */
@@ -116,7 +121,7 @@ pub fn styles() -> String {
 
    The gap from the target is a margin on the side facing it, not a
    `translate` (#1764): the dropdown is flipped to the opposite side by
-   swapping this class when it does not fit (`floating.rs`), and a transform
+   swapping this class when it does not fit (`floating/`), and a transform
    that changed with the side would run the dropdown's `transform` transition
    on every flip — a 16px slide as it opens.
 
@@ -124,7 +129,7 @@ pub fn styles() -> String {
    dropdown the containing block of the `position: fixed` dismiss backdrop of
    any `Select`, `DropdownMenu`, `ColorInput` or nested `Popover` inside it, in
    a browser as in rinch, so a tap outside the inner menu closed this popover.
-   A centred dropdown starts at `50%` here and `floating.rs` centres it from
+   A centred dropdown starts at `50%` here and `floating/` centres it from
    its measured size on every open, before the frame is painted. */
 .rinch-popover--bottom .rinch-popover__dropdown {
     top: 100%;
@@ -253,3 +258,6 @@ pub fn styles() -> String {
 "#
     .to_string()
 }
+
+/// Classes that make this sheet needed (`super::CATALOG`, #3315).
+pub const TRIGGERS: &[&str] = &["rinch-popover"];

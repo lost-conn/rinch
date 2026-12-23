@@ -27,6 +27,11 @@ pub mod html_parser;
 // A window sized by its content: the shell's decisions (#2552).
 #[cfg(feature = "windowing")]
 pub(crate) mod content_sizing;
+// Whether a mouse button is held, by the OS's account (#381).
+#[cfg(feature = "windowing")]
+pub(crate) mod held_buttons;
+#[cfg(feature = "windowing")]
+pub(crate) mod layer_gesture;
 #[cfg(feature = "windowing")]
 pub(crate) mod layer_shell;
 pub mod memory_profile;
@@ -52,6 +57,9 @@ pub(crate) mod run_error;
 pub mod screenshot;
 #[cfg(feature = "windowing")]
 pub mod softbuffer_renderer;
+// The software renderer's presents paced to the display (#3317).
+#[cfg(feature = "windowing")]
+pub(crate) mod soft_pacing;
 // The split-layer compositor (#1865), used by `split_frame`. Crate-level
 // modules since the embed overlay composites with them too (#1866).
 #[cfg(feature = "gpu-renderer")]

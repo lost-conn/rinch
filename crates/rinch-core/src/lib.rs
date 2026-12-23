@@ -32,6 +32,8 @@ pub mod events;
 pub mod file;
 pub mod font_defaults;
 pub mod for_loop;
+#[doc(hidden)]
+pub mod for_loop_typing;
 pub mod html_entities;
 pub mod image;
 /// Capturing one thread's `tracing` events in tests (`test-util`; the crate's
@@ -45,8 +47,24 @@ pub mod reactive;
 pub mod reconcile;
 pub mod show;
 pub mod task;
-/// The check a crate's one integration-test program runs on itself: every
-/// file under `tests/it/` is reached by a `mod` line (`test-util`).
+/// A private `dbus-daemon` for tests of D-Bus clients (`test-util`, Linux and
+/// the BSDs). The one copy every crate's tests use; a missing daemon fails the
+/// test rather than skipping it (#3393).
+#[cfg(all(
+    feature = "test-util",
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
+pub mod test_dbus;
+/// The check every integration-test program runs on itself: every file under
+/// its directory (`tests/it/`, or another through
+/// `assert_every_file_is_a_module_in`) is reached by a `mod` line
+/// (`test-util`). The one copy every crate's guard calls (#3196).
 #[cfg(feature = "test-util")]
 pub mod test_program;
 pub mod timer;
@@ -71,9 +89,10 @@ pub use image::{ImageLoadResult, ImageLoader};
 
 // Re-export element types for convenience
 pub use element::{
-    BaseStyles, Callback, Children, Component, ComponentStyles, Element, ForItem, HandlerId,
-    IntoDom, IntoElement, IntoEventHandler, MenuBarContext, MenuBarLayout, MenuBarRenderer,
-    Reactive, ThemeProviderProps, ValueCallback, WindowProps,
+    BaseStyles, Callback, Children, Component, ComponentSheet, ComponentSheets, ComponentStyles,
+    Element, ForItem, HandlerId, IntoDom, IntoElement, IntoEventHandler, MenuBarContext,
+    MenuBarLayout, MenuBarRenderer, Reactive, ThemeCss, ThemeProviderProps, ValueCallback,
+    WindowProps,
 };
 
 // Re-export Show and For functions (fine-grained DOM-based)
@@ -81,9 +100,11 @@ pub use for_loop::{
     FineForBuilder, KeySource, for_each_dom, for_each_dom_typed,
     for_each_dom_typed_with_key_source, for_each_dom_with_key_source, to_for_items,
 };
+#[doc(hidden)]
+pub use for_loop_typing::{for_key_of, for_view_of};
 pub use match_dom::{match_dom, match_dom_rebinding};
 pub use show::{FineShowBuilder, show_dom, show_dom_rebinding};
-pub use virtual_list::virtual_list;
+pub use virtual_list::{ListItems, virtual_list};
 
 // Re-export reconciliation types
 pub use reconcile::{ListOp, diff_keyed};
@@ -105,7 +126,7 @@ pub use timer::{
 
 // Re-export reactive types for convenience
 pub use reactive::{
-    Effect, ElementBounds, Memo, OwnedCounts, Owner, PollRate, Scope, Signal,
+    Effect, ElementBounds, HostThread, Memo, OwnedCounts, Owner, PollRate, Scope, Signal,
     SignalChangeSubscription, TrackingSuspended, batch, clear_main_callbacks,
     clear_on_signal_change, clear_signals_changed, current_owner, derived, dispatch_main_callback,
     drain_main_callbacks, drain_polls, flush_pending_effects, is_main_thread,
@@ -113,7 +134,8 @@ pub use reactive::{
     register_bounds_signal, register_main_thread, run_on_main_thread, set_cross_thread_dispatcher,
     set_cross_thread_dispatcher_if_unset, set_on_signal_change, signals_changed,
     subscribe_signal_change, suppress_effect_flush, suspend_tracking, unowned, untracked,
-    untracked_handler, update_bounds_signals,
+    untracked_handler, update_bounds_signals, update_direction_signals, update_scroll_size_signals,
+    update_viewport_signals,
 };
 
 // Re-export context for sharing state across components
@@ -130,11 +152,11 @@ pub use events::{
     DragContext, EventCallback, EventHandlerId, FileDropCallback, FocusRequest, FocusStep,
     InputCallback, InputContext, KeyCallback, KeyEventData, KeyEventKind, ModifierState,
     MouseButton, PasteEventData, PasteInterceptor, PrimaryButton, ScrollEvent, SelectionAction,
-    TextHitInfo, WheelCallback, WheelEvent, cancel_pending_text_selection_request,
+    SnapEvent, TextHitInfo, WheelCallback, WheelEvent, cancel_pending_text_selection_request,
     check_and_clear_input_handled, clear_configuration_change_handler, clear_handlers,
     clear_keyboard_interceptor, clear_paste_interceptor, clear_selection_callback,
     clear_selection_snapshot, clear_selection_sync_callback, click_ancestors, click_link,
-    dispatch_app_key, dispatch_configuration_change, dispatch_dismiss, dispatch_event,
+    dismiss_key, dispatch_app_key, dispatch_configuration_change, dispatch_dismiss, dispatch_event,
     dispatch_file_drop_event, dispatch_files_drop_event, dispatch_input_event,
     dispatch_key_handler, dispatch_key_handler_chain, dispatch_key_interceptor,
     dispatch_keyboard_event, dispatch_paste_event, dispatch_popup_key, dispatch_selection,
@@ -148,9 +170,9 @@ pub use events::{
     post_text_selection_request, push_dismiss_handler, push_dismiss_handler_within,
     push_key_handler, query_selection_ranges, register_file_drop_handler,
     register_files_drop_handler, register_handler, register_input_handler, register_key_handler,
-    register_wheel_handler, request_focus, reset_drag_ghost_visibility, restore_drag_ghost,
-    save_selection_snapshot, set_click_ancestors, set_click_context, set_click_link,
-    set_configuration_change_handler, set_input_context, set_keyboard_interceptor,
+    register_wheel_handler, request_focus, request_focus_with, reset_drag_ghost_visibility,
+    restore_drag_ghost, save_selection_snapshot, set_click_ancestors, set_click_context,
+    set_click_link, set_configuration_change_handler, set_input_context, set_keyboard_interceptor,
     set_modifier_state, set_paste_interceptor, set_selection_callback, set_selection_sync_callback,
     suppress_drag_ghost, take_pending_focus_request, take_pending_focus_steps,
     take_pending_text_selection_requests, update_drag, update_drag_with_button,
@@ -174,10 +196,29 @@ use std::cell::RefCell;
 ///
 /// Used by macro-generated code for style shorthand props (e.g., `p: "md"`, `m: "xl"`).
 pub fn resolve_spacing(value: &str) -> String {
-    match value {
-        "xs" | "sm" | "md" | "lg" | "xl" => format!("var(--rinch-spacing-{})", value),
-        _ => value.to_string(),
-    }
+    resolve_spacing_str(value).to_string()
+}
+
+/// [`resolve_spacing`] without the copy: the custom property a spacing-scale
+/// keyword stands for, else `value` itself. What a re-rendering component's
+/// reactive style shorthand writes (#3389). Generated code only.
+#[doc(hidden)]
+pub fn resolve_spacing_str(value: &str) -> &str {
+    spacing_var(value).unwrap_or(value)
+}
+
+/// The CSS custom property a spacing-scale keyword (`xs`, `sm`, `md`, `lg`,
+/// `xl`) stands for, or `None` for any other value: [`resolve_spacing`]
+/// without the allocation.
+pub(crate) fn spacing_var(value: &str) -> Option<&'static str> {
+    Some(match value {
+        "xs" => "var(--rinch-spacing-xs)",
+        "sm" => "var(--rinch-spacing-sm)",
+        "md" => "var(--rinch-spacing-md)",
+        "lg" => "var(--rinch-spacing-lg)",
+        "xl" => "var(--rinch-spacing-xl)",
+        _ => return None,
+    })
 }
 
 // ============================================================================
@@ -219,26 +260,26 @@ pub fn stored_effect_count() -> usize {
     STORED_EFFECTS.with(|e| e.borrow().len())
 }
 
-// Thread-local storage for the current theme CSS (for snapshot creation)
+// Thread-local storage for the current theme (for snapshot creation)
 #[cfg(feature = "theme")]
 thread_local! {
-    static CURRENT_THEME_CSS: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// Bumped every time [`set_current_theme_css`] actually changes the slot.
+    static CURRENT_THEME: RefCell<Option<ThemeCss>> = const { RefCell::new(None) };
+    /// Bumped every time [`set_current_theme`] actually changes the slot.
     static CURRENT_THEME_CSS_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Set the current theme CSS for snapshot creation.
+/// Set the current theme: its head CSS and its component sheets (#3315).
 ///
-/// Setting the same CSS again changes nothing, including the
+/// Setting an equal theme again changes nothing, including the
 /// [generation](current_theme_css_generation).
 #[cfg(feature = "theme")]
-pub fn set_current_theme_css(css: Option<String>) {
-    let changed = CURRENT_THEME_CSS.with(|theme_css| {
-        let mut slot = theme_css.borrow_mut();
-        if *slot == css {
+pub fn set_current_theme(theme: Option<ThemeCss>) {
+    let changed = CURRENT_THEME.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if *slot == theme {
             false
         } else {
-            *slot = css;
+            *slot = theme;
             true
         }
     });
@@ -250,19 +291,35 @@ pub fn set_current_theme_css(css: Option<String>) {
     }
 }
 
-/// A counter that moves whenever the current theme CSS changes.
+/// Set the current theme to this CSS alone, with no component sheets.
 ///
-/// The cheap way to ask "has the theme changed since I last looked?": the CSS
-/// itself is tens of kilobytes (every palette in ten shades), and a host that
-/// cloned and compared it on every signal flush paid for that on every
-/// re-render.
+/// Setting the same CSS again changes nothing, including the
+/// [generation](current_theme_css_generation).
+#[cfg(feature = "theme")]
+pub fn set_current_theme_css(css: Option<String>) {
+    set_current_theme(css.map(ThemeCss::from_text));
+}
+
+/// A counter that moves whenever the current theme changes.
+///
+/// The cheap way to ask "has the theme changed since I last looked?" without
+/// cloning and comparing the theme on every signal flush.
 #[cfg(feature = "theme")]
 pub fn current_theme_css_generation() -> u64 {
     CURRENT_THEME_CSS_GENERATION.with(|g| g.get())
 }
 
-/// Get the current theme CSS for snapshot creation.
+/// The current theme, its component sheets separate from its head (#3315):
+/// what a document that installs component sheets on demand reads.
+#[cfg(feature = "theme")]
+pub fn get_current_theme() -> Option<ThemeCss> {
+    CURRENT_THEME.with(|slot| slot.borrow().clone())
+}
+
+/// The current theme's whole text, the head followed by every component
+/// sheet it includes ([`ThemeCss::full_text`]): what a backend that installs
+/// it all at once (the web) reads.
 #[cfg(feature = "theme")]
 pub fn get_current_theme_css() -> Option<String> {
-    CURRENT_THEME_CSS.with(|theme_css| theme_css.borrow().clone())
+    CURRENT_THEME.with(|slot| slot.borrow().as_ref().map(ThemeCss::full_text))
 }

@@ -8,10 +8,12 @@
 mod animated_cascade_tests;
 #[cfg(feature = "software-renderer")]
 mod animated_text_brush_679_tests;
+mod animation_frame_skip_3318_tests;
 mod animation_restyle_refresh_tests;
 mod animation_start_gating_tests;
 #[cfg(feature = "software-renderer")]
 mod branch_helper_transition_tests;
+mod diff_value_kinds_2051_tests;
 #[cfg(feature = "software-renderer")]
 mod display_none_animation_tests;
 #[cfg(feature = "software-renderer")]
@@ -32,9 +34,11 @@ mod paused_animation_frame_tests;
 mod percent_spacing_inheritance_and_transition_tests;
 #[cfg(feature = "software-renderer")]
 mod pseudo_animation_keep_1023_tests;
+mod pseudo_full_restyle_3433_tests;
 #[cfg(feature = "software-renderer")]
 mod reinsertion_transition_tests;
 mod transition_tests;
+mod transitionability_3320_tests;
 #[cfg(feature = "software-renderer")]
 mod visibility_transition_tests;
 #[cfg(feature = "software-renderer")]

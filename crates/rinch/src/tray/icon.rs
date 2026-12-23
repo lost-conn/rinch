@@ -1,15 +1,17 @@
 //! The built tray: what changes while it runs, and what dropping it does.
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(freedesktop))]
 use super::TrayError;
 use super::TrayResult;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(freedesktop))]
 use super::activate::forget_activate;
 use super::availability::Availability;
 #[allow(unused_imports)] // rustdoc links
 use super::builder::TrayIconBuilder;
 use super::image::TrayIconImage;
-#[cfg(target_os = "linux")]
+#[cfg(not(freedesktop))]
+use super::reentry;
+#[cfg(freedesktop)]
 use super::{
     menu::{convert_menu_to_ksni_entries, watch_ksni_toggles},
     service::{Shutdown, TrayService, park_until_closed, release_closed_parked},
@@ -17,7 +19,7 @@ use super::{
 };
 use crate::menu::Menu;
 use std::cell::RefCell;
-#[cfg(target_os = "linux")]
+#[cfg(freedesktop)]
 use std::rc::Rc;
 
 /// A system tray icon with optional menu.
@@ -73,14 +75,14 @@ use std::rc::Rc;
 /// `Send`.
 pub struct TrayIcon {
     /// On Linux: the running ksni service, shut down on drop.
-    #[cfg(target_os = "linux")]
+    #[cfg(freedesktop)]
     pub(super) service: Option<Box<dyn TrayService>>,
     /// On Linux: the thread carrying runtime changes to the service. Closed
     /// first on drop.
-    #[cfg(target_os = "linux")]
+    #[cfg(freedesktop)]
     pub(super) updates: Option<Rc<KsniUpdater>>,
     /// On non-Linux: the tray-icon handle (must be kept alive).
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(freedesktop))]
     pub(super) _tray: Option<tray_icon::TrayIcon>,
     /// Whether the icon has somewhere to be shown. Before the callbacks: on
     /// Windows it holds a handle to the icon, which goes first.
@@ -121,15 +123,15 @@ impl TrayIcon {
     /// turns false, since nothing on the screen would otherwise lead to it. A
     /// panel that only restarts is gone for a few seconds, so wait a little.
     ///
-    /// - **Linux**: false with no StatusNotifierWatcher on the session bus,
-    ///   until that has answered once, when the item could not register with
-    ///   it, and on Plasma (`XDG_CURRENT_DESKTOP` names `KDE`) also with no
-    ///   `org.kde.StatusNotifierHost-*`: kded keeps the watcher when
-    ///   plasmashell, which shows the icons, is gone. A tray built before
-    ///   there was a watcher ([`TrayIconBuilder::wait_for_host`]) turns
-    ///   available when one starts. Where the item failed to register, only
-    ///   the watcher going and coming back, not one watcher replacing another
-    ///   at a stroke, makes this true again.
+    /// - **Linux**: true while the StatusNotifierWatcher on the session bus
+    ///   lists this tray's item in its `RegisteredStatusNotifierItems`, and
+    ///   on Plasma (`XDG_CURRENT_DESKTOP` names `KDE`) there is also an
+    ///   `org.kde.StatusNotifierHost-*`: kded keeps the watcher, and the item
+    ///   listed, when plasmashell, which shows the icons, is gone. So it is
+    ///   false with no watcher, with one that has not taken the item (it
+    ///   refused it, or hangs), and while the item's service is down. A tray
+    ///   built before there was a watcher ([`TrayIconBuilder::wait_for_host`])
+    ///   turns available when one starts and takes the item.
     /// - **Windows**: false while the icon is missing after Explorer made a
     ///   new taskbar; it is added again until that holds. While Explorer is
     ///   gone, before it makes one, this keeps its last answer.
@@ -146,20 +148,21 @@ impl TrayIcon {
     /// Never blocks (see [Changing it while it runs](Self#changing-it-while-it-runs)).
     /// On Linux the change is applied asynchronously and this returns `Ok`
     /// whatever happens to it; elsewhere an error from the platform is
-    /// returned.
+    /// returned, except for a call made while another call into the tray is
+    /// under way on the thread (app code the platform let in during it): that
+    /// one runs right after, returns `Ok`, and logs its error.
     pub fn set_icon(&self, image: &TrayIconImage) -> TrayResult<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(freedesktop)]
         {
             let icon = image.to_ksni();
             self.push_update(move |p| p.icon = Some(icon));
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(freedesktop))]
         {
             let icon = image.to_tray_icon()?;
-            match &self._tray {
-                Some(tray) => tray
-                    .set_icon(Some(icon))
+            match self._tray.clone() {
+                Some(tray) => reentry::call("set_icon", move || tray.set_icon(Some(icon)))
                     .map_err(|e| TrayError::IconLoadFailed(e.to_string())),
                 None => Ok(()),
             }
@@ -185,20 +188,19 @@ impl TrayIcon {
     /// returned.
     pub fn set_tooltip(&self, tooltip: impl Into<String>) -> TrayResult<()> {
         let tooltip = tooltip.into();
-        #[cfg(target_os = "linux")]
+        #[cfg(freedesktop)]
         {
             self.push_update(move |p| p.tooltip = Some(tooltip));
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(freedesktop))]
         {
             #[cfg(target_os = "windows")]
             {
                 *self.tooltip.borrow_mut() = Some(tooltip.clone());
             }
-            match &self._tray {
-                Some(tray) => tray
-                    .set_tooltip(Some(tooltip))
+            match self._tray.clone() {
+                Some(tray) => reentry::call("set_tooltip", move || tray.set_tooltip(Some(tooltip)))
                     .map_err(|e| TrayError::MenuError(e.to_string())),
                 None => Ok(()),
             }
@@ -216,7 +218,7 @@ impl TrayIcon {
     /// To change a check mark, write the item's signal instead — no new menu
     /// is needed.
     pub fn set_menu(&self, menu: Option<Menu>) {
-        #[cfg(target_os = "linux")]
+        #[cfg(freedesktop)]
         let registration = {
             let (entries, mut registration, toggles) = match menu {
                 Some(menu) => convert_menu_to_ksni_entries(menu),
@@ -233,7 +235,7 @@ impl TrayIcon {
             });
             registration
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(freedesktop))]
         let registration = {
             let (muda_menu, registration) = match menu {
                 Some(menu) => {
@@ -242,10 +244,16 @@ impl TrayIcon {
                 }
                 None => (None, Default::default()),
             };
-            if let Some(tray) = &self._tray {
-                tray.set_menu(
-                    muda_menu.map(|m| Box::new(m) as Box<dyn tray_icon::menu::ContextMenu>),
-                );
+            // Made during another call into the tray, the swap waits for it
+            // (`reentry`), and the old menu shows until then, its items dead
+            // once the registration below is replaced: the same as an old
+            // menu still on screen.
+            if let Some(tray) = self._tray.clone() {
+                let menu = muda_menu.map(|m| Box::new(m) as Box<dyn tray_icon::menu::ContextMenu>);
+                let _ = reentry::call("set_menu", move || {
+                    tray.set_menu(menu);
+                    Ok::<_, std::convert::Infallible>(())
+                });
             }
             registration
         };
@@ -255,7 +263,7 @@ impl TrayIcon {
     }
 
     /// Hand a change to the Linux update thread.
-    #[cfg(target_os = "linux")]
+    #[cfg(freedesktop)]
     pub(super) fn push_update(&self, change: impl FnOnce(&mut KsniPending)) {
         if let Some(updates) = &self.updates {
             updates.push(change);
@@ -270,7 +278,7 @@ impl Drop for TrayIcon {
         // service when dropped — its loop ignores a closed request channel and
         // runs until told to shut down — so without this the icon stayed on the
         // panel for the life of the process, with every item dead (#377).
-        #[cfg(target_os = "linux")]
+        #[cfg(freedesktop)]
         {
             // No more changes: an update still waiting would only be applied
             // to an icon on its way out.
@@ -293,7 +301,7 @@ impl Drop for TrayIcon {
             }
             release_closed_parked();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(freedesktop))]
         if let Some(tray) = &self._tray {
             forget_activate(&tray.id().0);
         }

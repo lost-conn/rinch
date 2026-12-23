@@ -13,6 +13,7 @@ use crate::computed_style::{LengthPercentageAutoValue, PositionValue};
 use crate::node::DirtyFlags;
 use crate::node::RawNodeId;
 
+use super::longhands::{Longhands, declarations_overlap, declared_longhands};
 use super::{RinchDocument, parse_inline_style};
 
 /// The four inset longhands, in the order an [`InsetBatch`] stores them.
@@ -181,10 +182,10 @@ impl RinchDocument {
                     let slot = slot - positions.len();
 
                     let covered_later = slot + 1 < decls.len() && {
-                        let written = declared_longhands(&property);
+                        let written = Longhands::of(&property);
                         decls[slot + 1..]
                             .iter()
-                            .any(|(k, _)| declarations_overlap(&written, &declared_longhands(k)))
+                            .any(|(k, _)| declarations_overlap(written, Longhands::of(k)))
                     };
                     if covered_later {
                         let (name, _) = decls.remove(slot);
@@ -249,10 +250,9 @@ impl RinchDocument {
     ///   declaration above a normal inline one, so writing the inline value
     ///   would move the box until the next restyle snapped it back;
     /// - a node whose `transition` covers an inset
-    ///   ([`crate::transition::TransitionProperty::covers_inset`], #280). No
-    ///   inset is animatable today, so this declines nothing yet; it is here
-    ///   so the day one is, the move reaches the cascade's transition hooks
-    ///   instead of jumping.
+    ///   ([`crate::transition::TransitionProperty::covers_inset`], #280): the
+    ///   insets transition (#3399), and the move has to reach the cascade's
+    ///   transition hooks to start one rather than jump.
     pub(super) fn inset_fast_path_values(
         &self,
         node_id: RawNodeId,
@@ -280,6 +280,9 @@ impl RinchDocument {
             batch[slot] = Some(plain_inset(pdb, INSET_SIDES[slot].1)?);
         }
         let node = &self.tree.nodes[node_id];
+        // Any item naming an inset, a `0s` one included: an inset
+        // transition may still be running under it, and only the cascade
+        // cancels that one so the new value stands.
         if node
             .transition_specs()
             .iter()
@@ -388,7 +391,7 @@ impl RinchDocument {
             right: computed.right.to_taffy(),
             bottom: computed.bottom.to_taffy(),
         };
-        if let Some(taffy_id) = self.tree.nodes[node_id].taffy_id
+        if let Some(taffy_id) = self.tree.taffy.taffy_of_node(node_id)
             && let Ok(mut ts) = self.tree.taffy.style(taffy_id).cloned()
         {
             ts.inset = inset;
@@ -397,7 +400,10 @@ impl RinchDocument {
             // insets, or the pass after the compute has to, at the price of
             // a second compute.
             crate::out_of_flow::rebake_after_inset_write(&self.tree, node_id, &mut ts);
-            let _ = self.tree.taffy.set_style(taffy_id, ts);
+            let _ =
+                self.tree
+                    .taffy
+                    .override_style(taffy_id, crate::node::OverrideSource::Inset, ts);
         }
 
         // Let Taffy place the node on the next resolve_layout. Unconditional:
@@ -411,21 +417,6 @@ impl RinchDocument {
         // last painted in however many moves and resolves land before the
         // next paint (`NodeTree::consume_paint_dirty`), so the region covers
         // the old rect as well as the new one.
-    }
-}
-
-/// The longhands a declaration of `name` sets: itself for a longhand, its
-/// sub-properties for a shorthand, none for a custom or unknown property (a
-/// custom property is one name, and two declarations of it never coexist in a
-/// split attribute).
-fn declared_longhands(name: &str) -> Vec<LonghandId> {
-    match PropertyId::parse_enabled_for_all_content(name) {
-        Ok(id) => match id.as_shorthand() {
-            Ok(shorthand) => shorthand.longhands().collect(),
-            Err(PropertyDeclarationId::Longhand(longhand)) => vec![longhand],
-            Err(PropertyDeclarationId::Custom(_)) => Vec::new(),
-        },
-        Err(()) => Vec::new(),
     }
 }
 
@@ -577,20 +568,4 @@ fn important_longhands(name: &str, value: &str) -> Option<Vec<(LonghandId, Strin
         out.push((id, id.name().to_string(), serialized));
     }
     (!out.is_empty()).then_some(out)
-}
-
-/// Whether a declaration setting `later` decides any longhand of one setting
-/// `earlier` when it comes after it (#470): they share a longhand, or — CSSOM's
-/// logical-property-group step, which Stylo's `prepare_for_update` implements —
-/// one is the logical twin of the other (`left` and `inset-inline-start`), a
-/// different longhand that maps onto the same physical side.
-fn declarations_overlap(earlier: &[LonghandId], later: &[LonghandId]) -> bool {
-    earlier.iter().any(|&a| {
-        later.iter().any(|&b| {
-            a == b
-                || (a.is_logical() != b.is_logical()
-                    && a.logical_group().is_some()
-                    && a.logical_group() == b.logical_group())
-        })
-    })
 }

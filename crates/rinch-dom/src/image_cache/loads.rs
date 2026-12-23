@@ -50,8 +50,20 @@ pub(super) static QUEUED_LOADS: Mutex<Vec<QueuedLoad>> = Mutex::new(Vec::new());
 /// loader was asked and no `background-image` loaded in an embedded context
 /// in the browser.
 pub fn request_image_load(doc_key: u64, src: String, loader: Arc<dyn ImageLoader>) {
+    request_image_load_at(doc_key, src, loader, u32::MAX);
+}
+
+/// [`request_image_load`] for a draw that needs file level `max_level` or
+/// larger (#3234): a smaller reduced level another document holds does not
+/// answer it, and the file is decoded again.
+pub(crate) fn request_image_load_at(
+    doc_key: u64,
+    src: String,
+    loader: Arc<dyn ImageLoader>,
+    max_level: u32,
+) {
     let loader = effective_loader(&src, &loader);
-    let flight = match request_shared(doc_key, &src, &loader) {
+    let flight = match request_shared(doc_key, &src, &loader, max_level) {
         Request::Ready(image) => {
             if queue_answer(doc_key, src, Ok(image)) {
                 wake_main_thread();
@@ -84,7 +96,7 @@ pub(super) fn start_load(flight: u64, src: String, loader: Arc<dyn ImageLoader>)
         .stack_size(8 << 20)
         .spawn(move || {
             let result = load_and_decode(&thread_src, &*thread_loader);
-            if finish_load(flight, &thread_src, &thread_loader, result) {
+            if finish_load(flight, &thread_src, thread_loader, result) {
                 wake_main_thread();
             }
         });
@@ -95,7 +107,7 @@ pub(super) fn start_load(flight: u64, src: String, loader: Arc<dyn ImageLoader>)
         finish_load(
             flight,
             &src,
-            &loader,
+            loader,
             Err(format!("image load thread not started: {e}")),
         );
     }
@@ -132,7 +144,7 @@ pub fn run_queued_loads() -> bool {
             }
             for (flight, src, loader) in loads {
                 let result = load_and_decode(&src, &*loader);
-                finish_load(flight, &src, &loader, result);
+                finish_load(flight, &src, loader, result);
                 ran = true;
             }
         }
@@ -141,7 +153,8 @@ pub fn run_queued_loads() -> bool {
     false
 }
 
-/// Whether any decode is queued for this document.
+/// Whether any decode is queued for this document, or anything else its next
+/// layout has to do for its image cache (a reload, a requested release).
 ///
 /// A completed image load dirties no DOM node — the decoding thread has no idea
 /// which nodes reference the source, and [`ImageCache::drain_pending`] is what
@@ -170,6 +183,7 @@ pub fn has_pending(doc_key: u64) -> bool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&doc_key)
+        || super::release_now::release_requested(doc_key)
 }
 
 /// Remove all queued entries for a document that is being torn down.
@@ -192,6 +206,7 @@ pub fn purge_pending(doc_key: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&doc_key);
+    super::release_now::forget_release_request(doc_key);
     // No longer waiting for any load (one still running answers the others,
     // or nobody), and the slots of pictures nobody holds any more go.
     let mut graveyard = Vec::new();

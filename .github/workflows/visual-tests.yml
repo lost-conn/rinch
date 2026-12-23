@@ -20,6 +20,10 @@ concurrency:
 
 jobs:
   visual-tests:
+    # `actions: write` deletes the superseded cache entry (#3607).
+    permissions:
+      contents: read
+      actions: write
     runs-on: ubuntu-24.04
 
     steps:
@@ -37,14 +41,14 @@ jobs:
       # on top: unlike ci.yml it has to actually *run* the app under a display
       # server.
       - name: Install dependencies
-        # Cached .debs, and the Google Chrome apt source dropped first
-        # (.github/actions/apt-install explains both, #1792).
+        # Cached .debs, and the image's unused apt sources dropped first
+        # (.github/actions/apt-install explains both, #1792, #3753).
         uses: ./.github/actions/apt-install
         with:
           packages: >-
             libgtk-3-dev libglib2.0-dev libatk1.0-dev libcairo2-dev
-            libpango1.0-dev libgdk-pixbuf-2.0-dev libxdo-dev
-            libasound2-dev libpipewire-0.3-dev
+            libpango1.0-dev libgdk-pixbuf-2.0-dev
+            libasound2-dev
             xvfb x11-utils libxkbcommon-dev libwayland-dev
 
       - name: Setup Node.js
@@ -57,6 +61,17 @@ jobs:
           cd crates/rinch-visual-test/scripts
           npm install
           npx playwright install --with-deps chromium
+
+      # Just before the cache step, under the condition it saves on. Its post
+      # step runs after rust-cache's (post steps run in reverse), so this ref's
+      # older entries go only once the new one is saved: a manifest change
+      # replaces the cache instead of doubling it, and there is never a moment
+      # with none (#3607, #3610, docs/internals/ci.md "The cargo caches").
+      - name: Prune superseded cargo caches
+        if: github.ref == 'refs/heads/develop'
+        uses: ./.github/actions/cargo-cache-prune
+        with:
+          shared-key: visual
 
       # Dependency artifacts only, as in ci.yml (#3017; docs/internals/ci.md,
       # "The cargo caches"): a whole cached `target/` can hold workspace crates

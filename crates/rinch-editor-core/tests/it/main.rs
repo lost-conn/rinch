@@ -27,12 +27,16 @@ mod chrome_keymap_3062;
 mod code_block_newline_2993;
 #[cfg(feature = "serde")]
 mod colspan_cap_on_load;
+mod commands_paste_corpus_1249;
 mod data_attr_ratchet;
 mod data_attrs;
 mod data_attrs_leaf_opt_in;
 #[cfg(feature = "markdown")]
 mod delete_across_depths;
 mod delete_open_depths_1930;
+#[cfg(feature = "serde")]
+mod doc_json_depth_3475;
+mod edit_depth_3484;
 mod embed_html_fallback;
 mod embed_node;
 mod gestures;
@@ -41,6 +45,7 @@ mod history_mapped_steps_1940;
 mod history_mapped_steps_fuzz_1941;
 mod history_merge_cells_1935;
 mod history_peer_edges_1249;
+mod history_perf_remote_1249;
 mod history_props_1249;
 mod history_remote_1249;
 mod history_table_repair_1937;
@@ -60,20 +65,39 @@ mod html_reader_review_1411;
 mod html_reader_review_1411_md;
 mod html_reader_review_1448;
 mod html_reader_total_1397;
+mod html_white_space_wbr_3103;
 mod image_html_fallback;
 #[cfg(feature = "markdown")]
+mod markdown_br_block_3497;
+#[cfg(feature = "markdown")]
 mod markdown_empty_list_items;
+#[cfg(feature = "markdown")]
+mod markdown_link_ws_code_3523_3524;
+#[cfg(feature = "markdown")]
+mod markdown_mark_nesting_3534_3543;
+#[cfg(feature = "markdown")]
+mod markdown_read_depth_3467;
 #[cfg(feature = "markdown")]
 mod markdown_round_trip;
 #[cfg(feature = "markdown")]
 mod markdown_round_trip_fuzz;
+#[cfg(feature = "markdown")]
+mod markdown_strict_quirks_3507;
+#[cfg(feature = "markdown")]
+mod markdown_task_br_3553;
 #[cfg(feature = "markdown")]
 mod markdown_task_lists;
 #[cfg(feature = "markdown")]
 mod markdown_task_lists_review;
 #[cfg(feature = "markdown")]
 mod markdown_write_depth;
+mod paste_code_heading_range_3679_3680;
+mod paste_far_start_3705_3707_3708;
+mod paste_far_start_cells_3705;
+mod paste_heading_start_3102;
+mod paste_heading_tail_3639_3100_3101;
 mod paste_hook;
+mod paste_quote_heading_3650_3651;
 mod replace_range;
 mod replace_range_fuzz;
 mod review_1422;
@@ -105,8 +129,5 @@ mod word_segments_938_939;
 
 #[test]
 fn every_file_is_a_module() {
-    support::program_modules::assert_every_file_is_a_module(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it"),
-        74,
-    );
+    rinch_core::test_program::assert_every_file_is_a_module(env!("CARGO_MANIFEST_DIR"), 74);
 }

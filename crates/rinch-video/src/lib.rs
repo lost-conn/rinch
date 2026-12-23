@@ -15,7 +15,8 @@
 //! [`PlaybackState::Error`].
 //!
 //! For files from strangers, create the player with
-//! [`PlayerOptions::untrusted`].
+//! [`PlayerOptions::untrusted`], and on Linux decode them in a memory-capped
+//! process of their own with [`UntrustedOptions::isolated`].
 //!
 //! # Architecture
 //!
@@ -54,6 +55,7 @@ pub mod core {
 mod controls;
 mod error;
 mod hooks;
+mod isolation;
 mod libmpv_error;
 mod options;
 mod player;
@@ -70,6 +72,7 @@ pub use error::VideoError;
 pub use hooks::{
     try_use_video_player_with, use_video_player, use_video_player_paused, use_video_player_with,
 };
+pub use isolation::{Isolation, run_isolated_decoder_if_asked};
 pub use libmpv_error::{LibmpvError, LibmpvVersion};
 pub use options::{PlayerOptions, UntrustedOptions};
 pub use player::{PlaybackState, Polling, VideoPlayer, VideoPlayerBackend};
@@ -109,8 +112,11 @@ pub fn available() -> bool {
 /// calls, and it must not be mpv 0.33, whose client API is 0.34's: a library of
 /// major version 1 is asked for its `mpv-version`, through a core that is
 /// destroyed again, and refused if that does not say 0.34 or newer
-/// ([`LibmpvError::UnsupportedRelease`]). Once one is accepted it stays loaded for the life of the
-/// process. A failure is not remembered.
+/// ([`LibmpvError::UnsupportedRelease`]), or if that core cannot be made or
+/// does not answer ([`LibmpvError::CannotStart`], with mpv's reason). Once one
+/// is accepted it stays loaded for the life of the process; so does one that
+/// was refused after its core was made, since mpv's code has run. A failure is
+/// not remembered.
 ///
 /// Any thread may call this, and [`available`] and [`load_from`]: when several
 /// do at once, one loads and the others wait for its answer.

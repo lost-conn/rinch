@@ -17,7 +17,7 @@ const NONE_BITS: u64 = u64::MAX;
 /// node's id. The one kind of box no node stands for is an **IFC measure
 /// leaf**: the childless box an inline formatting context root measures its
 /// lines through while its out-of-flow children stay attached to it
-/// (`IfcState::ifc_measure_leaves`, #466). A root has at most one, so a leaf
+/// (`LayoutTree::measure_leaf_of`, #466). A root has at most one, so a leaf
 /// is named by its root's id with bit 63 set.
 ///
 /// Eight bytes, so it is also what each Taffy node carries as its context:
@@ -76,6 +76,20 @@ impl LayoutBoxId {
     #[inline]
     pub(crate) fn named_node(self) -> RawNodeId {
         self.0 & !MEASURE_LEAF_BIT
+    }
+
+    /// The [`taffy::NodeId`] that names this box to Taffy's algorithms when
+    /// rinch's own view lays the tree out ([`super::view`]): its bits. There
+    /// is no other Taffy id for a box: rinch keeps no `TaffyTree`.
+    #[inline]
+    pub(crate) fn view_node(self) -> taffy::NodeId {
+        taffy::NodeId::from(self.0)
+    }
+
+    /// The box a [`Self::view_node`] names.
+    #[inline]
+    pub(crate) fn of_view_node(node: taffy::NodeId) -> Self {
+        Self(u64::from(node))
     }
 
     /// `None` for [`Self::NONE`].

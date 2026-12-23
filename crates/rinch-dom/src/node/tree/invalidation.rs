@@ -37,6 +37,12 @@ pub struct Invalidation {
     /// after appending one row visited every node in the document to cascade
     /// none of them.
     pub full_style_walk: bool,
+    /// The reasons whole-document restyles were asked for since
+    /// [`Self::full_style_walk`] was last set from clear, one bit per
+    /// [`FullRestyleReason`](crate::perf::FullRestyleReason): a second request
+    /// for a reason the owed walk already serves is the same restyle, and is
+    /// not counted again (`NodeTree::note_full_restyle`, #3430).
+    pub full_restyles_owed: u8,
     /// True if any style-affecting change occurred since last resolve.
     pub styles_dirty: bool,
     /// True if any layout-affecting Taffy style changed since last compute.
@@ -70,6 +76,16 @@ pub struct Invalidation {
     /// and clamps their scroll, as `clamp_scroll_offsets` does for every
     /// scroll container when layout runs.
     pub(crate) textarea_extent_dirty: Vec<RawNodeId>,
+    /// The text boxes a text write left to be checked (#3313): each is a
+    /// leaf whose new text the next resolve measures again under every input
+    /// its log holds, marking it dirty for the compute only if an answer
+    /// changed (`RinchDocument::check_text_writes`). A write that adds one
+    /// sets no `layout_dirty`.
+    pub(crate) text_checks: Vec<taffy::NodeId>,
+    /// The lists a check records what changed in: empty between resolves,
+    /// and kept only for their room (`ChangedLeaves`, at most `KEPT_ROOM`
+    /// entries each).
+    pub(crate) text_check_changes: crate::layout_engine::ChangedLeaves,
 }
 
 impl Invalidation {
@@ -82,13 +98,16 @@ impl Invalidation {
             free_prune_steps: 0,
             sibling_mark_steps: 0,
             full_style_walk: true, // The first resolve styles everything
-            styles_dirty: true,    // Initial render needs styles
-            layout_dirty: true,    // Initial render needs layout
+            full_restyles_owed: 0,
+            styles_dirty: true, // Initial render needs styles
+            layout_dirty: true, // Initial render needs layout
             suppress_inline_restyle: false,
             layout_epoch: 0,
             relative_offset_roots: Default::default(),
             styled_unrendered: Vec::new(),
             textarea_extent_dirty: Vec::new(),
+            text_checks: Vec::new(),
+            text_check_changes: Default::default(),
         }
     }
 }

@@ -242,6 +242,20 @@ Wayland one, which X11 discards, so an explicit `app_id` never reached
 `RESOURCE_NAME` for the instance), which can differ from the executable name
 the Wayland `app_id` is derived from — deliberately unchanged.
 
+**Linux and the BSDs alike (#3723).** winit's X11 and Wayland backends run on
+FreeBSD, DragonFly, NetBSD and OpenBSD, so the whole winit X11/Wayland shell —
+`overlay_window::Backend::of`, the platform attributes (`app_id`, `WM_CLASS`,
+layer shell, initial scale, activation token), the X11 overlay hints and input
+shape, layer surfaces, popups, outputs, the icon's desktop entry, the
+colour-scheme portal — is under the `freedesktop` cfg alias
+(`crates/rinch/build.rs`), not `target_os = "linux"`. Until #3723 `Backend::of`
+answered `Other` there, so a BSD window had no `app_id` or `WM_CLASS` from
+`WindowProps::app_id`. Still Linux-only, for want of the API on a BSD: the
+system font watch (inotify), `malloc_trim` and the startup pages' release
+(glibc); and the AT-SPI adapter, whose `accesskit_unix` table is Linux's
+still. A BSD build is only cross-checked
+(`check-freebsd`); nothing runs it.
+
 It used to default to the constant `"rinch-app"` for every app that did not set
 one. That is not merely a label: `install_wayland_icon` writes
 `~/.local/share/applications/{app_id}.desktop` carrying `Name={app_id}`, so
@@ -251,6 +265,29 @@ they grouped together as a single application. The whole name is used, not the
 `file_stem` — a stem truncates at the last dot, so a reverse-DNS binary name
 like `com.example.notes` would register as `com.example` and collide with its
 own siblings.
+
+**The stub entry, and when it goes** (`shell/rinch_runtime/desktop_entry.rs`).
+`install_wayland_icon` (an app with `WindowProps::icon`) and the global-hotkeys
+`ensure_desktop_entry` write a hidden stub, `NoDisplay=true` and marked
+`X-Rinch-Stub=true`, at `$XDG_DATA_HOME/applications/{app_id}.desktop`, the icon
+stub's icon at `$XDG_DATA_HOME/rinch/icons/{app_id}.png`. That directory comes
+first in the XDG search order, so once the app is installed from a package a
+stub left there hid the packaged entry: the app left the menu and `gtk-launch`
+failed (#3412). So a **packaged entry** of the same name — a file in an
+`$XDG_DATA_DIRS` directory (flat, or in a vendor subdirectory: by the desktop
+entry specification `applications/acme/notes.desktop` is `acme-notes`) that is
+not the user's own file seen through it (same device and inode) and carries no
+rinch key — makes rinch write nothing, and
+remove a stub it wrote with its icon: `retire_shadowing_stub`, run as the app
+starts (`try_run_rinch_with_window_props_and_menu`, so the hotkey stub of an app
+with no icon goes too), and again by both writers. Only a file rinch wrote is
+removed: one with the marker, the hotkey stub from before it (only
+`X-Rinch-Generated=`, #1530), or byte for byte the icon stub from before it
+(#1641); a launcher of the app's own installer or one the user hid stays,
+with the icon it may name. The directories follow the XDG Base Directory rules
+(`DataDirs::from_values`): an unset or empty variable takes its default, a
+relative path is ignored. Tests use temporary directories passed in, never the
+environment (`desktop_entry/tests.rs`).
 
 The `#[component]` macro auto-injects `__scope: &mut RenderScope` as the first parameter, which is required by the `rsx!` macro. Components return a `NodeHandle`. You can also write `fn app(__scope: &mut RenderScope) -> NodeHandle` manually if preferred.
 
@@ -329,6 +366,76 @@ and the visible target is the one the user is aiming at.
 - `CompositeAlphaMode::PreMultiplied`
 - `WS_EX_NOREDIRECTIONBITMAP` window style
 - Rgba8Unorm storage textures for Vello: no longer a patched wgpu (see "wgpu Fork" below, removed in #1955); Vello writes rinch's Rgba8Unorm intermediate, never the surface
+
+### Window size limits (`min_size` / `max_size`, #3296)
+
+`WindowProps::min_size` / `max_size` (`App::min_size` / `max_size`,
+`rinch::windows::set_current_window_min_size` / `_max_size`,
+`WindowHandle::set_min_size` / `set_max_size`) are **CSS px**: the size the
+app's layout needs, so they follow the zoom (at zoom 0.9 a 1180 x 1060 minimum
+is 1062 x 954 of the display's logical px). That is unlike `width`/`height` and
+`set_current_window_size`, which are the display's logical px whatever the zoom.
+
+- `src/size_limits.rs`: `SizeLimits::of(props)` reads them once (CSS px; a
+  value not finite or negative drops that limit, `invalid_in` names it for the
+  warning; a content-sized window has none, `ContentSizing` having its own
+  maximum). Where min and max disagree on an axis the minimum wins, as in CSS.
+  `zoomed(zoom)` turns them into the display's logical px, the minimum rounded
+  up and the maximum down (winit's Wayland backend keeps whole logical px, and
+  the window must fit what rinch clamps to). `apply_to_attributes` /
+  `apply_to_window` are the winit half. `SizeLimit::store` writes a run-time
+  change into the props.
+- **The window manager** gets them through winit: the attributes in
+  `main_window_attributes` (every main and `open_window` window, at creation
+  and at each re-creation by a show), and `set_min_surface_size` /
+  `set_max_surface_size` when a limit changes or the zoom does
+  (`shell/rinch_runtime/size_limits.rs`: `set_window_size_limit`,
+  `enforce_size_limits`, called from `apply_zoom`). winit keeps them logical,
+  so a display-scale change needs nothing. A borderless toplevel's resize
+  edges call `drag_resize_window`, the compositor's interactive resize, which
+  holds them. On Wayland they are `xdg_toplevel.set_min_size` hints (winit adds
+  the CSD borders).
+- **rinch holds them itself** wherever it sizes the window, since a window
+  manager need not apply its own hints to a client's request:
+  `main_window_attributes` clamps the size it creates with (the props' size,
+  or the size saved at a hide: a window whose limits or zoom changed while
+  hidden comes back inside them); `hidden_size` clamps the size a hidden
+  window is prepared at, in CSS px; `ShellWindow::ask_window_size`
+  (`set_current_window_size`, live, layer or hidden) clamps the request; a
+  limit set while the window is open asks for the nearest size inside it
+  when the window is outside (`apply_size_limits`; not while maximized or
+  fullscreen, and to half a pixel, a fractional scale's rounding).
+- **A layer surface's resize gesture** (`shell/layer_gesture.rs`, moved out
+  of `layer_shell.rs` for #3296) is rinch's own resize path: the compositor
+  has none for a layer surface. `Gesture::within(limits)` (the zoomed limits,
+  given at `start_layer_gesture`) bounds the size each pointer move gives,
+  never below `MIN_SIZE`, the edge opposite the dragged one staying put.
+  The limits are read when the gesture starts; a change during the drag
+  applies to the next one. A layer surface anchored to both edges of an axis
+  is sized by the compositor on that axis: a limit on it asks for a size
+  (`stage_layer_size`) only when the surface is outside it, which fixes that
+  axis, so such a surface should not be given limits.
+- **A window that is not resizable** is never given the limits by the window
+  manager (winit's min = max hold stays). rinch still asks for a size inside
+  them; on Wayland the compositor may keep it at winit's held size, as for
+  any `set_current_window_size` on such a window.
+- `apply_zoom` re-sends the limits only for a window that has some; a limit
+  cleared by a setter is sent as `None` there.
+- `rinch::testing`'s `TestApp` (and its child windows) records
+  `WindowRequest::SetMinSize` / `SetMaxSize`, stores them in the props and
+  clamps `SetSize` and a window outside a new limit the same way (no zoom
+  there).
+- Not applied on the web (the browser owns the window; the builder methods
+  are accepted and do nothing) or on Android (`windows_stub`).
+
+Pins: `size_limits::tests` (clamping, min over max, zoom rounding, invalid
+values, attributes), `shell::layer_gesture::tests` (the gesture at the
+limits), `shell/rinch_runtime/size_limits_tests.rs` (attributes at zoom 0.9,
+a hidden window's show and prepare size, `ask_window_size`, a live window's
+limits and resize through a zoom change, a layer surface's resize gesture,
+with the shared `fake_os_window::FakeOsWindow`), `app_builder::tests`
+(`min_and_max_size_reach_the_props_in_either_order`) and
+`tests/it/test_app_window_size_limits_3296.rs` (the public API in `TestApp`).
 
 ### BorderlessWindow Component
 
@@ -433,7 +540,7 @@ boxes, scaled by any transform on the window or above it, and are read only to
 re-run the effect. No shell builds the inline layout on `rinch-web`, so this is
 a desktop path; a web one could not reuse
 `get_layout_bounds`, which is `getBoundingClientRect`-based (painted) on that
-backend. Pins: `app/inline_menu_spacer_529_tests.rs`.
+backend. Pins: `app/tests/inline_menu_spacer_529_tests.rs`.
 
 ### Window Control Functions
 
@@ -467,7 +574,10 @@ set_current_window_size(700.0, 200.0);
 These functions are available in the prelude and work from onclick handlers.
 
 **Focus** (#2310, #2817). `focus_current_window()` and `WindowHandle::focus()` send
-`RinchNativeEvent::FocusWindow(None)`; `activate_current_window_with_token(t)`
+`RinchNativeEvent::FocusWindow(None)` (`FocusWindow(Some(t))` inside a tray or
+notification callback whose click brought a token, and `show_current_window` /
+`WindowHandle::show` then send that too instead of `ShowWindow`, so a covered
+window is raised: `input_token.rs`, #3115, `platform.md` "System Tray"); `activate_current_window_with_token(t)`
 and `WindowHandle::activate_with_token(t)` send `FocusWindow(Some(t))`. Handled in
 `shell/rinch_runtime/native_events.rs`: a window with no OS window (hidden)
 gets the app's `ShowWindow`, as `show_current_window` does; a shown one is
@@ -502,7 +612,10 @@ shows a hidden window and focuses any window but a non-activating one. Live,
 on sway and KWin: `tests/it/activation_token_2501/raise_2817.rs` (below, "Activation
 Tokens").
 
-**Hide / show keeps the geometry** (#1546, `shell/window_geometry.rs`).
+**Hide / show keeps the geometry** (#1546, `shell/window_geometry.rs`, with
+`window_geometry/placement.rs` for reachability and placement,
+`maximize.rs` for the maximize wait and `published.rs` for the published
+geometry; tests in `window_geometry/tests/`).
 `hide_window` still destroys the OS window (Wayland has no invisible toplevel;
 macOS `set_visible(true)` is `makeKeyAndOrderFront`, which would activate a
 non-activating panel). The normal (restore) geometry — outer position and
@@ -784,7 +897,8 @@ hidden, which also checks the document's scale).
 
 ### Window facts on every target (`rinch::window`, #1770)
 
-`crates/rinch/src/window.rs`. `scale_factor`, `window_size`,
+`crates/rinch/src/window.rs`, with `window/open_url.rs`, `window/presentation.rs`
+(vsync), and the per-target halves `window/native.rs` and `window/web.rs`. `scale_factor`, `window_size`,
 `window_physical_size` and `window_focused` read thread-local signals made
 `unowned` on first use.
 
@@ -928,7 +1042,7 @@ document (#2789), from its mount to its close:
   (`create_window`'s `Resized` publishes it): a window mounted before its
   OS window has no surface to report.
 
-Pins: `app/window_facts_1770_tests.rs`
+Pins: `app/tests/window_facts_1770_tests.rs`
 (`an_effect_made_in_a_windows_mount_reads_and_follows_its_own_facts`),
 `open_windows_tests.rs` (`two_windows_readers_each_follow_their_own_window`,
 `a_closing_windows_cleanup_reads_its_own_facts`,
@@ -976,7 +1090,7 @@ included: `C:\…` would be run by `ShellExecuteW`) and
 reaps it on a thread; Windows `ShellExecuteW` (`Win32_UI_Shell`); web
 `window.open(url, "_blank")` then `opener = null` (`noopener` would make it
 answer null and hide a block). Pins: `window::tests`,
-`app/window_facts_1770_tests.rs`, `rinch-web/tests/it/document/window_facts_1770.rs`
+`app/tests/window_facts_1770_tests.rs`, `rinch-web/tests/it/document/window_facts_1770.rs`
 (Chrome 155, Firefox). The browser's `resize` and resolution listeners have
 no fixture (a test cannot resize the page or change its scale).
 
@@ -1006,8 +1120,10 @@ it everywhere a winit scale becomes a document's:
   (`follow_content_size`), the Wayland input region (`set_input_region`; X11
   gets the zoomed scale and makes device px), a layer surface's move or
   resize gesture (the pointer, and the surface's size from
-  `os_scale_factor`), and a content-sized window's creation size
-  (`with_content_size`, its first buffer at the content's size).
+  `os_scale_factor`), a content-sized window's creation size
+  (`with_content_size`, its first buffer at the content's size), and a
+  window's size limits (`SizeLimits::zoomed`, applied again by `apply_zoom`,
+  #3296).
 - Display logical px read as CSS px are divided by it: a content-sized
   window's largest size (`ShellWindow::content_max`, so a zoomed window asks
   for no more of the output), a hidden window's saved or requested size
@@ -1246,8 +1362,10 @@ wl_output named …".
 
 ### Pointer lock and raw motion (#2092)
 
-State and API: `crates/rinch/src/pointer_lock.rs` (private module, re-exported
-through `rinch::window`), per thread. `HELD` is the lock asked for or held (its
+State and API: `crates/rinch/src/pointer_lock/` (private module, re-exported
+through `rinch::window`), per thread: the lock state in `mod.rs`, motion
+delivery and `on_pointer_motion` in `motion.rs`, the tests' `FakeHost` in
+`test_host.rs`. `HELD` is the lock asked for or held (its
 `PointerLockTarget` — `Window` or `Element(NodeHandle)` —, the
 `RenderSurface` id that asked, if one did, and the asking app's `doc`: the
 element's `doc_key`, else `current_dispatching_doc`, `None` from outside any
@@ -1344,7 +1462,7 @@ reads as connected there.
 Pins: `pointer_lock::tests` (incl. an unowned subscription dropped, a grant
 with no request), `shell::pointer_lock::tests` (lock vs confine, unfocused
 refused, cursor), `shell::rinch_runtime::actions::pointer_lock_2092_tests` (device motion summed
-and gated, hide), `app/pointer_lock_2092_tests.rs` (motion to the surface and
+and gated, hide), `app/tests/pointer_lock_2092_tests.rs` (motion to the surface and
 the handlers, focus loss, Escape consumed ahead of the dismiss stack and an app
 key listener, its repeats, another app's blur and Escape, a surface's and an
 element's unmount, confine reported), the runtime's held move restored,
@@ -1370,7 +1488,7 @@ does not offer.
   `ActivationTokenError::NotFromInput`. The release counts, as a browser
   grants user activation on `pointerup`: rinch fires an `onclick` on the
   release for an element with a pending drag whose threshold was never
-  crossed (`event_dispatch.rs`'s `MouseUp` arm), and `onmouseup` is a
+  crossed (`on_mouse_up` in `pointer_release.rs`), and `onmouseup` is a
   deliberate act. The fork takes the seat and serial of the window's latest
   input itself (see "winit Fork"): during a key's dispatch the key press,
   during a button's the button's press, since the fork notes a press and not
@@ -1618,7 +1736,7 @@ winit cannot make at creation is created hidden, adjusted, and then shown:
   scrollbars outside its content's boxes; text with a transparent colour is
   counted (lines, not pixels).
 
-Tests: `app/input_region_tests.rs` (painted/marked/nested/transformed/
+Tests: `app/tests/input_region_tests.rs` (painted/marked/nested/transformed/
 scrolled/hidden/rounded/recompute/press filter) and the live
 `tests/it/input_region_2741/` on headless sway with a virtual pointer (a gap click
 reaches the window below with `Painted` and not with `All`; the region goes in
@@ -2452,7 +2570,7 @@ switch at once.
     anchor's bounds in the anchor's window) and the menus are `close_soon`ed,
     so they close at the end of the handler, after the press is delivered
     (and after the press's `onclick`, which rinch runs on the press).
-  - `focus.rs::key_owner` answers `AllKeys` while any menu is open, which
+  - `focus_queries.rs::key_owner` answers `AllKeys` while any menu is open, which
     holds the menu chords.
 - **Placement**: `Moved` and `SurfaceResized` on a popup update its
   `PopupPlaced` (`popup_placed`, `popup::placed_from`: only the side's axis is
@@ -2555,11 +2673,11 @@ table are in the stage 2 PR; what they showed:
 ### winit Fork
 
 **winit 0.31.0-beta.4 from `joeleaver/winit-fork`, branch
-`rinch-patch-beta4`, pinned by rev** (`debcf476b05eb00181f8dc23219fdf7d3c96ed53`,
+`rinch-patch-beta4`, pinned by rev** (`f18ecc97926cd1b9280391b4dd74b8bca08cceb8`,
 #1962, moved for #2114, #2413, #2414, #2501, #2552, #2656, #2659/#2658,
 #2652, #2489, #2552's content sizing, #2741's input regions and #2826's
-one-commit layer turn, #2817's activation of an existing window, and #2850's split surrogate
-pairs on Windows). It is a workspace dependency, not a `[patch.crates-io]` entry, so an
+one-commit layer turn, #2817's activation of an existing window, #2850's split surrogate
+pairs on Windows, and #3328's Occluded events). It is a workspace dependency, not a `[patch.crates-io]` entry, so an
 app on rinch copies no patch lines (and should delete any old winit, dpi or
 wgpu ones). rinch does not re-export winit, and no rinch API takes a winit
 type; an app that drives winit itself (`examples/game-embed`, beside the embed
@@ -2597,7 +2715,19 @@ commit on `70dcdc7c`: `43f05ac8`; joeleaver/winit-fork#12) is on the branch.
 An existing window's activation with a token (#2817, branch `rinch-2817`, one
 commit on `43f05ac8`: `19bfe4da`; joeleaver/winit-fork#13) is on the branch.
 The split surrogate pairs (#2850, branch `fix-2850-surrogates`, one commit on
-`19bfe4da`: `debcf476`; joeleaver/winit-fork#14) are the pin:
+`19bfe4da`: `debcf476`; joeleaver/winit-fork#14) are on the branch, merged as
+`d3f881d9`. Occluded for a window that cannot be seen (#3328, branch
+`rinch-3328-occluded`, one commit on `d3f881d9`: `f18ecc97`;
+joeleaver/winit-fork#16) is the pin:
+
+- **Occluded on Wayland, X11 and Windows (#3328, fork PR 16).** Upstream
+  sends `WindowEvent::Occluded` only for X11 `VisibilityNotify`, macOS, iOS
+  and web. winit-wayland sends it when a configure changes the
+  `xdg_toplevel` `suspended` state (popups and layer surfaces never are);
+  winit-x11 on `UnmapNotify`/`MapNotify` of its own windows (iconified or
+  on another workspace); winit-win32 when `WM_SIZE` enters or leaves
+  `SIZE_MINIMIZED`. rinch stops ticking animations in such a window
+  (`docs/internals/reactive-rendering.md`, "Hidden windows and the rate cap").
 
 - **A surrogate pair split across two presses (#2850, fork PR 14).**
   `SendInput` with `KEYEVENTF_UNICODE` sends a character outside the BMP as
@@ -2887,7 +3017,8 @@ with the data transfer API).
 ### wgpu Fork
 
 **Removed in #1955** (wgpu 27 → 30, Vello 0.7 → 0.11). rinch builds against
-crates.io wgpu 30, and (since #1962) `Cargo.toml` has no `[patch.crates-io]` at all.
+crates.io wgpu 30, and (since #1962) `Cargo.toml` has no `[patch.crates-io]` for wgpu or winit (its one
+entry, since the Stylo fork, is `selectors`: `dependencies.md` "Stylo Fork").
 
 The fork (`joeleaver/wgpu-fork`, branch `rinch-patch`, one commit `54b7ce08`
 touching `wgpu-core/src/instance.rs`) forced the `STORAGE` flags for
@@ -2919,15 +3050,34 @@ types from `rinch::wgpu`, which is now wgpu 30, and Vello types from
 
 **Carried since #1955** (Vello 0.11). The workspace depends on `vello` from
 https://github.com/joeleaver/vello-fork, pinned by rev
-(`433e3e6e5a325e05bebcfe0e4b12cda07216b205`, the head of joeleaver/vello-fork#16,
-the atlas keeping no image, on top of the merge of #15's glyph sources (#3148) into
+(`865e6072d888b0e30deb2afc0ae550d311cf312a`, the merge of joeleaver/vello-fork#29,
+hard stops in gradients drawn where they are (#3613), over `d5a3fd6d`, #28,
+sweeps with coinciding angles drawn as Skia draws them (#3593), blurred rects
+at pixel centres (#3594) and the COLR Porter-Duff composites held to Chrome
+(#3600), over `4f123b4f`, the merge of #27,
+gradients sampled at pixel centres (#3564) and COLR held to Chrome (#3592),
+into `rinch-patch` over `ed6a7222`, the merge of #26,
+COLR glyphs drawn to the spec (#3153), over `8a1bf11e`
+(#22, #24 and #25: the fork's CI, its LFS store and the `debug_layers`
+buffers, none of which changes what rinch builds), over `632339dd`, the merge of #23,
+the bump download going back to the pool once read (#3299),
+over `2696f671`, the merge of #20,
+learned bump sizes (#3300), over `e85698bd`, the merge of #19,
+the image atlas starting at 256, over `88a4d4be`, the merge of #18,
+one compute pass for consecutive dispatches (#2688), over
+`0484a19a`, the merge of #17,
+COLR glyphs skrifa cannot paint (#3155), over #16's head
+`433e3e6e`, the atlas keeping no image, on top of the merge of #15's glyph sources (#3148) into
 branch `rinch-patch` at `867255c7`, itself over `b800513d`: joeleaver/vello-fork#11's
 bilinear taps (#2528) merged with #13's bump reports and #14, over #10, #9 and #8):
 the vello `v0.11.0` tag plus the image atlas below, **Bump buffers**, the **Blend
 stack**, **Tinted alpha-mask images**, **Subpixel (LCD) mask images**, **Shaders
-from build-time naga IR** and **Bind groups reused** after it, and the public
-**glyph sources**: `vello::GlyphSources::get` (a glyph's COLR glyph, else the
-bitmap `glyph_for_size` picks for the run's font size, else its outline) and
+from build-time naga IR**, **Bind groups reused** and **One compute pass** after it, **COLR to
+the spec** below, and the public
+**glyph sources**: `vello::GlyphSources::get` (a glyph's COLR glyph, if
+skrifa paints its graph without an error, else the bitmap `glyph_for_size`
+picks for the run's font size, else its outline; before #17 a graph skrifa
+could not paint, a cycle or a bad offset, panicked on `paint().unwrap()`) and
 `vello::bitmap_image` (a bitmap's decoded pixels, `None` where `draw` skips
 it), which `DrawGlyphs::draw` calls and `rinch_dom::ink` asks (see
 `platform.md`, "Which characters draw no ink"). The
@@ -2974,6 +3124,15 @@ dirty. Three parts of that broke rinch, and none has a cheap rinch-side fix:
    (the current scene's at once, any other when next drawn); and the resolver
    drops its pending images after each resolve and its uploads when the
    renderer has recorded them (`Resolver::release_uploads`).
+4. **The atlas started at 1024x1024** (joeleaver/vello-fork#19), 4 MiB of
+   Rgba8 VRAM from the first frame, which an app with few glyphs never
+   fills (the mem-probe `monitor` scene uses 63 KiB of it). The patch starts
+   it at 256x256 (`DEFAULT_ATLAS_SIZE`, 256 KiB). A scene that needs more
+   grows it by doubling inside the same resolve, as before
+   (`resolve_pending_images` restarts its pass), so a larger need costs a
+   re-upload per doubling, never a frame. With rinch's 4 MiB allocator
+   blocks (`DEVICE_MEMORY_BLOCK`), the monitor scene's settled VRAM went
+   from 75.3–75.5 to 69.6–69.9 MiB (`memory-gpu.md`).
 
 **Why 0 is safe.** A render's atlas writes are `Queue::write_texture` for CPU
 images and `copy_texture_to_texture` for override textures, recorded in that
@@ -2992,7 +3151,7 @@ it created a new atlas texture every render.)
 
 Pins: `compositor::gpu_alpha_tests::gpu_alpha_vello_image_survives_a_solid_only_render`
 (1), `gpu_alpha_vello_repaints_keep_every_large_image` and
-`render_surface::compositor_routing_tests::gpu_render_callback_atlas_share_holds_for_idle_surfaces`
+`render_surface::gpu_atlas_tests::gpu_render_callback_atlas_share_holds_for_idle_surfaces`
 (2); each fails with stock `vello_encoding`.
 `render_surface::frame_release_tests::gpu_an_unmounted_surface_frame_is_held_by_its_handle_alone`
 and `gpu_vello_keeps_no_image_it_drew` (3), on a real device with the renderer
@@ -3042,10 +3201,10 @@ about it.
    floating-panels-demo) and a deliberately curve-heavy scene at 1280x720,
    1080p and 4K on a Radeon 890M; its table is in joeleaver/vello-fork#8, and
    `vello_encoding`'s `config::initial` tests pin each rule against recorded
-   counts. Pimble and other GPUs were not in it. A renderer keeps the largest
-   sizes any frame was given or needed (a high-water mark; it never shrinks),
-   so a window's partial frames, slices and full frames share one size per
-   buffer. `use_cpu` and WebAssembly, which read no counters back and so would
+   counts. Pimble and other GPUs were not in it. Since #3300 these rules are
+   the first size, and the ceiling unless a frame needed more. They are not
+   every frame's size (item 5).
+   `use_cpu` and WebAssembly, which read no counters back and so would
    never see an overflow, keep Vello's sizes raised to the target floors of
    joeleaver/vello-fork#3 and #4 (`BumpSizes::floors`: tiles 32 and ptcl 512
    words per target tile); rinch uses neither. With the readback, 512 ptcl
@@ -3086,6 +3245,10 @@ about it.
      With a shared device (`gpu_handle`) each window still has its own Vello
      renderer and readback queue; a poll from one maps the others' counters,
      which their own look then reads.
+     The buffer a frame's counters are copied into (`"download"`) goes back
+     to the renderer's pool once read, so later frames reuse it (#3299,
+     joeleaver/vello-fork#23). One dropped unread, pushed out of the queue or
+     failed to map, is freed.
    - `RinchOverlayRenderer::check_frames` sets `fed` to 0, which repaints the
      slices. `render` calls it, which is enough for a host rendering every
      frame; an event-driven host calls it itself (`game-engine.md`). Android's
@@ -3100,15 +3263,44 @@ about it.
    segments and segment counts to 8 per line asked for, so it does not then
    run out of those in turn.
 4. *No dead sizes in the pool.* The engine's pool keeps buffers for reuse by
-   size class and label. Since #2466, once one of the six bump buffers sized by
-   the high-water mark (tiles, segments, ptcl, lines, seg_counts, blend spill)
-   is created at a new size, the pool drops the smaller ones of that label,
-   which no frame asks for again. `bin_data` is not among them: its size also
-   counts the scene's binning info, so it moves both ways.
+   size class and label. Once one of the six bump buffers (tiles, segments,
+   ptcl, lines, seg_counts, blend spill) is created at a new size, the pool
+   drops its other sizes of that label (`BUMP_BUFFERS`), smaller or larger, so
+   a learned shrink (item 5) frees memory. Until #3300 it dropped only smaller
+   ones. `bin_data` is not among them: its size also counts the scene's
+   binning info, so it moves both ways.
+5. *Learned sizes (#3300, joeleaver/vello-fork#20).* Each renderer has a
+   `vello_encoding::BumpPolicy`:
+   - Each fitted frame's bump report gives its need per rule unit. The policy
+     keeps the high-water mark of each.
+   - After 120 fitted frames, a frame is given twice that need times its own
+     units, never less than the most any recorded calibration frame needed
+     per unit (`BumpSizes::most_recorded`). A scene no denser than those
+     recorded fits from its first frame, whatever the renderer drew before.
+   - Each field has a ceiling. It is the rule, unless a frame needed more
+     than its rule. Then it is the rule times the most any frame needed over
+     its rule, +25%. That part is never more than the most any frame needed,
+     +25%, so a sparse scene past a floor-sized rule cannot lift a dense
+     scene's size. A per-unit peak never carries a size past the ceiling.
+   - Every 120 frames, the sizes shrink to the most that window asked for,
+     where that is under ¾ of them.
+   - An overflow (item 3) puts the sizes back to at least the rules (and what
+     the failed stage asked for, +25%), so the redraw fits. If the rules, or
+     what an earlier overflow grew a buffer to, would have held the frame, the
+     warm-up doubles. A
+     scene that keeps jumping thus soon stays on the rules.
+   - Blend spill is not learned: its rule is the exact bound.
+   - A window's partial frames, slices and full frames share one size per
+     buffer.
 
-Pins: `app::gpu_bump_overflow_2071_tests` (overflow found, repaired, never
+   The cost: a scene denser than twice anything the renderer has seen and
+   than every recorded frame, but within its rules, loses one frame where the
+   fixed rules held it, and is redrawn at once.
+   The system-monitor scene settles 10 MiB of VRAM lower (`memory-gpu.md`).
+
+Pins: `app::tests::gpu_bump_overflow_2071_tests` (overflow found, repaired, never
 forgotten; eight full-window layers at 4K draw first time) and
-`app::gpu_bump_sizes_2466_tests` (a 1280x40 window holds under 4 MiB of Vello
+`app::tests::gpu_bump_sizes_2466_tests` (a 1280x40 window holds under 4 MiB of Vello
 buffers; the eight-layer page, the calibration's curve scene and a page of
 cards draw first time on a new renderer at 1080p and 4K; four full-target
 layers nested at 4K fit the blend floor, five are lost once and then draw).
@@ -3136,7 +3328,11 @@ buffer's smallest first size over need (the margin the rule leaves, under 1
 where a first frame runs out), lines and segments per path tag, tiles and ptcl
 words per target tile, and the deepest nesting. Run it in an isolated session:
 `scripts/isolated-session.sh cargo run --release -p bump-calibration`
-(`-- --size WxH --scene curves|ui-zoo`, each repeatable). On the Radeon 890M it
+(`-- --size WxH --scene curves|ui-zoo`, each repeatable). With `--shared`,
+each size has one renderer for all the scenes, in the order given, and a scene
+may be given more than once. A later scene then meets the sizes the renderer
+learned from the earlier ones. The `given/need` column is the smallest size a
+frame was given over its need: under 1 where it ran out. On the Radeon 890M it
 gives #2466's figures for these scenes exactly (curves at 4K: 27.58 tiles and
 64.5 ptcl words a target tile; ui-zoo at 720p: 5.90 and 81.0). The calibration's
 other examples (markdown-editor, node-graph-demo, tree-demo, todo-app,
@@ -3243,7 +3439,7 @@ A lost device is not reported by any of this. wgpu's `Device::poll` panics on
 one rather than returning an error (`handle_error_fatal`; a `DeviceError::Lost`
 is no `PollError`), and the check polls, as the desktop's present always has.
 
-Pins: `app::gpu_bump_overflow_2071_tests` (full frame, frames in flight, partial
+Pins: `app::tests::gpu_bump_overflow_2071_tests` (full frame, frames in flight, partial
 frame, a frame pushed out of the queue, 8 layers at 4K drawing first time) and
 `gpu_split_runtime_an_overflowed_slice_is_painted_again`, all without a blocking
 poll before the decision; `shell::desktop` and `a_lost_vello_frame_makes_the_next_frame_full`
@@ -3260,6 +3456,156 @@ healed by the looks alone, and a hidden prepared one through
 shown window's `request_redraw` needs an OS window, which no test has: to see
 it, run a page of 400 layers in a nested compositor with `RINCH_PERF=1` and see
 the frames repeat with no input.
+
+**One compute pass (#2688, joeleaver/vello-fork#18).** Stock Vello began a
+compute pass for each dispatch, about 15 a frame. wgpu-core records every
+compute pass into two Vulkan command buffers (the pass and its barriers), and
+RADV keeps a command stream for every command buffer an encoder records, so
+each encoder in flight held about 30 of them. The fork's `run_recording`
+keeps one pass open across consecutive dispatches (`Encoding` in
+`wgpu_engine.rs`) and ends it only where the encoder itself is needed: a
+clear, a buffer or texture copy, the debug layers' render pass. A frame is now 3
+passes. In the `mem-probe` `monitor` scene the command-stream objects went
+from 405 (21.8 MiB) to 111 (6.7 MiB) and settled VRAM from 89 to 75–76 MiB
+(`memory-gpu.md`). wgpu still puts barriers between the dispatches of one
+pass, so the order of their reads and writes is unchanged. Pin: the fork's
+`consecutive_dispatches_share_a_compute_pass` (ignored, needs an adapter).
+
+**COLR to the spec (#3153, joeleaver/vello-fork#26).** The fork's
+`DrawColorGlyphs` (`scene/colr.rs`; the PR moved it and `DrawGlyphs` out of
+`scene.rs`) departed from the OpenType COLR spec in three ways. The software
+painter followed the spec (#3151), so one emoji could look different on the
+two renderers:
+
+1. **Blend modes.** Every W3C blend of a `PaintComposite` (`multiply`,
+   `screen`, the HSL modes and the rest) fell through to source-over. They
+   now map one for one to Vello's `Mix` modes, composited source-over
+   (`blend_mode`). The Porter-Duff modes were already its `Compose` modes.
+2. **Sweep gradients.** COLR measures a sweep's angles counter-clockwise in
+   the font's y-up space. skrifa hands them over clockwise, and Vello's sweep
+   turns from +x towards +y of the space it is given, so a sweep came out
+   mirrored. The gradient is now defined in font units mirrored in y, under a
+   `FLIP_Y` brush transform. glifo uses the same bridge.
+3. **A bare `fill` under a clip box.** skrifa sends a solid or gradient
+   inside a composite under a clip glyph as `fill` of the whole clip. The fork
+   filled the clip box's font-unit rectangle with no transform, so away from
+   the origin the fill missed the glyph and drew nothing. The fill area is now
+   kept in device space: the outermost clip box under its transform, or ±100,000
+   font units under the glyph's transform when the glyph has none. It also
+   bounds the blend layers.
+
+Pins: the fork's `vello_research_tests/tests/colr_composite_sweep.rs` and
+`colr_spec_coverage.rs` (#3592) check pixels on the GPU and through the CPU
+shaders against Chrome: sweeps through a bare fill, under a brush transform,
+from a start angle, repeated and reflected; all 15 blend modes; and clip
+boxes inside their clip glyph, nested (one crossing the other), absent, far
+from the origin and on a glyph drawn rotated and scaled. They use
+`assets/rinch_colr_test`, a byte-for-byte copy of `RinchColrTest.ttf`
+(`make_colr_font.py` lists its glyphs; regenerate it here and copy it
+there). rinch's `tests/it/gpu_colr_glyphs_3153.rs` (release tier, lavapipe)
+checks the GPU painter against the software painter on every one of those
+glyphs, to one tolerance, and against Chrome. What still differs on purpose:
+the software painter scales the whole glyph by the text colour's alpha, and
+Vello does not apply it to palette layers (`paint-and-damage.md`, "Colour
+glyphs on the software painter"). Known difference: a graph nested about 60
+layers deep overflows Vello's blend-stack spill buffer, which never grows past 2^20
+words, so the frame is not drawn (three composites deep is enough at 1080p
+for a glyph with no clip box; `ink/colr.rs` vouches for two).
+
+**Gradients at pixel centres (#3564, joeleaver/vello-fork#27).** Vello's
+fine shader (`fine.wgsl`) evaluated linear, radial and sweep gradients at
+each pixel's top-left corner, half a pixel from where CSS, Chrome and
+tiny-skia evaluate them; its image arm had moved to the centre in Vello 0.9.
+rinch made up for it by moving each gradient brush half a device pixel
+up-left (`vello_painter::centre_sampling`, #1798), but only for its own
+`fill`s: a COLR glyph's gradients (drawn by the fork's `DrawColorGlyphs`)
+stayed half a pixel off, 5-6 levels on steep ramps. The fork now samples
+gradients at `xy + 0.5`, and `VelloPainter::fill` draws a gradient with the
+shape's transform alone. `centre_sampling` remains for the split-layer
+compositor's own shader, which still looks at the corner. The fork's
+`gradient_pixel_centres.rs` holds every pixel of a linear, radial and sweep
+gradient to its centre's colour; rinch's `gpu_gradient_mask_1798`,
+`gpu_conic_gradient_2719` and `gpu_backdrop_2719` fail if the shift and the
+fix are both applied. `CMD_BLUR_RECT` moved to the centre too
+(joeleaver/vello-fork#28, #3594), held by the fork's
+`blurred_rect_pixel_centres.rs` (a blurred rect centred on a pixel corner
+mirrors itself across it). rinch does not draw through it: its box shadows
+are its own.
+
+**Coinciding sweep angles (#3593, joeleaver/vello-fork#28).** Vello encoded a
+sweep whose start and end angles are under 1/2^15 turn apart as transparent,
+so a COLR glyph with one (skrifa passes it on for `pad` only) drew nothing
+where Chrome and the software painter draw a hard stop. The fork's
+`vello_encoding::degenerate_sweep` now encodes it as Skia's `MakeSweep`
+does: under `pad` with the end angle past 0, the stops (0, first),
+(1, first), (1, last) over 0 to the end angle; under `pad` otherwise, the
+last colour; under `repeat` or `reflect`, the colour line's average colour.
+The hard stop at 1 needed the ramp's last sample to be the last stop's
+colour (`make_ramp` gave the first stop at 1, so a padded gradient ending in
+a hard stop never drew its last colour). `ink/colr.rs` dropped its minimum
+sweep span with it: such a glyph is vouched for and inked. Pins: the fork's
+`degenerate_sweep.rs` and `colr_spec_coverage.rs` (`sweep_flat`, U+E12F,
+against Chrome), and `sweep_flat` in rinch's `gpu_colr_glyphs_3153`.
+
+**Hard stops where they are (#3613, joeleaver/vello-fork#29).** The fine
+shader read a gradient's colour from the ramp sample nearest the pixel's place
+on the colour line, `round(t * 511)`, so a hard stop changed colour halfway
+between two samples. That is up to half a sample (1/1022 of the line) from
+where it is. A hard stop at 1 took the last colour 0.1% early: at 89.91° for
+a 90° sweep. On a 1024px `linear-gradient(to right, red 0%, red 100%, blue
+100%)` the last pixel was blue where Chrome draws it red.
+
+- **The fix.** Each ramp row is now 1024 texels: the 512 samples, then one
+  hard-stop texel per sample. `make_ramp` marks a hard stop (stops sharing an
+  offset) in the sample whose reach holds it: RGB says where, as a 24-bit
+  fraction, and alpha says which side the sample's colour is on.
+- **The shader.** Its `ramp_texel` serves all three gradient arms. A pixel on
+  the other side of the mark reads the neighbouring sample on that side.
+- **The flag.** Bit 2 of the draw's index word says whether a ramp has a
+  mark, so a ramp without one still costs one texture load.
+- **The colour at a stop.** A sample's colour at a hard stop's own offset is
+  the colour after it, as Skia's is.
+- **The limit.** A mark is skipped if another hard stop lies between it and
+  that neighbour (review of #29: two marks either side of a half sample drew
+  red, blue, red, blue). So a band narrower than a sample between two hard
+  stops can be drawn narrower than it is, or dropped, but never out of order.
+- **Pins.** The fork's `gradient_hard_stops.rs` (linear, radial and sweep, and
+  close hard stops) and `ramp_cache`'s unit tests. In rinch,
+  `gpu_gradient_hard_stops_3613` holds three 1024px boxes (a linear gradient
+  ending on a hard stop, one with a hard stop at 30%, and a conic with one at
+  25%) to Chrome 159's pixels on both painters, exactly.
+  `gpu_gradient_extend_3625` (#3625) holds the rest of the shader's paths to
+  Chrome 159: hard stops under `repeat` (CSS repeating linear and radial
+  gradients, both painters) and `reflect` (linear and concentric radial Vello
+  scenes), and in two-point radials, one ending on a point (`RAD_GRAD_SWAPPED`,
+  read as `1 - t`), one between two circles, and one from a focal point. Each
+  is a 2048x128 strip, red and blue between four hard stops, compared exactly
+  except within 0.02px of a stop, where Chrome's own two-point radials stray
+  by up to 0.0117px. Each strip has at least 150 pixels (and 150 in a
+  repeated or mirrored period) that the nearest sample draws the other
+  colour, and with `ramp_texel`'s marks turned off every GPU case failed.
+  Chrome's page is `gpu_gradient_extend_3625.html` beside the test.
+  `gpu_gradient_focal_outside_3748` (#3748) holds, the same way, the radials
+  whose focal point is outside the end circle (the shader's `radius < 1.0`
+  branch, `less_scale` both ways, and the unpainted rest outside the cone,
+  white) or on it (`RAD_GRAD_KIND_FOCAL_ON_CIRCLE`, a half-plane), also
+  skipping 0.02px about the cone's edge. Chrome is exact on those strips
+  (one pixel 0.00001px from a stop), but strays by up to 0.37px with the
+  focal-outside axis tilted and by 1.1px from the circle of radius 400 about
+  (600, 64) to the one of radius 100 about (1400, 64), so the strips keep a
+  level axis where it is exact; check Chrome again before changing one.
+  With the marks off all four failed, and with `is_valid`'s `t >= 0.0` or
+  `less_scale`'s sign broken the strips those reach failed. The modules run
+  in `test-gpu (lavapipe)`; until #3625 neither of the first two did, and
+  `the_release_tier_runs_every_gpu_module` (`tests/it/main.rs`) now fails on
+  a `gpu_*` module `release.yml` does not name.
+
+**Porter-Duff composites held to Chrome (#3600).** `ink/colr.rs` vouches for
+`src`, `dest`, `src_atop`, `dest_atop`, `plus`, `dest_over` and `clear`
+(#3565). The fixture face has a glyph for each (U+E131 to U+E137): a blue
+source at alpha 0.6 over a partly overlapping red backdrop at alpha 0.8,
+which the fork's `colr_spec_coverage.rs` holds to Chrome and
+`gpu_colr_glyphs_3153` holds to the software painter and to Chrome.
 
 **Downstream apps copy nothing for Vello**, and delete the five wgpu-fork
 patch lines they used to copy. On a Vello bump, rebase the commits onto the new
@@ -3312,8 +3658,8 @@ before it. So a placement written
 from a measurement (a dropdown kept inside the viewport, the #529 spacer) is
 never painted at its old geometry. The cost is a layout per pass, only in a
 frame where a subscriber wrote. Pins:
-`rinch/src/app/dropdown_viewport_1764_tests.rs`,
-`app/inline_menu_spacer_529_tests.rs`.
+`rinch/src/app/tests/dropdown_viewport_1764_tests.rs`,
+`app/tests/inline_menu_spacer_529_tests.rs`.
 
 The registry is a `BTreeMap` keyed by `(doc_key, node_id)` (one document is
 a range); the web state and both refreshes look rects up in hash maps, so no
@@ -3323,4 +3669,4 @@ for app lifetime): a repeated call from one owner returns the same signal and
 registers nothing; another owner gets its own, because the signal belongs to
 the scope that made it and is freed with it. `registered_bounds_nodes` lists
 each node once. Pins: `rinch-core` `reactive::bounds::dedupe_tests_1781`,
-`rinch` `app::layout_notification_tests::repeated_bounds_signal_calls_share_one_signal`.
+`rinch` `app::tests::layout_notification_tests::repeated_bounds_signal_calls_share_one_signal`.

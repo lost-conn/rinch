@@ -57,6 +57,8 @@ use {super::screenshot, base64::Engine, rinch_debug::DebugResult};
 use super::desktop;
 use super::{devtools_css, devtools_panel, devtools_store, layer_shell, os_file_drag, renderer};
 
+#[cfg(feature = "a11y")]
+mod a11y_events;
 mod actions;
 mod activation;
 mod app_handler;
@@ -69,10 +71,15 @@ pub(crate) use content_window::content_max_of;
 #[cfg(feature = "testing")]
 pub(crate) use open_windows::ChildWindow;
 mod debug;
+#[cfg(freedesktop)]
+mod desktop_entry;
 #[cfg(feature = "gpu-renderer")]
 mod device_loss;
 mod devtools;
 mod entry;
+#[cfg(feature = "file-dialogs")]
+mod file_dialogs;
+mod frame_requests;
 mod input_region;
 mod lifecycle;
 mod main_window;
@@ -81,12 +88,30 @@ mod open_windows;
 mod paint;
 mod popups;
 mod registered_fonts;
+mod release_watch;
+mod size_limits;
 mod wake;
 mod window_events;
+// The windows its setup failed for, forgotten when they close (#3686).
+#[cfg(any(target_os = "windows", test))]
+pub(super) mod touchpad_failures;
+#[cfg(test)]
+mod touchpad_failures_3686_tests;
+// A Windows precision touchpad through DirectManipulation (#3658).
+#[cfg(target_os = "windows")]
+mod windows_touchpad;
 mod winit_input;
 
+#[cfg(all(test, feature = "a11y"))]
+mod a11y_events_tests;
+#[cfg(all(test, feature = "a11y"))]
+mod a11y_numeric_tests;
+#[cfg(all(test, feature = "a11y"))]
+mod a11y_window_tests;
 #[cfg(test)]
 mod bundled_font_tests;
+#[cfg(test)]
+mod fake_os_window;
 #[cfg(test)]
 mod layer_drain_2829_tests;
 #[cfg(test)]
@@ -94,11 +119,17 @@ mod physical_size_tests;
 #[cfg(test)]
 mod registered_fonts_tests;
 #[cfg(test)]
+mod release_watch_381_tests;
+#[cfg(test)]
 mod text_only_key_2848_tests;
 #[cfg(test)]
 mod zoom_tests;
 
 pub(crate) use app_identity::*;
+#[cfg(all(freedesktop, feature = "global-hotkeys"))]
+pub(crate) use desktop_entry::ensure_desktop_entry;
+#[cfg(freedesktop)]
+pub(crate) use desktop_entry::{install_wayland_icon, retire_shadowing_stub};
 pub use entry::*;
 use main_window::*;
 pub(crate) use registered_fonts::queue_font;
@@ -282,6 +313,9 @@ struct ShellWindow {
     /// desktop build has it; a `gpu-renderer` build presents with it when `renderer` is
     /// `None` (software chosen, or the GPU could not start).
     soft_renderer: Option<super::softbuffer_renderer::SoftbufferRenderer>,
+    /// When the software renderer's next frame is due, a frame request
+    /// deferred to it, and occlusion (#3317): see [`super::soft_pacing`].
+    soft_pacing: super::soft_pacing::WindowPacing,
     /// While a hidden window stays prepared (#2633): the scale its last
     /// preparation painted at, and how many image load answers its document
     /// had taken then. A picture that lands later is painted into it again
@@ -317,6 +351,10 @@ struct ShellWindow {
     /// it. Per button, so a chord's release (right up while left is held)
     /// leaves the pointer down.
     pressed_pointers: PressedButtons,
+    /// Whether a mouse press the shell still believes held has been
+    /// released without the release reaching it (issue #381), by the OS's
+    /// account. See [`release_watch`].
+    release_watch: release_watch::ReleaseWatch,
     /// The cursor last applied to the window, so an unchanged
     /// `AppAction::SetCursor` — which hover emits on every pointer move — does
     /// not reach the windowing system. Reset when the window is dropped.
@@ -396,14 +434,11 @@ struct ShellWindow {
     /// issues a winit `request_ime_update` on an actual change
     /// ([`ImeState::change_to`](crate::app::ImeState::change_to)).
     ime_applied: crate::app::ImeState,
-    /// The per-platform AccessKit bridge (Linux AT-SPI; no-op elsewhere). Created
-    /// lazily on first window creation; pushes the editor's tree on change.
+    /// The window's accessibility bridge (`crate::a11y`), made with its first
+    /// OS window. It builds the window's tree only while an assistive
+    /// technology listens.
     #[cfg(feature = "a11y")]
-    a11y: Option<crate::editor::a11y::AccesskitBridge>,
-    /// The (doc, selection) last pushed to the AT, so the tree is re-derived only
-    /// when the focused editor actually changed.
-    #[cfg(feature = "a11y")]
-    a11y_last: Option<(rinch_editor_core::Node, rinch_editor_core::Selection)>,
+    a11y: Option<crate::a11y::WindowA11y>,
     /// A popup whose first frame is still to come: when the app asked for
     /// it and when each step of its opening ended (#2552): `[PERF] window N
     /// first frame`.
@@ -434,6 +469,7 @@ impl ShellWindow {
             prepared_with: super::renderer::Renderer::Auto,
             prepared: None,
             soft_renderer: None,
+            soft_pacing: Default::default(),
             title: title.to_string(),
             width,
             height,
@@ -443,6 +479,7 @@ impl ShellWindow {
             held_pointer_move: None,
             os_file_drag: Default::default(),
             pressed_pointers: PressedButtons::default(),
+            release_watch: Default::default(),
             applied_cursor: None,
             click_through: false,
             input_region: Default::default(),
@@ -468,8 +505,6 @@ impl ShellWindow {
             ime_applied: crate::app::ImeState::default(),
             #[cfg(feature = "a11y")]
             a11y: None,
-            #[cfg(feature = "a11y")]
-            a11y_last: None,
             popup_first_frame: None,
         }
     }

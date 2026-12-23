@@ -7,15 +7,25 @@
 
 use std::time::{Duration, Instant};
 
+use super::damage::Changes;
+use crate::app::pixels_log::PixelsLog;
+
 /// What presents a frame's pixels: a softbuffer surface
 /// ([`SoftSurface`](super::SoftSurface)), or a test's stand-in.
 pub(crate) trait PresentTarget {
     /// Present `pixels` (`width * height * 4` bytes, RGBA8, tightly packed),
-    /// resizing first if the target has another size.
-    fn present(&mut self, pixels: &[u8], width: u32, height: u32);
+    /// resizing first if the target has another size. `changes` says what
+    /// the frame changed, for a target that copies only that (#3312).
+    fn present(&mut self, pixels: &[u8], width: u32, height: u32, changes: Changes<'_>);
 
     /// Configure the target at `width` x `height` ahead of a present.
     fn resize(&mut self, width: u32, height: u32);
+
+    /// Ask for a frame callback for the commit the next [`Self::present`]
+    /// makes (#3317): on Wayland, winit then holds the window's next
+    /// `RedrawRequested` until the compositor shows the frame
+    /// ([`super::super::soft_pacing`]). Called right before every present.
+    fn request_frame_callback(&self) {}
 }
 
 /// The shrink rule: a target configured at most `1 / SHRINK_REMAKE_RATIO` of
@@ -50,9 +60,10 @@ pub(crate) const SHRINK_REMAKE_RATIO: u64 = 4;
 /// the old target is dropped first, so the two never hold buffers at once,
 /// and the new one presents in the same call, so the window is never left
 /// without one (on macOS dropping the surface takes its layer off the
-/// window). Every present copies the whole frame and damages the whole
-/// surface, so a new target loses no history: the frame after a trim or a
-/// remake is complete, whatever the painter repainted for it.
+/// window). A new target loses no history: its buffers are new (softbuffer's
+/// age 0), so its first presents copy the whole frame and damage the whole
+/// surface, whatever the painter repainted for it; only a buffer that holds
+/// an earlier frame is given just what changed since (#3312).
 ///
 /// Dropping a softbuffer surface on Wayland destroys both its `wl_buffer`s
 /// and their pools and unmaps them. The compositor keeps showing what it was
@@ -76,6 +87,9 @@ pub(crate) struct Presenter<T> {
     idle_period: Option<Duration>,
     /// When the target last presented.
     last_present: Option<Instant>,
+    /// How many presents the target has made: what tells the shell's frame
+    /// pacing that a redraw presented ([`Self::presents`], #3317).
+    presents: u64,
     /// The target was dropped by an idle trim, and none has been made since.
     trimmed: bool,
     /// An idle trim dropped the target, and [`Self::take_trimmed`] has not
@@ -103,6 +117,7 @@ impl<T: PresentTarget> Presenter<T> {
             size: (0, 0),
             idle_period: idle_period.filter(|_| retains),
             last_present: None,
+            presents: 0,
             trimmed: false,
             trim_unreported: false,
             untrimmed: false,
@@ -111,12 +126,14 @@ impl<T: PresentTarget> Presenter<T> {
 
     /// Present the painter's frame `generation`, unless the surface already
     /// shows it ([`ShownFrame`], #2698). Returns whether it presented.
+    /// `log`, when given, says what each recent frame changed ([`Changes`]).
     pub(crate) fn present_frame(
         &mut self,
         pixels: &[u8],
         width: u32,
         height: u32,
         generation: u64,
+        log: Option<&PixelsLog>,
         now: Instant,
     ) -> bool {
         // A size the surface does not have is always presented: the frame
@@ -127,13 +144,26 @@ impl<T: PresentTarget> Presenter<T> {
         if !self.shown.take(generation) {
             return false;
         }
-        self.present_pixels(pixels, width, height, now);
+        let changes = log.map_or(Changes::Unknown, |log| Changes::Frame { generation, log });
+        self.present_changes(pixels, width, height, changes, now);
         true
     }
 
     /// Present `pixels`, whatever the surface shows, making the target first
     /// if there is none.
     pub(crate) fn present_pixels(&mut self, pixels: &[u8], width: u32, height: u32, now: Instant) {
+        self.present_changes(pixels, width, height, Changes::Unknown, now);
+    }
+
+    /// [`Self::present_pixels`] of a frame that changed `changes`.
+    fn present_changes(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        changes: Changes<'_>,
+        now: Instant,
+    ) {
         if self.target.is_none() && std::mem::take(&mut self.trimmed) {
             self.untrimmed = true;
         }
@@ -144,9 +174,18 @@ impl<T: PresentTarget> Presenter<T> {
         }
         self.note_configured(width, height);
         let target = self.target.as_mut().expect("made above");
-        target.present(pixels, width, height);
+        // In the commit the present makes: a frame callback asked for after
+        // it would wait for the next one.
+        target.request_frame_callback();
+        target.present(pixels, width, height, changes);
         self.size = (width, height);
         self.last_present = Some(now);
+        self.presents += 1;
+    }
+
+    /// How many presents the target has made.
+    pub(crate) fn presents(&self) -> u64 {
+        self.presents
     }
 
     /// Configure the target at `width` x `height` ahead of a present. With
@@ -290,11 +329,12 @@ impl<T: PresentTarget> IdleTrimmed<T> {
         width: u32,
         height: u32,
         generation: u64,
+        log: Option<&PixelsLog>,
         now: Instant,
     ) -> bool {
         let presented = self
             .presenter
-            .present_frame(pixels, width, height, generation, now);
+            .present_frame(pixels, width, height, generation, log, now);
         if presented {
             self.arm(now);
         } else {
@@ -376,7 +416,6 @@ impl<T: PresentTarget> IdleTrimmed<T> {
         self.timer.map(|(_, at)| at)
     }
 
-    #[cfg(test)]
     pub(crate) fn presenter(&self) -> &Presenter<T> {
         &self.presenter
     }

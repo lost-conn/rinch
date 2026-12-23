@@ -66,7 +66,7 @@
 //! re-inserted branch does not animate in from a style the user never saw, and
 //! that it can still animate afterwards.
 //!
-//! `reclaim_displaced` (`for_loop.rs`) is the one of the five call sites with no
+//! `reclaim_displaced` (`for_loop/rows.rs`) is the one of the five call sites with no
 //! fixture here, and it is unreachable rather than untested: it runs only when
 //! `prepare_keys` has already let a duplicate key through, which is guarded by a
 //! `debug_assert!(clobbered.is_none())` one line above the call, so a debug test
@@ -546,7 +546,7 @@ fn a_rerendered_component_subtree_can_still_transition() {
 /// A transition self-limits — it has a declared duration and dies after it. A
 /// `@keyframes` animation does not, and the desktop shell decides whether to
 /// schedule another frame from whether `tree.animations.active_animations` holds a running
-/// (not paused, #763) animation (`rinch/src/app/event_dispatch.rs`), so a `Loader` left running on a removed
+/// (not paused, #763) animation (`rinch/src/app/about_to_wait.rs`), so a `Loader` left running on a removed
 /// node keeps an app rendering at full rate with nothing on screen to show for
 /// it.
 ///

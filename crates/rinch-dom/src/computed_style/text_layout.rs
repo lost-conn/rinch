@@ -20,9 +20,10 @@ impl ComputedStyle {
     ///
     /// # Arguments
     /// * `text` - The text content to lay out
-    /// * `scale` - DPI scale factor: multiplies every length it reads (the
-    ///   font size, an absolute line height, the letter and word spacing), so
-    ///   the layout is in device px
+    /// * `scale` - DPI scale factor: parley multiplies every length it reads
+    ///   by it (the font size, an absolute line height, the letter and word
+    ///   spacing), so the layout is in device px, and sets a face's optical
+    ///   size from the unscaled font size (#3380)
     /// * `font_cx` - Parley font context
     /// * `layout_cx` - Parley layout context
     /// * `max_width` - Optional maximum width for line breaking, device px
@@ -69,19 +70,49 @@ impl ComputedStyle {
         max_width: Option<f32>,
         base_direction: Option<parley::BaseDirection>,
     ) -> parley::layout::Layout<peniko::Brush> {
+        self.build_parley_layout_in_line(
+            text,
+            scale,
+            brush,
+            font_cx,
+            layout_cx,
+            max_width,
+            base_direction,
+            self.line_height,
+        )
+    }
+
+    /// [`Self::build_parley_layout_directed`] at `line_height` in place of
+    /// this style's own: a single-line text field whose `line-height` its
+    /// inner editor holds at `normal` (`form_control::field_line_height`,
+    /// #3779).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_parley_layout_in_line(
+        &self,
+        text: &str,
+        scale: f32,
+        brush: Option<peniko::Brush>,
+        font_cx: &mut parley::FontContext,
+        layout_cx: &mut parley::LayoutContext<peniko::Brush>,
+        max_width: Option<f32>,
+        base_direction: Option<parley::BaseDirection>,
+        line_height: super::values::LineHeightValue,
+    ) -> parley::layout::Layout<peniko::Brush> {
         use parley::style::{FontWeight as ParleyFontWeight, StyleProperty};
 
-        let scaled_font_size = self.font_size * scale;
-
         let font_family = crate::fonts::parley_text_family(font_cx, &self.font_family, text);
-        let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
+        // The lengths below are CSS px and parley scales them: built at scale
+        // 1.0 with the lengths pre-multiplied, the layout would be the same
+        // except for `font-optical-sizing: auto`, which parley sets from the
+        // font size over the builder's scale and would read as device px
+        // (#3380).
+        let mut builder = layout_cx.ranged_builder(font_cx, text, scale, true);
         // An explicit direction wins (a text control passes its own, #2939);
         // otherwise the element's own, every paragraph, or each paragraph's
         // own under `plaintext` (#2940; parley's default is the latter).
         builder.set_base_direction(base_direction.unwrap_or_else(|| self.base_direction()));
 
-        // Set font size (scaled for DPI)
-        builder.push_default(StyleProperty::FontSize(scaled_font_size));
+        builder.push_default(StyleProperty::FontSize(self.font_size));
 
         if let Some(brush) = brush {
             builder.push_default(StyleProperty::Brush(brush));
@@ -104,19 +135,12 @@ impl ComputedStyle {
             builder.push_default(StyleProperty::FontStyle(self.font_style.to_parley()));
         }
 
-        // Set line height if not normal. An absolute one is a length, in
-        // device px like the font size; a relative one scales with it.
-        if let Some(line_height) = self.line_height.to_parley() {
-            let line_height = match line_height {
-                parley::style::LineHeight::Absolute(px) => {
-                    parley::style::LineHeight::Absolute(px * scale)
-                }
-                other => other,
-            };
+        // Set line height if not normal (parley scales an absolute one).
+        if let Some(line_height) = line_height.to_parley() {
             builder.push_default(StyleProperty::LineHeight(line_height));
         }
 
-        // Set letter/word spacing if not zero, in device px.
+        // Set letter/word spacing if not zero.
         //
         // **The `!= 0.0` guard is right here and wrong at every other producer
         // in the table below**, so do not port it. This builder shapes one text
@@ -127,12 +151,15 @@ impl ComputedStyle {
         // `letter-spacing: normal` computes to 0 and that 0 is the whole of the
         // reset — guarding there drops it (#698).
         if self.letter_spacing != 0.0 {
-            builder.push_default(StyleProperty::LetterSpacing(self.letter_spacing * scale));
+            builder.push_default(StyleProperty::LetterSpacing(self.letter_spacing));
         }
 
         if self.word_spacing != 0.0 {
-            builder.push_default(StyleProperty::WordSpacing(self.word_spacing * scale));
+            builder.push_default(StyleProperty::WordSpacing(self.word_spacing));
         }
+
+        // OpenType features and variations (#3305).
+        self.font_settings.push_to(&mut builder);
 
         // Set overflow-wrap for emergency line-breaking
         if self.overflow_wrap != OverflowWrapValue::Normal {
@@ -152,26 +179,11 @@ impl ComputedStyle {
         let mut layout = builder.build(text);
         layout.break_all_lines(max_width);
 
-        // Debug-only verification: catch layout drift
+        // Debug-only verification: catch layout drift, each run against the
+        // size this style gives its font (`text_layout_drift`, #3733).
         #[cfg(debug_assertions)]
-        {
-            // Verify layout was built with expected parameters
-            if let Some(line) = layout.lines().next() {
-                for item in line.items() {
-                    if let parley::layout::PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                        let run = glyph_run.run();
-                        let actual_size = run.font_size();
-                        let expected_size = scaled_font_size;
-                        debug_assert!(
-                            (actual_size - expected_size).abs() < 0.1,
-                            "Text layout drift: expected font_size={}, got={}",
-                            expected_size,
-                            actual_size
-                        );
-                        break;
-                    }
-                }
-            }
+        if let Some((expected, actual)) = self.text_layout_drift(&layout, scale) {
+            panic!("Text layout drift: expected font_size={expected}, got={actual}");
         }
 
         layout
@@ -179,7 +191,7 @@ impl ComputedStyle {
 
     /// Feed `h` every input [`Self::build_parley_layout`] reads — the font
     /// size, family, weight and style, the line height, the letter and word
-    /// spacing, `overflow-wrap`, `word-break` and `line-break` — so a cache of a layout it built (a form
+    /// spacing, the OpenType features and variations, `overflow-wrap`, `word-break` and `line-break` — so a cache of a layout it built (a form
     /// control's caret and extent, a select's widest label, an alt text) is
     /// keyed on exactly what shaped it. A property the builder starts reading
     /// goes here in the same change, or a restyle of it alone keeps the old
@@ -197,6 +209,7 @@ impl ComputedStyle {
         }
         self.letter_spacing.to_bits().hash(h);
         self.word_spacing.to_bits().hash(h);
+        self.font_settings.hash_into(h);
         (self.overflow_wrap as u8).hash(h);
         self.word_break.hash(h);
         self.line_break.hash(h);
@@ -241,11 +254,11 @@ impl ComputedStyle {
     ///
     /// | producer | what it reads |
     /// |---|---|
-    /// | [`Self::build_parley_layout`] | `font_size`, `font_family`, `font_weight`, `font_style`, `line_height`, `letter_spacing`, `word_spacing`, `overflow_wrap`, `word_break`, `line_break`, `direction` and `unicode-bidi: plaintext` ([`Self::base_direction`], #2940) |
+    /// | [`Self::build_parley_layout`] | `font_size`, `font_family`, `font_weight`, `font_style`, `line_height`, `letter_spacing`, `word_spacing`, `font_settings` (#3305), `overflow_wrap`, `word_break`, `line_break`, `direction` and `unicode-bidi: plaintext` ([`Self::base_direction`], #2940) |
     /// | `RinchDocument::build_inline_layout`'s `root_text_style` | the above plus `color`, `text_decoration`, `text_underline_offset`, `white_space` (both the collapse mode and whether `max_width` applies at all), `text_align` and `text_indent` (#2628) |
-    /// | `RinchDocument::inline_style_props`, the per-span properties | `font_size`, `font_family` (#677), `font_weight`, `font_style`, `color`, `text_decoration`, `text_underline_offset`, `line_height`, `letter_spacing`, `word_spacing`, `word_break`, `line_break` (#2388) |
+    /// | `RinchDocument::inline_style_props`, the per-span properties | `font_size`, `font_family` (#677), `font_weight`, `font_style`, `color`, `text_decoration`, `text_underline_offset`, `line_height`, `letter_spacing`, `word_spacing`, `font_settings`, `word_break`, `line_break` (#2388) |
     /// | `RinchDocument::push_inline_spans`, which builds `InlineLayout::background_spans` and `::decoration_spans`, and the edge boxes `walk_inline_children` pushes (#1426) | `background_color()`, the four paddings, the border widths and styles, the horizontal margins, `border_radius_top_left`, `text_decoration` |
-    /// | `crate::node::TextMeasure::of`, what a text leaf is measured with | `font_size`, `font_weight`, `font_family`, `line_height`, `color`, `white_space`, `letter_spacing`, `word_spacing`, `overflow_wrap`, `word_break`, `line_break`, `text_indent`, `text_overflow`, `overflow_x`, the base direction (#2940) |
+    /// | `crate::node::TextMeasure::of`, what a text leaf is measured with | `font_size`, `font_weight`, `font_family`, `line_height`, `color`, `white_space`, `letter_spacing`, `word_spacing`, `font_settings`, `overflow_wrap`, `word_break`, `line_break`, `text_indent`, `text_overflow`, `overflow_x`, the base direction (#2940) |
     ///
     /// `letter_spacing` and `word_spacing` reached only the first of those rows
     /// until #698, whose one caller pair is the MCP debug tools — so both
@@ -331,6 +344,7 @@ impl ComputedStyle {
             && same_line_height
             && self.letter_spacing == other.letter_spacing
             && self.word_spacing == other.word_spacing
+            && self.font_settings == other.font_settings
             && self.color == other.color
             && self.text_align == other.text_align
             && self.text_decoration == other.text_decoration
@@ -487,6 +501,8 @@ impl ComputedStyle {
             && same_line_height
             && self.letter_spacing == other.letter_spacing
             && self.word_spacing == other.word_spacing
+            // A feature or axis changes advances (`tnum`, `wght`, #3305).
+            && self.font_settings == other.font_settings
             && self.text_transform == other.text_transform
             && self.white_space == other.white_space
             && self.overflow_wrap == other.overflow_wrap

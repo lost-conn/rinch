@@ -32,6 +32,10 @@ range, is not a `tabindex` at all.
 | `<button>`, `<select>`, `<textarea>`, `<input>` | always |
 | `<a>` | only with a non-empty `href` — a bare `<a>` is not a link |
 
+A rich-text [editor](contenteditable.md#tab) is a Tab stop at `0` while it is
+editable, as a `contenteditable` is in a browser; a read-only one needs a
+`tabindex`.
+
 `<summary>` is deliberately **not** in the set: rinch has no `<details>`
 disclosure behaviour, so a focusable `<summary>` would be a Tab stop that does
 nothing.
@@ -133,7 +137,29 @@ Focus arrives three ways, and all three go through the same arbiter:
   built-in text menu runs. Only `:active` is the primary button's alone, and
   a press inside a focused rich-text editor leaves the keyboard with the editor
   whatever the button.
-  Pointer focus does **not** paint the `:focus-visible` ring. A press that
+  Pointer focus does **not** paint the `:focus-visible` ring on a button, a
+  checkbox or a `tabindex` element, but neither
+  does a press take away a ring that is already there, as in Chrome: after
+  Tab, a press on the focused element (or inside it, with any button) or a
+  press that moves no focus (`data-nofocus`) keeps it, and only a press that
+  moves the focus elsewhere drops it. A key press after a pointer focus rings
+  the focused control, as Chrome's does: any key alone, Shift and the lock
+  keys included, but not Control, Alt or Meta alone or a chord with one. So
+  a checkbox the user clicks and then toggles with Space shows the ring.
+  **A text field, a `<select>` and editable content match `:focus-visible` on
+  every focus**, a click included, as in Chrome (#3758): a text `<input>` of
+  any text or date/time type (`readonly` too), a `<textarea>`, a `<select>`,
+  a `contenteditable` element and a focusable element inside one. Editable
+  means the computed `-webkit-user-modify` is not `read-only` (#3768), which
+  `contenteditable` sets: a `tabindex` element styled `read-write` rings on a
+  click too, a `contenteditable` styled `read-only` does not, and a style
+  change on the focused element or its ancestors moves the ring at once. So the
+  theme's ring is drawn round a clicked plain `<input>`; the text-entry
+  components (`TextInput`, `Textarea`, `NumberInput`, `PasswordInput`,
+  `ColorInput`, `ColorPicker`'s hex field) style their focused field on
+  `:focus` with `outline: none` and draw none, on both backends. The
+  rich-text editor's container takes no `:focus` at all, on desktop or the
+  web, so it matches neither. A press that
   resolves to something *other* than the current claim holder moves the
   keyboard there — a nested focusable inside a focused node counts as
   "somewhere else" — and a press that resolves to nothing releases it.
@@ -172,7 +198,40 @@ Focus arrives three ways, and all three go through the same arbiter:
   "The way a browser does" is Chrome's and desktop rinch's: Safari, and Firefox
   on macOS, do not focus a `<button>` on a click, and rinch-web focuses it
   there too.
-- **`node.focus()` / `request_focus(node_id)`** — programmatic, also no ring.
+- **`node.focus()` / `request_focus(node_id)`** — programmatic. Whether it
+  paints the `:focus-visible` ring follows Chrome: it does when a key was
+  pressed since the pointer last moved the focus (so a menu's arrow keys show
+  the item they move to), and when the last focus the user moved was not the
+  pointer's — before the user has moved the focus at all, or after Tab even if
+  a later click only blurred. It does not when a click focused something and
+  no key came after it, so a button's click handler that focuses a field draws
+  no ring. The same rule decides for the focus an opening overlay moves in
+  (`focus_into`), the one it gives back on close, and `autofocus`. A field
+  focused as the window opens is therefore ringed, as a page's `focus()` or
+  `autofocus` on load is in Chrome. An app that does not want that calls
+  `App::startup_focus_ring(false)`: until the user first gives an element the
+  focus (a click on something focusable, or Tab), a programmatic focus then
+  shows the ring only after a key press. (An embedder calls `RinchApp::set_startup_focus_ring(false)`
+  through `app_mut()`; on `rinch-web` the browser decides.)
+- **`node.focus_with(FocusOptions::new().focus_visible(false))`** — a
+  programmatic focus that says whether the ring shows, HTML's
+  `focus({focusVisible})` (#3767). `false` keeps it off whatever the rules
+  above would answer, a text field included, and `true` puts it on, a button
+  focused after a click included. The answer holds until the element loses
+  the focus: a key press, a click on it or a `type` change does not move it,
+  and the next focus of any element follows the rules above again. A focus
+  of the element that already has it changes nothing, as in Chrome.
+  `FocusOptions::new()` alone is a plain `focus()`. On `rinch-web` the option
+  goes to the browser's `focus({focusVisible})`; a browser without it does a
+  plain focus.
+
+  ```rust
+  // Give the search field the focus without its ring.
+  search.focus_with(FocusOptions::new().focus_visible(false));
+  ```
+
+  `DomFocus::focus_element_with` is the same call by node id, and
+  `TestApp::focus_with` drives it in a test.
 
 ### Selecting a text control's text programmatically
 
@@ -254,8 +313,8 @@ Firefox 155's own `caretPositionFromPoint` answer the same offset at the
 rect's centre for a textarea scrolled under its scrollbar, right-to-left
 text, line starts after a break, `wrap="off"`, a centred or horizontally
 scrolled `<input>`, a password field and a field under a `transform`. Its height is the
-text's own (the font's content area), where desktop's is the 1.2 × font-size
-caret it paints. A field that is not rendered (`display: none`) has no caret
+text's own (the font's content area), and so is desktop's: the caret it
+paints is its font's content area (its ascent and descent, not its line gap), whatever the `line-height`. A field that is not rendered (`display: none`) has no caret
 rect. Ask after layout — from an effect or an `onkeydown` that did
 not move the caret — since desktop answers from the last layout.
 
@@ -430,10 +489,13 @@ The rules:
 ### Moving focus in, and giving it back
 
 Containment is half of what a dialog does. The other half is that opening one
-*takes* the keyboard and closing it *gives it back* (issue #695), and both are
-tied to the same `trap_focus` prop — `trap_focus` is rinch's spelling of "this
-overlay is modal", and a browser moves focus for `showModal()` and not for
-`show()`. An overlay that wants one without the other cannot ask for it.
+*takes* the keyboard and closing it *gives it back* (issue #695). On `Modal`
+and `Drawer` both are tied to the same `trap_focus` prop — `trap_focus` is
+rinch's spelling of "this overlay is modal", and a browser moves focus for
+`showModal()` and not for `show()`. A `Popover` does both **without** a trap
+(#2168), as a browser's `popover` focuses an `autofocus` child on show and
+gives the focus back on hide; its `initial_focus` (`"auto"`, `"first"`,
+`"none"`) and `return_focus` props turn each half on or off.
 
 **On open**, the overlay remembers whatever holds the keyboard — usually the
 button that was clicked — and then focuses inside itself:
@@ -441,7 +503,7 @@ button that was clicked — and then focuses inside itself:
 | Component | What it focuses |
 |---|---|
 | `Modal`, `Drawer` | the `autofocus` descendant, else the **first** focusable |
-| `Popover` | the `autofocus` descendant, and **nothing** without one |
+| `Popover` | the `autofocus` descendant in its dropdown, and **nothing** without one (`initial_focus: "first"` takes the dialog's rule, `"none"` moves nothing) |
 
 `Popover`'s rule is the HTML popover API's, not the dialog's: an `auto` popover
 runs its focusing steps only for an element that asked. A popover that grabbed
@@ -453,6 +515,10 @@ element, provided it can still *take* it (see below). If it cannot, the claim is
 released rather than left inside the overlay that has just gone. Focus the user
 moved out of the overlay before it closed is left alone entirely: neither
 released nor restored over, which is HTML's own dialog rule.
+
+A `Popover` closed by a press outside it (light dismiss) gives the focus back
+first and lets the press move it after: a press on a field leaves the focus in
+that field, a press on blank page leaves nothing focused, as in a browser.
 
 Nesting needs no special case: an inner overlay remembers whatever the outer one
 focused, so closing the inner restores into the outer and closing the outer
@@ -514,7 +580,9 @@ reaches it.
 A hidden or disabled `autofocus` element is passed over, and a `focus()` the
 app makes while building wins over it. Only the document's first mount reads
 it; an element given `autofocus` later is focused only by an overlay that moves
-the focus in (above).
+the focus in (above). It shows the `:focus-visible` ring, as in Chrome, unless
+the app turned that off with `App::startup_focus_ring(false)` (see the
+programmatic focus above).
 
 ```rust
 rsx! {
@@ -646,6 +714,7 @@ key is resolved in four steps:
 
 1. **A key with a fixed spelling wins over the text it would insert** —
    `"ArrowLeft"`, `"Enter"`, `"Escape"`, `"Tab"`, `"PageUp"`, `"F1"`…`"F12"`,
+   `"ContextMenu"`,
    `"Shift"`, and the spacebar's `" "`, so a release (no text) and a chord
    (text suppressed) spell it like a plain press.
 2. **Otherwise the inserted text wins**, so a non-QWERTY layout reports the
@@ -1259,6 +1328,14 @@ transparent window, and follows the theme's palette when there is one.
 - **A `data-oncontextmenu` handler still wins.** If the pressed node or any
   ancestor carries a live one, it runs exactly as before and the built-in menu
   stays shut. Attach one to a field to give it a menu of your own.
+- **The keyboard opens it too.** The menu key, or Shift+F10, sends
+  `contextmenu` to the focused element on desktop, as a browser does (#3342):
+  its `data-oncontextmenu` (or the nearest ancestor's) runs with the click
+  context at the centre of the element's visible box, or, in a text field or
+  the editor, at the caret where the selection starts; with no handler there,
+  this menu opens at that caret. Nothing focused sends it to `<body>`. An
+  `onkeydown` that consumes the key cancels it, like `preventDefault`. Only
+  the bare menu key and Shift+F10 alone count; other modifiers send nothing.
 - **Each item runs the code its chord runs** — `Ctrl+X` / `Ctrl+C` / `Ctrl+V`
   / `Ctrl+A` (`Cmd` on macOS), including the editor's asynchronous, anchored
   paste. Today that is literally one function per operation on both paths, and

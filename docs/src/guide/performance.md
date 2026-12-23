@@ -205,6 +205,130 @@ let frame = doc.tree.perf.end_frame();
 assert_eq!(frame.get(Counter::TaffyRootComputes), 0, "a colour change must not lay out");
 ```
 
+## Memory the start leaves resident
+
+Starting an app runs code it never runs again: the dynamic linker, the
+Vulkan loader probing every installed driver, the GPU driver and LLVM
+initializing, font discovery, the first layout. On Linux, every page of
+that code stays mapped, and counts in the app's resident memory, until the
+kernel needs the memory back. On a machine with memory to spare, that is
+never. So two seconds after the first frame (or after the font warm-up, if
+it is still running), rinch unmaps the code and read-only data pages of the
+program and every library it loaded. They stay in the page cache: whatever
+the app still runs is mapped again the next time it runs, at the cost of a
+minor fault, with no disk read. On the memory probe's `monitor` scene:
+
+| | at start | after 300 steps |
+|---|---|---|
+| GPU renderer | 137 → 46 MB | 144 → 63 MB |
+| software renderer | 49 → 24 MB | 58 → 42 MB |
+
+It takes 4–10 ms, once, and mapping back what the app still runs costs no
+measurable frame time. Under `RINCH_PERF` it says what it did:
+`[PERF] startup pages: 103.5 MB of file pages resident before, 6.9 MB after (302.3 MB advised, 7.6 ms)`.
+
+- `App::release_startup_pages(false)` turns it off, and
+  `RINCH_RELEASE_STARTUP_PAGES=0` (or `1`) overrides the app's choice.
+- `rinch::memory::release_startup_pages()` does it on demand: after an app's
+  own lazy start-up work, for instance. It returns what it advised and the
+  file-backed resident memory before and after.
+- It skips every page the process has written, resident or swapped out,
+  as `/proc/self/smaps` shows it when the release runs. Under a debugger or
+  other tracer, or without `/proc`, it does nothing. An app that patches its
+  own code at run time should turn it off. It runs on the UI thread.
+- It runs on Linux with glibc. Elsewhere it does nothing.
+
+The detail and the alternatives measured are in
+`docs/internals/memory-gpu.md`, "(a2)".
+
+## Animations draw only what changes
+
+A running CSS animation costs a frame only when its next sample would be drawn
+differently from the frame on screen. A position or length (a `transform`, a
+`width`, a margin) is drawn once it has moved a quarter of a device pixel or
+more; a colour once a channel moves by one 8-bit level; an opacity once its
+8-bit alpha changes. Between those, the loop asks for no redraw and sleeps
+until the next change is due, or until the animation reaches the end of its
+delay, an iteration or its run, so the end of an animation lands on time. An
+animation that moves a fraction of a pixel a second, such as a slowly
+scrolling graph, is painted a few times a second instead of at the display's
+rate. A fast one is still drawn every frame.
+
+A quarter pixel is the precision rinch places glyphs and path edges at
+already. To draw every change however small, set the tolerance to `0`:
+
+```rust
+doc.set_animation_motion_tolerance(0.0); // `RinchDocument`, device pixels
+```
+
+Inside an `<svg>`, a shape's `stroke-width`, `stroke-dashoffset`, `cx`,
+`cy`, `r`, `rx`, `ry`, `x`, `y`, `width` and `height` are measured the same
+way, through the `viewBox` and the transforms above the shape, and a dash
+offset along the path through its `pathLength`. `font-size`, `visibility`,
+`stroke-dasharray`, a path's `d`, and a `transform` inside an `<svg>` are
+drawn on any change.
+
+CSS transitions follow the same rules: a transition draws a frame only when it
+moves what is on screen, and its last frame, at its end value, is always
+drawn on time. A dial whose dash eases a few pixels draws those few pixels'
+worth of frames, not one per display refresh. The internals are in
+`docs/internals/reactive-rendering.md`, "An animation draws only what
+changes" and "Transitions are paced the same way".
+
+### Hidden windows
+
+A window that cannot be seen draws no animation frames and does not wake the
+event loop for its animations: minimized, fully covered, on another workspace
+or output the compositor reports as not shown, or hidden by the app
+(`WindowHandle::hide`, `hide_current_window`). The animation timeline keeps running, as a hidden
+browser tab's does, so when the window is shown again every animation and
+transition is where it would have been, in the first frame: an animation that
+ended while hidden shows its `forwards` fill (or the cascaded value without
+one), and a transition shows its end value. Nothing is replayed.
+
+Which windows count as hidden depends on what the platform reports:
+
+| platform | hidden when |
+|---|---|
+| Wayland | the compositor suspends the window (`xdg_toplevel` `suspended`: minimized, on another workspace, fully covered in compositors that report it) |
+| X11 | it is unmapped (minimized or on another workspace, in window managers that unmap such windows; some compositing ones do not) or fully obscured (`VisibilityNotify`, which compositing window managers rarely send) |
+| macOS, iOS | the system reports it occluded |
+| Windows | it is minimized |
+| Android | it has no surface (in the background) |
+| any | the app hid it |
+
+Wayland layer-shell windows (bars, overlays, wallpapers) and popups are never reported hidden, so they keep animating.
+
+An embedding host tells rinch with `RinchContext::set_occluded`. To keep
+animating anyway, for an app that records its window, say:
+
+```rust
+App::new(app).animate_while_hidden(true).run();
+// or while running:
+rinch::set_animate_while_hidden(true);
+```
+
+### A maximum animation rate
+
+Off by default. An app can cap how often its CSS animations and transitions
+draw. The cap applies to every window, each on its own: a window draws at
+most `hz` animation frames a second.
+
+```rust
+App::new(app).max_animation_rate(20.0).run(); // at most 20 frames a second
+// or while running, for a battery-saver mode:
+rinch::set_max_animation_rate(Some(20.0));
+rinch::set_max_animation_rate(None);         // off again
+```
+
+Under the cap a turn of the loop ticks animations only once `1 / hz` has
+passed since the last frame they drew, and the loop sleeps until then. The
+end of an animation's run, of its delay and of a transition is never held
+back, so fills land on time. The cap costs smoothness: a spinner capped at 20
+moves in 20 steps a second on any display. It suits apps that sit open in the
+background, such as dashboards and system monitors. Other redraws (typing,
+scrolling, hover) are not capped.
+
 ## The counters
 
 | Group | Counter | What it counts |
@@ -214,8 +338,9 @@ assert_eq!(frame.get(Counter::TaffyRootComputes), 0, "a colour change must not l
 | | `elements_recascaded` | Elements cascaded again with the rules their last match found, without matching selectors: a descendant re-cascaded only because an inherited value above it changed, or a node whose `color` / `font-size` animation sample moved (#2571) |
 | | `style_nodes_visited` | Nodes the style walk visited, including cached ones |
 | | `pseudo_element_passes` | `::before`/`::after` resolutions: one per cascaded element for each of the two that some stylesheet has a rule for, so none in a document with no such rule |
-| | `full_restyles`, `full_restyle_{viewport,theme,stylesheet,dpr,root_font_size}` | Requests for a whole-document restyle, in total and by reason. Two requests can share one walk (a theme change that also changes the root font-size counts twice). A resize counts under `viewport` only when it flips a media query's answer |
+| | `full_restyles`, `full_restyle_{viewport,theme,stylesheet,dpr,root_font_size,root_line_height,media_fonts}` | Requests for a whole-document restyle, in total and by reason (`media_fonts`: a font registration that flips a media query in `lh`, `ex`, `ch`, ..., #3710). Requests for different reasons can share one walk (a theme change that also changes the root font-size counts twice); a second request for a reason the owed walk was already asked for is the same restyle and is not counted again (a colour-scheme change under a following theme, #3430). A resize counts under `viewport` only when it flips a media query's answer |
 | | `style_invalidations` | Elements whose attribute or state change Stylo's invalidator examined — one per changed element per resolve. What it restyled shows in `elements_cascaded` |
+| | `relative_invalidations` | Elements the `:has()` invalidation examined (#3551): one per run of Stylo's relative-selector invalidator, plus each child a child-list change looked at for a `:has()` reading a position: the neighbour of the change for `:first-child` / `:last-child`, the children on the side an `:nth-*` index counts from (#3580). `0` in a document with no `:has()` |
 | | `viewport_unit_restyles` | Elements a resize that flipped no media query restyled because their last cascade resolved a `vw`/`vh`/`vmin`/`vmax` (each with its subtree). A resize restyles nothing else |
 | | `full_style_walks` | `resolve_styles` walked from `<html>`, because a whole-document restyle asked it to (a stylesheet, theme, device-pixel-ratio or media change, and the very first resolve) |
 | | `taffy_style_syncs` / `taffy_style_changes` | Nodes synced to Taffy, and how many of those actually changed their Taffy style |
@@ -239,6 +364,7 @@ assert_eq!(frame.get(Counter::TaffyRootComputes), 0, "a colour change must not l
 | | `ifc_unglue_rebreaks` | Breaks of one line made to move a line break parley put after an overflowing no-break space (#1218): a handful per such line, logarithmic in the length of an NBSP-glued chain (a galloping search). parley 0.11.1 hung such an NBSP; 0.12 does not, and no shape in the suite reaches it now |
 | | `ifc_phantom_rebreaks` | Parley layouts broken once more to drop the empty line parley commits after a forced break — a `<br>`, a preserved newline — that ends the text (#1172; CSS makes a line after the last forced break only when something follows it). Every layout of a paragraph or text leaf that ends in a forced break pays one. (A paragraph ending in an inline box too wide for its line paid one too, and its min-content measure always did, until parley stopped leaving an empty line after the box, #1050 / #2944.) |
 | Layout | `layout_resolves`, `layout_skipped_paint_only`, `layout_skipped_text_only` | `resolve_layout` calls, and how many of them took each early return |
+| | `text_writes_cut_off`, `text_writes_relaid_out` | Text writes checked against their box's logged measures (#3313): those whose box measured the same, so nothing above it was laid out, and those whose answers changed, so the compute ran. A box's first write is neither (it arms the check) |
 | | `ifc_setup_passes` | IFC structural setup passes, scoped or whole-document |
 | | `ifc_scoped_passes`, `ifc_scope_containers`, `ifc_scope_nodes` | Passes scoped to the formatting containers a structural change reached, and how many containers and nodes they set up again. Everything else keeps its splices, boxes, marks and Taffy cache |
 | | `text_leaves_made`, `text_leaves_freed` | Taffy leaves a structural pass made for text that may be laid out by Taffy (a flex or grid item's text), and the ones the marking pass freed because an inline formatting context claimed the text. Text inside an IFC has no Taffy node; a steady `freed` beside `made` is text given a leaf only to lose it in the same pass |
@@ -257,7 +383,7 @@ assert_eq!(frame.get(Counter::TaffyRootComputes), 0, "a colour change must not l
 | Paint | `prepared_frames` | Frames painted for a hidden window by `prepare_current_window` (#2633) and not presented. Such a frame is printed `[PERF] prepared N:` rather than `[PERF] frame N:`, and is not one of `perf_stats`' `frames` (it reports `prepared_frames` beside them) |
 | | `repaint_partial`, `repaint_full` | Software frames limited to their damage, and full repaints |
 | | `repaint_none` | Software frames whose scene was marked dirty but whose damage named nothing on screen, so the pixels on screen were kept and nothing was painted (an alt-tab, a focus move onto a box no rule styles) |
-| | `damage_rects` | Rects the partial repaints cleared and painted. The damage is a short list (at most 8) of disjoint rects, so two small changes far apart cost their own areas and not the span between them |
+| | `damage_rects` | Rects the partial repaints cleared and painted. The damage is a short list of disjoint rects (at most 32 in a software frame, which paints each in a pass of its own; at most 8 on the GPU), so two small changes far apart cost their own areas and not the span between them |
 | | `repaint_full_{first_frame,resize,unattributed,region_too_large,restyle,theme,invalidated,gpu}` | The reason for each full repaint. `region_too_large`: the damage's rects add up to half the surface or more. `restyle`: the whole document was restyled (a stylesheet, the viewport, the device pixel ratio or the root font-size changed). `unattributed`: something called `RinchApp::mark_scene_dirty`, which asks for a frame without saying what changed, and nothing else named any damage. Everything the framework itself changes names its damage — a software `GameViewport` frame included, since #361 paints it inline — so on a running app this counts only an embedder's own calls, and a window re-created by the shell |
 | | `repainted_px` / `surface_px` | Pixels repainted, and pixels in the surface (their ratio is the fraction of the surface repainted) |
 | | `read_only_selection_writes` | IFC roots whose read-only text selection highlight was written (`RinchDocument::set_read_only_selection`): during a selection drag only the roots whose part changed, so a move across 2,000 selected paragraphs writes one |
@@ -276,6 +402,7 @@ assert_eq!(frame.get(Counter::TaffyRootComputes), 0, "a colour change must not l
 | | `text_lines_culled` | Lines of text paint skipped without drawing a glyph, because their ink — each glyph's face bounding box where it is drawn, faux bold, a relative inline element's offset, the straight decorations — cannot reach the window, the clips the painter has open or a partial repaint's damage (#2314). Counted per pass (a shadow's pass and the text's each count). The paint cull is per node and a long paragraph is one node: before, every line was drawn, a glyph-atlas lookup per glyph |
 | | `image_draws` | Images painted, on either painter (#2769): one per `<img>` whose decoded image was drawn and one per `background-image` `url()` layer drawn on an element — once per element and layer, however many tiles it repeats into or draw calls it takes. Counted after the cull, so an image outside the window, the open clips or a partial repaint's damage (a background's tiles, not just its box) counts nothing, nor does an `<img>` still showing its placeholder. SVG files count like raster images. Gradients, `mask-image`, `border-image` and live frame sources (`RenderSurface`, video, `GameViewport`) do not count, and a filtered element drawn from its kept raster (`filter_cache_hits`) does not redraw the images inside it. The first frame carrying it is the first that showed a picture |
 | | `image_cache_sweeps` / `image_cache_evictions` | Sweeps of the document's image cache for pictures no node uses any more, and the entries they dropped. A sweep walks the node slab once and runs only at a layout after the cache grew past twice what the last sweep kept and past its floor (64 entries or 32 MiB of decoded pixels), so a frame that loads no new picture never sweeps. A source used again after its entry was dropped loads again |
+| | `image_reductions` / `image_regrows` | Pictures a document's cache took a smaller mipmap level of in place of the pixels it held, because paint drew them at half that size or less, and pictures decoded again because they were drawn larger than the level held allows (#3234). A picture settled at its drawn size counts neither; a picture drawn at two sizes by turns is decoded again once |
 | Present | `soft_presents` / `soft_presents_skipped` | Software frames copied into the window's surface, and software redraws that presented nothing because the surface already showed that frame (a Wayland surface keeps its last buffer; a configure at the same size changed no pixel, #2698) |
 | Glyphs (both painters) | `glyph_atlas_hits` / `glyph_atlas_misses` | Glyphs drawn from the glyph-mask atlas, and glyphs rasterised (then kept). A mask is per font, device size and quarter-pixel x position, so a glyph moved by a fraction of a pixel can miss. A steady frame has no misses |
 | | `glyph_atlas_uploads` | GPU only: masks a Vello scene drew for the first time (each becomes the image Vello uploads once and keeps while it is drawn). Vello's own re-uploads, after a renderer is made again or its atlas ran short, are not counted |
@@ -297,6 +424,8 @@ assert_eq!(frame.get(Counter::TaffyRootComputes), 0, "a colour change must not l
 | GPU painter | `vello_clip_tiles` | An estimate of the tiles the frame's clips and layers ask Vello for: for each clip and layer encoded into a scene, the 16px tiles its device bounding box covers inside that scene's render target. See [Vello's tiles](#vellos-tiles) |
 | Input | `hit_tests`, `hit_test_nodes_visited` | Hit tests run, and the nodes they visited |
 | Input | `input_region_computes`, `input_region_nodes_visited`, `input_region_sends` | A window's input region (#2741): computations (only after its boxes or styles changed), the nodes they visited, and regions handed to the windowing system (only a changed one). `0` for a window left at `InputRegion::All` |
+| Accessibility | `a11y_bounds_visits` | Elements an accessibility tree's hidden-and-bounds walk visited (#3672): those the damage path marked since the last update, and below them only what moved. `0` while no assistive technology listens |
+| Accessibility | `a11y_ancestor_steps` | Ancestor answers an accessibility tree computed in an update (#3693): each node placed (its painted origin and transform) or checked for a hidden ancestor, once, from its parent's answer. A turn costs one per distinct node it derived or walked and their ancestors, not one per ancestor of each. `0` while no assistive technology listens |
 | | `hit_extents_computed` | Subtree extents the hit tester computed so it can skip subtrees nowhere near the pointer. They are kept until the document or its layout changes, so a run of moves over a still document computes each one once. A scroll keeps them (a scroll container's extent is its own box), so a wheel notch after the first computes none, not one per row |
 | | `scroll_probe_nodes_visited` | Nodes visited by the scroll probes: the scrollbar search a press runs before it resolves a click, and the wheel's fallback search for a scroll container under the pointer. Each is the hit test's own walk, so it visits what a hit test at the same point visits |
 | Reactive | `effect_runs`, `signal_notifies` | Effect bodies run, and signal writes. A memo's internal marker (which passes a wake on to the memo's dependents) is **not** counted, nor is a recompute, nor is a dependent the equality cut-off skipped: `effect_runs` is the effect bodies that actually ran. A run is the document's that made the effect, a write the document's it was made under (#2798; see [`RINCH_PERF`](#rinch_perf)) |
@@ -398,7 +527,7 @@ numbers through a real `VelloPainter`.
 
 ## The committed baselines
 
-`crates/rinch-dom/tests/it/perf_counter_baselines.rs` runs the paths that matter
+`crates/rinch-dom/tests/it/perf_counter_baselines/` runs the paths that matter
 for responsiveness on a 40-row list and asserts today's counter values:
 
 - idle
@@ -412,7 +541,7 @@ for responsiveness on a 40-row list and asserts today's counter values:
 - a 1px resize, with and without `vw` rules
 - a `transform` animation tick
 
-`crates/rinch/src/app/perf_stats_tests.rs` covers the counters only the shell
+`crates/rinch/src/app/tests/perf_stats_tests/` covers the counters only the shell
 fills: the full-repaint reasons, the dirty region, hit testing, and the
 reactive deltas. It also pins the pointer-move path: a warm move over a
 500-row scroller runs one hit test that visits the four boxes under the pointer
@@ -422,9 +551,9 @@ A press shares its hit test the same way: a click on an editor toolbar button
 runs one hit test for the press and one for the release
 (`perf_regression_editor_tests::a_toolbar_bold_over_a_word`, #908).
 
-Each scenario in `perf_counter_baselines.rs` asserts the **whole frame**:
+Each scenario in `perf_counter_baselines/` asserts the **whole frame**:
 every counter's exact value, with any counter the baseline does not list
-expected to be zero. `perf_stats_tests.rs` is exact on the counters each test
+expected to be zero. `perf_stats_tests/` is exact on the counters each test
 names and does not check the rest of the frame. That catches a path
 that got more expensive and, just as important, an increment that stopped
 counting, which an upper bound alone would read as a saving. A test in the same
@@ -460,7 +589,7 @@ PRs do not collide in one file.
   last route to it, and the file keeps a scenario pinning that a flex
   container's own text builds none (Chrome draws no "…" there). A per-counter check cannot see a deleted
   increment while a sibling site still fires; one document per site can.
-- `crates/rinch/src/app/perf_regression_tests.rs` drives a real `RinchApp` the
+- `crates/rinch/src/app/tests/perf_regression_tests/` drives a real `RinchApp` the
   way the desktop loop does (`AboutToWait`, then the paint the loop asked for):
   - idle: a plain page, a focused `<input>`, a paused animation, a running
     `Loader`, and a `Loader` in a closed `Drawer` (which idles: the drawer's
@@ -473,7 +602,7 @@ PRs do not collide in one file.
   - one frame per full-repaint reason: `first_frame`, `resize`,
     `unattributed`, `region_too_large`, `restyle`, `theme`, `invalidated` and
     `gpu`, plus `repaint_none`.
-- `crates/rinch/src/app/perf_regression_editor_tests.rs` covers a 30-paragraph
+- `crates/rinch/src/app/tests/perf_regression_editor_tests.rs` covers a 30-paragraph
   editor: idle while focused, one caret blink, typing a character, ArrowRight,
   Enter, Backspace across a block boundary, and the toolbar's Bold.
 
@@ -488,9 +617,9 @@ then shows up as a baseline that falls.
 
 ## The baselines are the contract
 
-Four files assert whole frames: `perf_counter_baselines.rs` and the three
+Four files assert whole frames: `perf_counter_baselines/` and the three
 regression-scenario files. Each checks every non-timing counter exactly, and
-any counter the baseline does not list must be `0`. `perf_stats_tests.rs` is
+any counter the baseline does not list must be `0`. `perf_stats_tests/` is
 exact only on the counters it names. Two counters are left out of the whole
 frame: the `time_*` counters, which are wall-clock, and `rerender_events_queued`
 in the shell scenarios, whose share from no document is folded in from a
@@ -642,7 +771,7 @@ The benchmarks live in `crates/rinch-bench`:
 | `dom::full_paint.closed_drawer_500` | A full `TinySkiaPainter` paint of the `drawer_toggle` page — 500 rows under a closed `Drawer`, the theme's and component library's stylesheets loaded — glyph cache warm. The drawer is `visibility: hidden` with nothing visible in it, so paint and the stacking collector skip it whole (#2137) |
 | `dom::vello_paint.text_page` | The same page painted by the **Vello** painter (the GPU window's encoding walk, no GPU), on a frame opened for split GPU surfaces with none in it: the split-layer bookkeeping where it does nothing (#1865, #1894 review) |
 | `dom::vello_paint.split_surface_140_boxes` | A 640×360 GPU surface split out of the scene, 70 boxes over it and 70 beside it: every draw after the split routed by its device bounds |
-| `dom::full_paint.dashed_borders_500` / `dom::vello_paint.dashed_borders_500` | 500 small boxes with dashed and dotted borders (1px dashed, 2px square dots, 3px dashed, 5px round dots, a rounded 2px dashed), painted by `TinySkiaPainter` and encoded by the Vello painter: the dash layout of `paint/border_dashes.rs` and the fill it hands the painter (#2371, review of #2391) |
+| `dom::full_paint.dashed_borders_500` / `dom::vello_paint.dashed_borders_500` | 500 small boxes with dashed and dotted borders (1px dashed, 2px square dots, 3px dashed, 5px round dots, a rounded 2px dashed), painted by `TinySkiaPainter` and encoded by the Vello painter: the dash layout of `paint/border_dashes/` and the fill it hands the painter (#2371, review of #2391) |
 | `dom::full_paint.dashed_translucent_500` | 500 boxes whose dashed top and right sides meet solid bottom and left ones, all at alpha 0.5, painted by `TinySkiaPainter`: each border goes into one layer of its alpha (Blink's opacity group) so its corners do not darken twice (review of #2391) |
 | `dom::shadow_paint.fields_40` | A full `TinySkiaPainter` paint of 40 input-like boxes, each with a 1px border, a 6px radius and a blurred `inset` shadow (#974: a blurred mask built and drawn per box) |
 | `dom::text_shadow_paint.paragraphs_40` | The same 40 paragraphs with `text-shadow: 0 1px 4px rgba(0, 0, 0, 0.4)` on each, painted again: every blurred mask is served from the cache (#980) |

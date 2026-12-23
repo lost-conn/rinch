@@ -143,6 +143,12 @@ CloseButton { onclick: move || modal_open.set(false) }
 | `Slider` | Range input slider |
 | `Fieldset` | Grouped form fields |
 
+Text fields (`TextInput`, `Textarea`, `PasswordInput`, any `<input>` or
+`<textarea>`) select with the mouse as a browser's do: drag to select (the
+field scrolls while the pointer is held past its edge), double-click for a
+word, triple-click for the line of a `TextInput` or the paragraph of a
+`Textarea`, and Shift+click to extend the selection.
+
 ```rust
 // TextInput with label and description
 TextInput {
@@ -838,15 +844,16 @@ from the edge, when it runs past the left or right edge (top or bottom, for a
 `left`/`right` popover); and when it fits on neither side, puts it on the side
 with more room with a `max-height` and `overflow-y: auto`. A dropdown that fits
 is left exactly where its position puts it. The placement is written inline on
-the dropdown element (`top`/`bottom`/`left`/`right`, a pinned `width`, and the
-cap). Only what it writes is taken back at the next open, with your own
+the dropdown element (`top`/`bottom`/`left`/`right`, its measured width as a
+`max-width`, and the cap). Only what it writes is taken back at the next open, with your own
 inline values (a `width`, `left`, `max-height` you set on `DropdownMenuDropdown`
 / `PopoverDropdown`) restored: the dropdown is measured as you styled it, a
 `max-height` of yours still caps it (the cap written for a lack of room is never
-above yours), and a `width` of yours is what gets pinned. It
-follows the trigger while open (a scroll, an outer menu placing itself), but a
-window resize or a change of the dropdown's own content keeps the placement
-until the next open. Only the viewport is a boundary, not a clipping ancestor.
+above yours), and a `width` of yours still sizes it. It
+follows the trigger while open (a scroll, an outer menu placing itself), and is
+placed again when the window resizes or its content changes, narrowing with
+content that gets narrower and widening back, up to the width it opened at,
+when its content or the room it has there widens again. Only the viewport is a boundary, not a clipping ancestor.
 `DropdownMenu`'s `left`/`right` positions have no stylesheet rules and are not
 placed. A popover's offset is now a margin on the side facing its target rather
 than a `translate`, so its `transform` is only the centring `translateX(-50%)`

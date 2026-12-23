@@ -62,20 +62,26 @@ mod background_tiling_tests;
 mod block_in_inline_tests;
 #[cfg(feature = "software-renderer")]
 mod clip_groups_1645_tests;
+mod color_scheme_3277_tests;
 mod complex_scripts_tests;
 #[cfg(feature = "software-renderer")]
 mod conic_gradient_2719_tests;
+mod content_sized_wrap_width_tests;
 mod contents_splice_review_2142_tests;
 #[cfg(feature = "software-renderer")]
 mod damage_clip_escape_tests;
 #[cfg(feature = "software-renderer")]
 mod decoded_rgba_2740_tests;
+#[cfg(feature = "software-renderer")]
+mod deep_nesting_stack_3177_tests;
 mod deep_overflow_kept_fuzz_2054_tests;
 #[cfg(feature = "software-renderer")]
 mod detach_reset_bench;
 mod detached_cascade_bench;
 #[cfg(feature = "software-renderer")]
 mod ellipsis_paint_cut_1100_tests;
+#[cfg(feature = "software-renderer")]
+mod float_text_write_3339_tests;
 #[cfg(feature = "software-renderer")]
 mod frozen_box_remeasure_bench;
 #[cfg(feature = "software-renderer")]
@@ -105,9 +111,19 @@ mod move_reorder_bench;
 #[cfg(feature = "software-renderer")]
 mod paint_decorations_2396_tests;
 #[cfg(feature = "software-renderer")]
+mod paint_layout_width_keep_3243_styles_tests;
+#[cfg(feature = "software-renderer")]
+mod paint_layout_width_keep_3243_tests;
+#[cfg(feature = "software-renderer")]
+mod paint_layout_width_keep_3249_tests;
+#[cfg(feature = "software-renderer")]
 mod perf_counter_baselines;
 #[cfg(feature = "software-renderer")]
+mod perf_has_position_scenarios;
+#[cfg(feature = "software-renderer")]
 mod perf_regression_scenarios;
+#[cfg(feature = "software-renderer")]
+mod perf_text_cutoff_scenarios;
 mod reduced_motion_2209_tests;
 #[cfg(feature = "software-renderer")]
 mod registered_rgba_same_frame_2857_tests;
@@ -159,6 +175,8 @@ mod text_residency_paint_tests;
 mod text_residency_reuse_tests;
 #[cfg(feature = "software-renderer")]
 mod text_residency_tests;
+#[cfg(feature = "software-renderer")]
+mod text_write_cutoff_3313_tests;
 mod tree_check_hook_tests;
 #[cfg(feature = "software-renderer")]
 mod visibility_transition_reopen_tests;
@@ -169,8 +187,5 @@ mod support;
 /// directory's module file, and every `mod` line names a file that exists.
 #[test]
 fn every_file_is_a_module() {
-    support::program_modules::assert_every_file_is_a_module(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it"),
-        500,
-    );
+    rinch_core::test_program::assert_every_file_is_a_module(env!("CARGO_MANIFEST_DIR"), 500);
 }

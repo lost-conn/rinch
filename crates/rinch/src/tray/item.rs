@@ -2,8 +2,8 @@
 
 use super::TrayError;
 use super::activate::run_activate;
-use super::availability::linux::Reach;
 use super::menu::{KsniMenuEntry, build_ksni_menu};
+use super::token::click_token;
 
 /// The StatusNotifierItem id for a tray whose builder asked for `explicit`
 /// (issue #1529): that, else the `WindowProps::app_id` the running app
@@ -31,10 +31,6 @@ pub(super) struct RinchKsniTray {
     /// The registry id of the [`TrayIconBuilder::on_activate`](super::TrayIconBuilder::on_activate) callback;
     /// `None` shows the window.
     pub(super) activate_id: Option<String>,
-    /// Told whether the item is registered, for [`TrayIcon::available`].
-    ///
-    /// [`TrayIcon::available`]: super::TrayIcon::available
-    pub(super) reach: Option<std::sync::Arc<Reach>>,
 }
 impl ksni::Tray for RinchKsniTray {
     fn id(&self) -> String {
@@ -57,9 +53,9 @@ impl ksni::Tray for RinchKsniTray {
     }
 
     /// A primary click on the tray icon: the `on_activate` callback, or show
-    /// the window.
+    /// the window, with the click's activation token (#3115).
     fn activate(&mut self, _x: i32, _y: i32) {
-        run_activate(self.activate_id.clone());
+        run_activate(self.activate_id.clone(), click_token());
     }
 
     /// Right-click context menu.
@@ -67,26 +63,21 @@ impl ksni::Tray for RinchKsniTray {
         build_ksni_menu(&self.menu_entries)
     }
 
-    /// No watcher (yet, or any more). Keep the service: it registers when
-    /// one appears (#2474).
+    /// No watcher (yet, or any more), or registering failed. Keep the
+    /// service: it registers when one appears (#2474). Whether the icon can
+    /// be shown is not ksni's to say: `availability::linux` asks the watcher
+    /// (#3119).
     fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
         tracing::info!(
             "tray item {:?}: no tray host is running ({reason:?}); \
              the icon will appear when one starts",
             self.id
         );
-        if let Some(reach) = &self.reach {
-            reach.registered(false);
-        }
         true
     }
 
     fn watcher_online(&self) {
         tracing::info!("tray item {:?}: a tray host started", self.id);
-        // ksni registers right after this, and says so if it could not.
-        if let Some(reach) = &self.reach {
-            reach.registered(true);
-        }
     }
 }
 

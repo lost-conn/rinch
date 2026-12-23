@@ -1,10 +1,11 @@
 //! #626 / #691 — `max-content`, `min-content`, `fit-content` and `stretch`.
 //!
 //! All four parse (#626). Since #691 they **lay out** on `width`, `height` and
-//! `flex-basis`: `DimensionValue::to_taffy` hands Taffy 0.14 its own keyword,
+//! `flex-basis`, and since #1275 on `min-*`/`max-*`: `DimensionValue::to_taffy`
+//! hands rinch's Taffy fork its own keyword,
 //! and rinch resolves the keyword itself on the two kinds of box Taffy cannot
 //! see it on — an atomic inline, which rinch computes as a Taffy *root*
-//! (`ifc.rs`, `resolve_root_width_keyword`), and an out-of-flow box whose
+//! (`ifc/inline_block_measure.rs`, `resolve_root_width_keyword`), and an out-of-flow box whose
 //! containing block is the viewport (`out_of_flow/size.rs`, `stretch` only).
 //! `intrinsic_sizing_twin_tests.rs` is the Chrome 153 twin for all of that.
 //!
@@ -12,14 +13,15 @@
 //!
 //! - the **computed-style** fixtures — the keyword survives conversion, the two
 //!   function/alias spellings land where they should;
-//! - the **`min-*`/`max-*`** half, which still lays out as `auto`: Taffy 0.14
-//!   stores `min_size`/`max_size` as `LengthPercentageAuto`, which has no
-//!   keyword at all (`min_and_max_keywords_still_lay_out_exactly_like_auto`
-//!   is the deviation record, with Chrome's numbers in the table below);
-//! - two used-size gates that must treat a keyword as "no declared length"
-//!   (the IFC wrap tolerance and the `<textarea rows>` floor);
+//! - the **`min-*`/`max-*`** rows of the table below, which lay out since
+//!   #1275, when the fork's `min_size`/`max_size` became `Dimension`s that its
+//!   layout algorithms resolve (`min_max_sizing_keywords_tests.rs` has the
+//!   Chrome 159 cases in grid, flex, block and floats);
+//! - the used-size gate that must treat a keyword as "no declared length"
+//!   (the `<textarea rows>` floor; the IFC wrap width, which had a second
+//!   such gate until #3202, is `content_sized_wrap_width_tests.rs`);
 //! - the oracle table for the eleven #626 contexts, Chrome 150, now asserted
-//!   for every keyword row rinch implements (`width_and_height_rows_match_the_oracle`).
+//!   for every row (`every_row_matches_the_oracle`).
 //!
 //! # All four spellings really do parse
 //!
@@ -63,9 +65,8 @@
 //! Bold is where Chrome and `auto` disagree. The two halves are **mirror
 //! images**: the three content keywords agree with `auto` wherever `auto` is
 //! content-sized, and `stretch` wherever `auto` fills. Since #691 rinch gives
-//! the bold numbers on every `width`/`height` row; on the `min-*`/`max-*` rows
-//! it still gives `auto`'s, and that is what the diagnostic `from_stylo` prints
-//! for those properties is about.
+//! the bold numbers on every `width`/`height` row, and since #1275 on the
+//! `min-*`/`max-*` rows too.
 //!
 //! `min-content` and `max-content` coincide in this table because a single
 //! declared block offers no break opportunity. A second Chrome run with two
@@ -200,9 +201,9 @@ const CASES: &[(&str, &str, &str, &str)] = &[
 /// exists for: the same keyword on the box Taffy computes as a root is
 /// ignored, and the root fills its definite available space as `auto` does.
 ///
-/// The last half is rinch's mapping: `to_taffy` (`size`, `flex_basis`) hands
-/// over the keyword, `to_taffy_lpa` (`min_size`, `max_size`) cannot — Taffy's
-/// `LengthPercentageAuto` has no keyword at all.
+/// The last half is rinch's mapping: `to_taffy` hands over the keyword, for
+/// `size` and `flex_basis` and, since rinch's Taffy fork made them `Dimension`s
+/// (#1275), `min_size` and `max_size` too.
 #[test]
 fn taffy_lays_out_a_keyword_on_a_child_not_a_root_and_rinch_hands_it_over() {
     use taffy::prelude::*;
@@ -321,10 +322,6 @@ fn taffy_lays_out_a_keyword_on_a_child_not_a_root_and_rinch_hands_it_over() {
             "{k:?}: rinch hands Taffy the keyword itself"
         );
         assert!(v.to_taffy().is_sizing_keyword(), "{k:?}");
-        assert!(
-            v.to_taffy_lpa().is_auto(),
-            "{k:?}: a min/max size has no keyword representation in Taffy 0.14"
-        );
     }
 }
 
@@ -549,52 +546,20 @@ const ORACLE: [[(f32, f32); 5]; 11] = [
     ],
 ];
 
-/// Every `width`/`height` row of the table, every keyword, Chrome's number.
-/// The 15 bold cells among these 35 were `auto`'s number before #691.
+/// Every row of the table, every keyword, Chrome's number. The 15 bold
+/// cells of the seven `width`/`height` rows were `auto`'s number before #691,
+/// and the 7 of the four `min-*`/`max-*` rows before #1275.
 #[test]
-fn width_and_height_rows_match_the_oracle() {
+fn every_row_matches_the_oracle() {
     let mut checked = 0;
     for ((label, cb, ts, prop), want) in CASES.iter().zip(ORACLE) {
-        if prop.starts_with("min-") || prop.starts_with("max-") {
-            continue;
-        }
         for (k, want) in KEYWORDS.iter().zip(want) {
             let (doc, t) = build(cb, ts, prop, k);
             assert_eq!(size(&doc, t), want, "{label}, `{prop}: {k}`");
             checked += 1;
         }
     }
-    assert_eq!(checked, 7 * 5, "seven width/height rows, five values each");
-}
-
-/// The half #691 could not implement through Taffy: on `min-*`/`max-*` every
-/// keyword still lays out **exactly like `auto`**, because Taffy 0.14 stores
-/// `min_size`/`max_size` as `LengthPercentageAuto`, which has no keyword.
-/// A deviation record: three of these four rows disagree with Chrome (bold in
-/// the module doc's table), and this is the test that flips when they are
-/// implemented — a rinch-side measurement pass, #1275.
-#[test]
-fn min_and_max_keywords_still_lay_out_exactly_like_auto() {
-    let mut same = 0;
-    for (label, cb, ts, prop) in CASES {
-        if !(prop.starts_with("min-") || prop.starts_with("max-")) {
-            continue;
-        }
-        let (doc, t) = build(cb, ts, prop, "auto");
-        let control = size(&doc, t);
-        for k in &KEYWORDS[1..] {
-            let (doc, t) = build(cb, ts, prop, k);
-            assert_eq!(
-                size(&doc, t),
-                control,
-                "{label}, `{prop}: {k}`: a min/max keyword reaches Taffy as `auto`. If this \
-                 now differs, the min/max half is being implemented — flip this against the \
-                 oracle table."
-            );
-            same += 1;
-        }
-    }
-    assert_eq!(same, 4 * 4, "four min/max rows, four keywords each");
+    assert_eq!(checked, 11 * 5, "eleven rows, five values each");
 }
 
 /// rinch's `auto` agrees with Chrome's `auto` in **all eleven** contexts.
@@ -628,93 +593,6 @@ fn rinch_auto_agrees_with_chrome_auto_everywhere_in_the_table() {
         let (doc, t) = build(cb, ts, prop, "auto");
         assert_eq!(size(&doc, t), want, "{label}, `{prop}: auto`");
     }
-}
-
-/// The one place the substitution really did change layout, and the reason
-/// nothing else in this file could see it.
-///
-/// `ifc.rs` gives a **content-sized** box's text-layout pass 1px of slack
-/// (#120): such a box's width is its text's max-content width measured with no
-/// wrap and then floored to an integer pixel, so the pass that re-lays the text
-/// must be allowed up to 1px more than the content box or it re-wraps at a space
-/// inside a box that was sized for one line — the box unchanged, the glyphs on
-/// two.
-///
-/// That gate asks "was this box content-sized", which is a **used size**
-/// question, so an intrinsic keyword must answer yes. It read the *specified*
-/// value (`matches!(cs.width, DimensionValue::Auto)`) until this PR, which was
-/// harmless while `max-content` became `Auto` at conversion and became a live
-/// regression the moment the keyword survived. Found in review of #690, not by
-/// this file — every other case here holds a **declared block child**, so no
-/// inline formatting context is built and the tolerance is never consulted.
-///
-/// Both assertions are rinch against itself, so neither pins a font: `auto` and
-/// `max-content` shrink-wrap to the same box, so they must be handed the same
-/// `max_width`; and that `max_width` must be the content box plus exactly the
-/// 1px tolerance. Against the `is_auto()` spelling the two differ by 1.0.
-#[test]
-fn a_content_sized_box_keeps_its_one_pixel_wrap_tolerance() {
-    /// `(text_layout.max_width, the IFC root's content-box width)`.
-    fn measure(width_decl: &str) -> (f32, f32) {
-        let mut doc = RinchDocument::new();
-        let body = doc.body();
-        let cb = doc.create_element("div");
-        doc.set_attribute(cb, "style", "width: 800px");
-        doc.append_child(body, cb);
-        let t = doc.create_element("span");
-        doc.set_attribute(
-            t,
-            "style",
-            &format!(
-                "display: inline-block; line-height: 20px; font-size: 16px;                  padding: 0; border: 0; width: {width_decl}"
-            ),
-        );
-        doc.append_child(cb, t);
-        let txt = doc.create_text("the quick brown fox jumps over the lazy dog");
-        doc.append_child(t, txt);
-        doc.resolve_layout(VW, VH);
-
-        // Which node owns the Parley layout depends on the anonymous-box
-        // machinery (#592 made an inline-block a block container), so find it
-        // rather than assume — but only inside the box under test. The
-        // containing block is an IFC root too (the inline-block is an atomic
-        // inline on its line), and its own width is declared, so it is
-        // *correctly* given no tolerance and would mask the one being measured.
-        let mut stack = vec![t.0];
-        let mut roots: Vec<(u64, f32, f32)> = Vec::new();
-        while let Some(id) = stack.pop() {
-            let n = &doc.tree.nodes[id];
-            if let Some(tl) = n.text_layout.as_ref() {
-                roots.push((id, tl.max_width, n.layout.width));
-            }
-            stack.extend(n.children.iter().copied());
-        }
-        assert_eq!(
-            roots.len(),
-            1,
-            "expected exactly one IFC text root inside the inline-block, got {roots:?}"
-        );
-        let (_, max_width, box_width) = roots[0];
-        (max_width, box_width)
-    }
-
-    let (auto_mw, auto_box) = measure("auto");
-    let (kw_mw, kw_box) = measure("max-content");
-
-    assert!(
-        (auto_box - kw_box).abs() < 0.01,
-        "control: both spellings shrink-wrap to the same box ({auto_box} vs {kw_box})"
-    );
-    assert!(
-        (auto_mw - kw_mw).abs() < 0.01,
-        "`width: max-content` is content-sized exactly as `auto` is, so it must get the \
-         same wrap tolerance: auto gave max_width {auto_mw}, max-content gave {kw_mw}"
-    );
-    // And state the tolerance itself, so this cannot pass by both sides being 0.
-    assert!(
-        (kw_mw - kw_box - 1.0).abs() < 0.01,
-        "the content-sized tolerance is 1px: max_width {kw_mw} over a {kw_box} content box"
-    );
 }
 
 /// A float shrink-wraps its content (CSS 2.1 §10.3.5): Chrome 150 gives

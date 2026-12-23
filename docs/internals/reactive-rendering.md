@@ -569,6 +569,17 @@ The closure syntax `{|| expr}` tells the macro to create an Effect that:
 2. Tracks which signals are read inside the closure
 3. Re-runs and updates only that DOM node when those signals change
 
+The value may be any `Display` type. The effect formats it into a scratch
+buffer per thread (`rinch_core::dom::with_formatted`, #3275), so formatting
+allocates nothing once the buffer has room: return a `&'static str`, a value
+the app owns, or a type whose `Display` formats straight from the signal,
+rather than building a `String` in the closure. An identical write is a no-op in the
+document, and a `style:`, `class:` or style shorthand binding that re-runs with
+the value the node already holds writes nothing at all (#3389): each compares
+with the node, never with what the binding last wrote. See
+`docs/internals/memory.md` ("`rsx!` reactive bindings", "Unchanged runs below
+the macro").
+
 Without the closure, expressions like `{count.get()}` are captured once at initial render and never update.
 
 ### How It Works
@@ -694,7 +705,7 @@ Three things it deliberately does not do.
   hit testing hits it too. A closed overlay with no visible descendant is
   skipped whole by paint and the stacking collector (**#2137**), so it costs a
   frame nothing.
-  `rinch/src/app/overlay_animation_audit_tests.rs` holds one fixture per overlay
+  `rinch/src/app/tests/overlay_animation_audit_tests.rs` holds one fixture per overlay
   and fails the moment a transitioned property starts changing on a reveal pass.
   **The close animates too** (#413, #759): `TransitionProperty::Visibility`
   interpolates by css-values-4's rule (every progress strictly between 0 and 1
@@ -732,12 +743,25 @@ Three things it deliberately does not do.
   mid-close works because §3 item 3 is implemented now (#693,
   `transition::cancel_unmatched_transitions`): a running transition whose
   property no longer matches `transition-property` is cancelled on the next
-  cascade of its node. The #912 pause applies from the close, so a spinner
+  cascade of its node. *Matches*, not *transitions*: an item of `0s` still
+  matches its property, and so does the initial `all 0s` of a node that
+  declares no `transition`. So `transition: width 0s`, a list of only `0s`
+  items, or no declaration leaves a running `width` transition running, as in
+  Chrome, while `none` or `opacity 0s` cancels it (#3416;
+  `crates/rinch/tests/it/transition_zero_list_3416.rs`). Before, a list of only
+  `0s` items was dropped as no list at all, which cancelled, while
+  `opacity 1s, width 0s` did not. The cascade reads the full list
+  (`TransitionSpec::extract_from_stylo`) only for a node whose list can start a
+  transition (`TransitionSpec::list_can_start`) or that has one running; every
+  other node carries none, so the initial `all 0s` costs nothing. A new target
+  under such a list cancels by §3 item 4.2 (no combined duration). The reopen
+  still cancels a pending `visibility` hide when the shown state declares no
+  `transition`: its current value is already `visible`, which is §3 item 4.1. The #912 pause applies from the close, so a spinner
   slides out frozen — what a browser does with the same CSS.
 - **A `@keyframes` animation on a hidden element does not run either**
   (**#747**), and that one is not only a paint question: the desktop frame clock
   schedules another frame whenever `tree.animations.active_animations` holds a running
-  (not paused) animation (`app/event_dispatch.rs`), so a `Loader` in a
+  (not paused) animation (`app/about_to_wait.rs`), so a `Loader` in a
   `display: none` panel kept an app rendering at full rate with nothing on
   screen moving. css-animations-1 §3 is
   stricter than the transition rule it sits beside — an element that is not
@@ -820,7 +844,7 @@ Three things it deliberately does not do.
   finishing tick) starts no transition and jumps; the previous cascaded value
   it would start from is not kept anywhere.
   `tests/it/animation_and_transition/finished_animation_no_fill_783_tests.rs` is the pin, and
-  `perf_counter_baselines::transform_animation_tick_beside_finished_one_shots`
+  `perf_counter_baselines::animation::transform_animation_tick_beside_finished_one_shots`
   pins the frame. A caller of `animation::tick_animations` alone (several
   tests do) gets the marker but owns the restyle. **The component library declares the pause itself** (#912):
   `.rinch-drawer__root--hidden *`, a closed `.rinch-popover__dropdown`'s
@@ -832,7 +856,7 @@ Three things it deliberately does not do.
   is the exact complement of the rule making the dropdown visible (Stylo and
   Chrome both match it). A closed drawer holding a `Loader` now asks for no
   frames and resumes where it paused on open — pinned by
-  `perf_regression_tests::a_loader_in_a_closed_drawer_idles` and
+  `perf_regression_tests::loaders_and_drawers::a_loader_in_a_closed_drawer_idles` and
   `paused_animation_frames_tests::a_loader_in_a_closed_drawer_idles_and_resumes_where_it_paused`.
   A browser stops the spinner during a popover's or hover card's 150ms
   fade-out, since the pause lands when the dropdown starts to close. **No
@@ -1042,6 +1066,49 @@ in its module doc). The implicit stop is re-read on every cascade of the node
 (#781, above), so a base width changed mid-animation is followed
 (`a_base_width_changed_mid_animation_is_re_read`).
 
+**A transition starts between any two length-like values, whatever their
+kinds** (#2051). `transition::diff::diff_animatable` compares `width`,
+`height`, `padding-*`, `margin-*`, `border-*-width`, the corner radii and
+`background-position` by `AnimatableValue::same_computed_value`, the test a
+running transition's end value is compared with, so percentage → percentage,
+length ↔ percentage (a `calc()`, as above) and `0` → a percentage all start
+one, as in Chrome. It used to start `width`/`height`/`margin` only between two
+lengths and to compare padding, border widths and radii by `to_px()`, which
+reads a percentage as 0: a meter whose fill is a percentage of its track never
+eased. The differ decides only that the value changed; whether that starts a
+transition is `start_transitions`' question (`AnimatableValue::transitionable`,
+#3320). So `auto` against a length is a change too: it starts nothing, and
+cancels a running transition so the new value stands (before, a transition
+retargeted to `auto` went on writing its lengths until it finished). A size
+written with `min()`/`max()`/`clamp()` is held as its large-basis
+linearization (`from_stylo/calc.rs`), so a change between two of them eases
+between those, the same approximation static layout uses. Pins:
+`crates/rinch/tests/it/transition_percentages_2051.rs`.
+
+**`min-*`/`max-*`, the insets, the gaps and `flex-basis` transition**
+(#3399). `transition::layout_props` reads each from a `ComputedStyle` and
+writes it back, for the differ, `apply_value_to_style`, an implicit keyframe
+stop (`keyframes::base_style_value`) and the presented value
+(`visible::presented`); `stop_values` reads them from an authored stop. Each
+keyword travels as a keyword, so it never interpolates with a length and the
+change applies at once (as for `width: auto`, #2051): `auto`, `max-*: none`
+(held as `DimensionValue::Auto`), `flex-basis: content` and the sizing
+keywords, and a gap's `normal`. `ComputedStyle::gap_row` holds `normal` as the
+`0` it lays out as, so `gap_row_normal`/`gap_column_normal` keep the keyword,
+and `layout_props` carries a gap as a `LengthPercentageAuto` whose `Auto` is
+`normal`. Written back, a size or gap below zero (an overshooting easing) is
+clamped to `0`; an inset is not. The insets make `covers_inset` true, so a
+node whose `transition` covers one (`all` included) declines the `set_style`
+inset fast path and takes the cascade, where the transition starts.
+`TransitionSpec::extract_from_stylo` now expands **every** shorthand in
+`transition-property` to the longhands it carries (`inset`, `gap`, `padding`,
+`margin`, `border-width`, …; only `background-position` and `border-radius`
+were expanded, by name), and `find_matching_spec` takes the **last** item
+naming a property, itself, by a shorthand or by `all` (css-transitions-1
+§2.1): it took the first exact match, then `all`. So a `0s` item is kept in a
+list that has another transitioning item, since being last it turns that
+property off. Pins: `crates/rinch/tests/it/transition_layout_props_3399.rs`.
+
 **A `transform` transitions and animates by function list, not matrix entry by
 entry** (#414). `TransformValue` keeps the list it was composed from
 (`functions`; paint, hit testing and layout still read only the composed
@@ -1099,7 +1166,7 @@ nothing else does. Pin: `rinch/tests/it/ui_clock_2842.rs`.
 
 **The 3D transform functions are drawn flat** (#405; they used to compute to the
 identity, `translate3d` aside). A list holding any of them is composed as 4×4
-matrices (`transition::transform::Mat4`) and **only the result** is flattened —
+matrices (`transition::transform::mat4::Mat4`) and **only the result** is flattened —
 applied to `z = 0`, divided by `w`, `z` dropped, which is what Chrome draws with
 no `perspective`/`preserve-3d` ancestor — so `rotateX(60deg)` halves the height
 and `perspective(100px) translateZ(10px)` magnifies by 100/90; a plane at or
@@ -1118,7 +1185,7 @@ like Chrome's, takes the shorter arc), `perspective(d)` as `1/d`, and
 `matrix3d()` pair) whose 4×4 is not a 2D matrix is decomposed in 3D before
 anything is flattened — css-transforms-2's decomposition in Chromium's form, a
 2D end still by the 2D one, the quaternion slerped the shorter way — and kept
-as a `matrix3d()`, z included (#989, `transform::interpolate_mat4`); such lists
+as a `matrix3d()`, z included (#989, `transform::mat4_interpolation::interpolate_mat4`); such lists
 "hold still" only when their 4×4s are equal, so `scaleY(0.5)` →
 `rotateX(60deg)` transitions. Not Chrome's: the `perspective` and
 `transform-style` properties do nothing; a projective result (`perspective(200px)
@@ -1164,8 +1231,10 @@ cascade itself starts or ends is put on `Animations::animated_recascade`, and
 `color` transition starts in hands its children the *start* colour, not one
 frame of the end colour.
 
-Only what needs it: a `font-size` sample always, a `color` sample only on a
-node with an element child (a generated box included). A text child takes its
+Only what needs it: a `font-size` sample always, a `color` sample, or one of
+SVG's inherited paint properties (`fill`, `stroke`, their opacities,
+`stroke-width` and the dashes, #3308), only on a node with an element child
+(a generated box included). A text child takes its
 colour from its parent's `ComputedStyle` at paint, which the tick wrote
 already, so a button whose text is its own pays no per-frame restyle. The
 restyled children's colour change re-shapes nothing
@@ -1188,3 +1257,177 @@ t = 0 until then (`ActiveAnimation::elapsed_ms`), and `resolve_layout` starts
 every pending one at its own time (`NodeTree::start_pending_animations`). See
 `docs/src/architecture/rendering-pipeline.md`.
 
+
+### An animation draws only what changes, and sleeps until it does (#3318)
+
+A tick used to write every running animation's sample into `computed_style`,
+mark its node dirty and ask the shell for a redraw, every turn of the loop,
+however little it moved. rinchmon scrolls a 600-sample history graph with
+`transform: translateX` at less than a device pixel a second, and rinch painted
+it 142 times a second on a 144 Hz display.
+
+Now `animation::tick` (`tick_node`) compares each running sample against the
+value the node **presents** (`animation::visible::Judge::differs`, against what
+`computed_style` holds, so motion below the threshold accumulates and nothing
+drifts) and writes the node's samples only when one of them would be drawn
+differently. A node it writes, or whose animation ended, goes into
+`Animations::ticked`; one it does not is left untouched: no `PAINT` or
+`LAYOUT` flag, no `region_generation` bump, no text re-measure, no inherited
+re-cascade. Paused samples and the settled fill are constant and are still
+re-applied quietly, as before; a tick that rebased a node's stops or wrote a
+finishing fill always draws.
+
+What "drawn differently" means, per family (the module doc of
+`animation/visible.rs` has the reasoning):
+
+| family | judged |
+|---|---|
+| colours (incl. SVG `fill`/`stroke` colours) | RGBA8, exactly (interpolation already rounds to it) |
+| `opacity`, `fill-opacity`, `stroke-opacity` | the alpha rounded to 8 bits |
+| `transform` (outside an `<svg>`) | the composed matrix, as paint composes it (`paint::compose_transform_parts`), by how far it moves the box's corners and, when the linear part changes, any point within a viewport's diagonal of the origin, in device px with every ancestor's stretch and the display scale applied; under the tolerance is the same frame |
+| box lengths (width, height, padding, margins, border widths, radii, background position) | the change, a percentage resolved against the larger of the node's and its parent's box, in device px, against the same tolerance |
+| SVG lengths inside an `<svg>`: `stroke-width`, `stroke-dashoffset`, `cx`, `cy`, `r`, `rx`, `ry`, `x`, `y`, a shape's `width`/`height` (#3344) | the change in user units, times the largest stretch of the map from the element's user space to its `<svg>`'s box (`paint::svg::user_units`: the `viewBox` and every `transform` from the `<svg>` down, the element's own included), in device px with the `<svg>`'s ancestors' stretch and the display scale, against the same tolerance. A dash offset is in `pathLength` units, times the shape's real length over `pathLength`; a `stroke-width` change counts its miter tips (`stroke-miterlimit / 2` times the change). Exact when a percentage changes, for a `non-scaling-stroke`'s lengths, and when the map is not known (a nested `<svg>`; a `fill-box`/`stroke-box` transform on the element or a group above it, whose origin moves with the geometry) |
+| `font-size`, `visibility`, `stroke-dasharray` (a change of one entry moves the n-th dash by n times it), `d`, SVG non-colour paints, and a `transform` or any other length of an element inside an `<svg>` | exactly: any change is drawn |
+
+The tolerance is `animation::visible::DEFAULT_TOLERANCE_PX`, a quarter of a
+device pixel: the precision both renderers already place content at (four
+horizontal glyph positions in the GPU glyph atlas, whole pixels for the
+software renderer's glyphs, tiny-skia's four sub-samples a pixel). An app sets
+another, or `0` for every change, with
+`RinchDocument::set_animation_motion_tolerance`. Layout that multiplies a
+length (an `aspect-ratio` child, a child sized at several hundred percent) can
+show a change a little before the tolerance says, and transformed content
+further than a viewport's diagonal from its origin is not looked at.
+
+**When to come back.** After writing, the tick asks
+`animation::schedule::next_change_ms` when the node next needs a tick, and keeps
+the soonest over all nodes in `Animations::next_tick_due_ms`
+(`RinchDocument::animation_next_tick_due_ms`). It samples ahead in steps of
+`SCAN_STEP_MS` (a 240 Hz frame) for up to `SCAN_HORIZON_MS` (250 ms), merging
+the node's animations last-writer-wins and asking the judge at each sample, so
+every easing is exact (`steps()`, an overshooting `cubic-bezier`, `linear()`)
+without solving any of them; each sample is a keyframe interpolation, no
+restyle or paint. The answer is also never later than an animation's next
+**boundary**: the end of its delay, of its iteration, of its active duration.
+The tick at the end writes the fill or hands the cascaded values back
+(#782, #783), and it happens on time though the frames before it drew nothing.
+A pending animation (#768) answers the next step; paused and settled ones
+answer nothing.
+
+**The shell.** The `AboutToWait` arm dirties the scene and asks for a redraw
+when the tick of animations or transitions drew (`RinchApp::animation_tick_drew`,
+over `Animations::ticked` and `transitions_ticked`), not because one is
+running. `RinchApp::animation_deadline` turns the due
+time into an instant on rinch's clock, and the shells fold it into their timed
+wake: the desktop's `tick_caret_blink` (`ControlFlow::WaitUntil`),
+`RinchContext::next_wake`, and the Android loop's poll timeout. It is `None`
+while the last tick drew: the redraw is presented and the turn after it ticks
+again at the display's pace, so a fast animation still draws every frame and
+no timer wakes the loop between vsyncs.
+
+### Transitions are paced the same way (#3344)
+
+Until #3344 transitions ticked and drew every frame while they ran. rinchmon's
+dials ease a `pathLength="100"` dash's `stroke-dashoffset` for 250 ms on each
+new value, once a second, and each ease drew about 35 frames at 144 Hz: 12.8 %
+CPU for a value that moves its dash end a few pixels.
+
+`transition::tick` (`tick_transitions`, moved out of `transition/mod.rs`) now
+judges a node's samples as `animation::tick` does: the node's transitions are
+sampled, and the samples are written only when one would be drawn differently
+(`Judge::differs`) or a transition completed, all of the node's together, so
+what a node shows is always one moment of its transitions. A node written goes
+into `Animations::transitions_ticked`, the twin of `ticked`; the colour and
+`font-size` re-cascade (`animated_recascade`) and the text re-measure are owed
+only for those nodes. A transition that completes always writes its end value
+(and `transform: none` back), so the end is exact.
+
+After the node's tick, `transition::tick::next_change_ms` looks ahead with the
+same sampler (`animation::schedule::first_change_ms`, `SCAN_STEP_MS` steps up
+to `SCAN_HORIZON_MS`), bounded by each remaining transition's begin (the end of
+its delay) and end, into `Animations::transitions_due_ms`.
+`RinchDocument::animation_next_tick_due_ms` answers the sooner of it and the
+animations' due time, so `RinchApp::animation_deadline` sleeps until a
+transition's next visible change or its end, exactly as for an animation, and
+the turn at the end draws it on time. The rate cap and the hidden-window pause
+already held transitions back (`begin_animation_turn` gates both ticks); they
+now also share the look-ahead: under a cap `change` is the look-ahead's answer,
+not "now" for any running transition.
+
+The judge's SVG rule is what makes the dial cheap: before #3344 every SVG
+length was exact, so a dash that moved 0.01 px drew. The `<svg>`'s HTML
+ancestors' stretch is the judge's `scale` as before; an SVG ancestor's
+transform is left out of it (`is_svg_content`), since `user_units` composes it
+with its origin and reference box as paint does.
+
+Measured on the issue's dial (`ANIM_PROBE_DIAL=1 cargo run --release -p
+anim-scroll-probe`), and pinned by
+`crates/rinch/src/app/tests/transition_pacing_tests.rs`: see the PR (#3344's) for
+the numbers.
+
+Tests: `animation/visible_tests.rs` (the judge, per family, on both sides of
+each threshold), `tests/it/animation_and_transition/animation_frame_skip_3318_tests.rs`
+(skipping, the due time, the boundaries, tolerance `0`, the display scale),
+`crates/rinch/src/app/tests/animation_clock_tests.rs` (no redraw and a deadline on
+the shell's turns), and `perf_counter_baselines::animation::transform_animation_tick_below_the_tolerance`
+(the skipped tick's whole frame).
+
+### Hidden windows and the rate cap (#3328, #3329)
+
+Both live in `crates/rinch/src/app/animation_clock.rs`, around the
+`AboutToWait` arm's tick. `RinchApp::begin_animation_turn` decides whether this
+turn may tick transitions and animations at all; a turn that may not clears
+`Animations::ticked` so `animation_tick_drew` reads `false`.
+`end_animation_turn` records the animation clock of a turn that drew, the
+cap's last frame.
+
+**Hidden** (`AnimationClockState::occluded` / `withdrawn`). The desktop shell
+sets `occluded` from `WindowEvent::Occluded`, `withdrawn` from
+`hide_window`/`show_window` (a show clears `occluded` too: the window gets a
+new surface, whose state its first events report). Android sets `occluded`
+on `TerminateWindow`/`InitWindow`; an embedder calls
+`RinchContext::set_occluded`. A hidden window does not tick and
+`animation_deadline` is `None`, so it holds no timed wake.
+
+The timeline is **not** paused. Chrome keeps a hidden tab's document
+timeline running and its animations jump forward when it is shown; rinch
+does the same: the first tick after the show samples `animation_now_ms()` as
+any tick does, which writes the current sample, or the fill and the
+`Animations::ticked` entry of an animation that ended meanwhile, and
+completes transitions. Rebasing start times (pausing) was rejected: it would
+make a hidden window's state depend on how long it was hidden, which neither
+the web nor CSS defines, and it would move `animationend`-time logic in apps
+that read the clock. `set_animate_while_hidden(true)` is the escape hatch.
+
+The `Occluded` events come from the winit fork (`rinch-3328-occluded`):
+Wayland's `xdg_toplevel` `suspended` state, X11 `UnmapNotify`/`MapNotify`
+besides `VisibilityNotify`, and Win32 `SIZE_MINIMIZED`. Upstream winit sends
+none of these three.
+
+**The cap** (`animation_policy::set_max_animation_rate`, a UI-thread
+`Cell`, set from `App::max_animation_rate` at start). With a cap, a turn may
+tick when `now >= last_frame + 1000 / hz`, or when an end is due
+(`RinchDocument::animation_next_end_ms`: a pending animation, the end of a
+finite run, of an infinite one with no duration, and every transition's end).
+The deadline becomes `min(end, max(change, last_frame + interval))`, where
+`change` is now when the tick drew, otherwise `animation_next_tick_due_ms`
+(transitions' look-ahead included since #3344), and `None` once nothing runs.
+A turn the cap held did not tick, so that look-ahead may predate an animation
+or transition started or resumed since (`AnimationClockState::held_by_cap`):
+with one running, `change` is then now as well, and the cap's next frame ticks it (review of #3328/#3329:
+without this an animation started within one interval of a drawn frame had
+no wake). The rate is the app's; `last_frame_ms` is each window's, so each
+window is capped on its own. Without a cap nothing differs from #3318.
+
+**The end of a transition asks for its frame.** `tick_transitions` returns
+whether any transition is still running, so the tick that completed the last
+one used to dirty the scene and ask for no redraw; a visible window's last
+step hid it, a window shown after its transitions ended showed the start
+value. The arm now asks for a redraw whenever the turn drew; since #3344 the
+completing node is in `transitions_ticked`, which `animation_tick_drew` reads.
+
+Tests: `crates/rinch/src/app/tests/animation_policy_tests.rs` (fake clock and fake
+visibility: nothing ticks hidden, the catch-up frame, fills and transition
+ends on show, the escape hatch, withdrawn windows, the cap's frame count, its
+wake, ends on time, capped transitions, an animation started on a held turn,
+invalid rates).

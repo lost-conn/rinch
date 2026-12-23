@@ -25,7 +25,7 @@ impl DomLayout for RinchDocument {
     }
 
     /// The inline formatting context lays a `<br>` out as `"\n"`
-    /// (`ifc.rs`), one byte of the flat offsets every text query here takes.
+    /// (`ifc/`), one byte of the flat offsets every text query here takes.
     fn line_break_flat_bytes(&self) -> usize {
         1
     }
@@ -79,7 +79,7 @@ impl DomLayout for RinchDocument {
             found.push(rinch_core::dom::GeneratedFlatRange {
                 start: r.flat_start,
                 end: r.flat_end,
-                after: pseudo.is_generated_after,
+                after: pseudo.is_generated_after(),
             });
         }
         found.sort_by_key(|g| g.start);
@@ -207,7 +207,7 @@ impl DomLayout for RinchDocument {
     }
 
     /// From the IFC root's Parley layout: the box's positioned item is keyed by
-    /// its node id (`ifc.rs` pushes `InlineBox { id: child_id }`).
+    /// its node id (`ifc/` pushes `InlineBox { id: child_id }`).
     fn query_inline_box_caret(
         &self,
         node_id: u64,
@@ -356,11 +356,13 @@ impl DomLayout for RinchDocument {
             (None, None) => return Vec::new(),
         };
         let (ox, oy) = self.text_layout_origin(node_id);
+        // A text leaf's text is measured by its element's font (#3829).
+        let area = crate::text_query::leaf_content_area(node, |id| self.tree.nodes.get(id));
         // An IFC root's pieces are where its text is drawn: moved by a
         // relative inline element (#1425).
         let rects_of = |s: usize, e: usize| match &node.text_layout {
             Some(inline) => crate::text_query::selection_rects_for_inline(inline, s, e),
-            None => crate::text_query::selection_rects_for_layout(layout, s, e),
+            None => crate::text_query::selection_rects_for_leaf(layout, s, e, area),
         };
         let rects = rects_of(byte_a, byte_b);
         self.cut_generated(node_id, byte_a, byte_b, rects, rects_of)
@@ -386,6 +388,8 @@ impl DomLayout for RinchDocument {
             (None, None) => return Vec::new(),
         };
         let (ox, oy) = self.text_layout_origin(node_id);
+        // A text leaf's text is measured by its element's font (#3829).
+        let area = crate::text_query::leaf_content_area(node, |id| self.tree.nodes.get(id));
         // Where the text and the boxes are drawn: moved by a relative inline
         // element (#1425).
         let get = |id| self.tree.nodes.get(id);
@@ -397,16 +401,17 @@ impl DomLayout for RinchDocument {
                 selected_boxes,
                 get,
             ),
-            None => crate::text_query::selection_rects_with_boxes(
+            None => crate::text_query::selection_rects_with_boxes_for_leaf(
                 layout,
                 byte_a,
                 byte_b,
                 selected_boxes,
+                area,
             ),
         };
         let rects_of = |s: usize, e: usize| match &node.text_layout {
             Some(inline) => crate::text_query::selection_rects_for_inline(inline, s, e),
-            None => crate::text_query::selection_rects_for_layout(layout, s, e),
+            None => crate::text_query::selection_rects_for_leaf(layout, s, e, area),
         };
         self.cut_generated(node_id, byte_a, byte_b, rects, rects_of)
             .into_iter()
@@ -524,8 +529,20 @@ impl DomLayout for RinchDocument {
             .then(|| node.computed_style.font_family.clone())
     }
 
-    /// The computed `line-height` against the node's `font-size` (`normal`
-    /// is rinch's 1.2, `ComputedStyle::line_height_px`).
+    /// The element's computed `direction` (`ComputedStyle::direction_rtl`),
+    /// as of the last style pass; a text node answers its parent's.
+    fn computed_rtl(&self, node_id: u64) -> Option<bool> {
+        let mut node = self.tree.nodes.get(node_id)?;
+        if !node.is_element() {
+            node = self.tree.nodes.get(node.parent?)?;
+        }
+        node.has_been_styled
+            .then_some(node.computed_style.direction_rtl)
+    }
+
+    /// The computed `line-height` against the node's `font-size`; `normal`
+    /// is its primary font's normal line (`ComputedStyle::line_height_px`,
+    /// #3731), the height of an empty line in Chrome 159.
     fn line_box_height(&self, node_id: u64) -> Option<f32> {
         let node = self.tree.nodes.get(node_id)?;
         Some(node.computed_style.line_height_px())

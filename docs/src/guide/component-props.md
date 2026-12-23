@@ -30,6 +30,8 @@ Stack { gap: "md", p: "xl", maw: "600px",
 
 See [Style Shorthands](./rsx-syntax.md#style-shorthands) for the full list.
 
+Because every shorthand name is a style at a call site, a `#[component]` of your own cannot declare a prop with one of those names, or `style`, `class`, `ref` or `key`: it is a compile error asking for another name (issue #3304). See [A component prop cannot be named like a shorthand](./rsx-syntax.md#a-component-prop-cannot-be-named-like-a-shorthand).
+
 **Prop auto-wrapping:** The `rsx!` macro automatically wraps prop values. See [RSX Prop Transformation Rules](./rsx-syntax.md#prop-transformation-rules) — do NOT manually wrap in `Some(...)`.
 
 **All props are reactive:** Every component prop accepts a reactive closure `{|| expr}` in addition to a static value. When any prop uses a closure, the component automatically re-renders when the signals inside change:
@@ -206,6 +208,7 @@ The rich-text `Editor`'s props (`editor`, `content`, `read_only`, `spellcheck`) 
 | `error` | `String` | `""` | Error message; shows error styling |
 | `size` | `String` | `""` | xs, sm, md, lg, xl |
 | `disabled` | `bool` | `false` | |
+| `autofocus` | `bool` | `false` | The field's `autofocus` attribute (#2168): an opening `Popover`, `Modal` or `Drawer` moves the keyboard to it, and so does the page's first mount, as a browser does for `autofocus` |
 | `required` | `bool` | `false` | |
 | `radius` | `String` | `""` | One of `xs sm md lg xl`, rounding the field. Empty keeps the theme's default radius |
 | `input_type` | `String` | `""` | HTML input type ("text", "email", etc.) |
@@ -230,9 +233,9 @@ The rich-text `Editor`'s props (`editor`, `content`, `read_only`, `spellcheck`) 
 | `size` | `String` | `""` | |
 | `disabled` | `bool` | `false` | |
 | `required` | `bool` | `false` | |
-| `autosize` | `bool` | `false` | Grows `rows` to the controlled value's `\n`-line count, clamped to `[min_rows, max_rows]` (issue #715). Reactive only through `value_fn` |
-| `min_rows` | `Option<u32>` | `None` | Visible rows; sizes the control to that many lines. Defaults to 2 (HTML default) when unset. A larger CSS `min-height` wins |
-| `max_rows` | `Option<u32>` | `None` | Caps the control's height at that many lines via `max-height` (issue #715, fixed: the control's `rows` is a Taffy measure, not a `min-height`, so the cap can bind). The sheet's 60–120px size-step `min-height` still wins when it is taller than the cap — ordinary CSS `min` over `max`, not a bug |
+| `autosize` | `bool` | `false` | Sizes the control by its text with `field-sizing: content` (#3203): as tall as its lines as laid out, wrapped lines included, between `min_rows` lines (it replaces the size step's floor) and `max_rows` (past which it scrolls). Follows every value and width change. The floor and the cap are lines inside the field's own padding and border, under either `box-sizing`, and the app's own `min-height`/`max-height` still apply on top: the larger floor and the smaller cap win (#3264). In a browser without `field-sizing` (Firefox, Safari) `rows` is also kept at the value's `\n`-line count, so it grows by explicit lines only there |
+| `min_rows` | `Option<u32>` | `None` | Visible rows; sizes the control to that many lines. Defaults to 2 (HTML default) when unset. A larger CSS `min-height` wins. With `autosize`, the floor it never shrinks below (at most `max_rows`), in lines of its own text |
+| `max_rows` | `Option<u32>` | `None` | Caps the control at that many lines of its own text, inside its own padding and border (#715, #3264). Written as a line bound (`data-rinch-max-lines`, `rinch_core::dom::line_bounds`): rinch clamps the content height to it, rinch-web writes the matching `max-height` (the smaller of the app's own and the cap). A `min-height` still wins over it, the sheet's 60–120px size-step floor included when it is taller — ordinary CSS `min` over `max`, not a bug; with `autosize` that floor is gone, so every cap binds |
 | `value` | `String` | `""` | |
 | `value_fn` | `Option<ReactiveString>` | `None` | Reactive value binding (auto-wrapped) |
 | `oninput` | `Option<InputCallback>` | `None` | Receives `String` |
@@ -333,11 +336,11 @@ Custom Default: `toggle_visibility` defaults to `true`.
 | `id` | `String` | `""` | The trigger's `id`; empty generates a unique `rinch-field-{n}`. The trigger is a `div`, which a `for` cannot reach, so it names its label (`{id}-label`) in `aria-labelledby` and a press on the label focuses it; description/error as for `TextInput` (#2034) |
 | `description` | `String` | `""` | |
 | `error` | `String` | `""` | |
-| `placeholder` | `String` | `""` | |
+| `placeholder` | `String` | `""` | Shown when nothing is selected: `value` is `""` and no option has the value `""` |
 | `size` | `String` | `""` | |
 | `disabled` | `bool` | `false` | |
 | `required` | `bool` | `false` | |
-| `value` | `String` | `""` | |
+| `value` | `String` | `""` | `""` selects an option whose value is `""` (a "None" choice shows its label, as a native `<select>` does, #3132); with no such option it means nothing is selected |
 | `value_fn` | `Option<ReactiveString>` | `None` | Reactive value binding (auto-wrapped) |
 | `onchange` | `Option<InputCallback>` | `None` | Receives selected value as `String` |
 | `data` | `Vec<SelectOption>` | `[]` | The list of selectable options |
@@ -399,21 +402,47 @@ Enter and Space on it toggle the dropdown; the open list's keys are above.
 
 ### Slider
 
+A range input modelled on Mantine's Slider and the WAI-ARIA slider pattern. The
+slider is one Tab stop (`role="slider"` with `aria-valuenow`, `aria-valuemin`,
+`aria-valuemax`, and `aria-valuetext` when a `label` or `label_fn` formats the
+value). Keys: Right / Up one `step` up, Left / Down one step down, Page Up / Page
+Down by `large_step`, Home / End to the ends; a bound key is consumed even at the
+end of the range, and Ctrl / Alt / Meta chords are left to the app. Children
+are drawn inside the thumb (Mantine's `thumbChildren`).
+
+Under `direction: rtl` (a `dir="rtl"` on the slider or an ancestor, or the CSS
+property) the slider runs from `max` on the left to `min` on the right, as
+Chrome's range input does: the thumb, the bar and the marks are drawn from the
+right, a press reads the track from the right, and Left steps up and Right
+steps down (Up and Down are unchanged). The root has the class
+`rinch-slider--rtl` while it is drawn right to left. A change of direction is
+drawn as soon as the backend restyles, with no input needed.
+
+A controlled slider with no `onchange` still takes presses, drags and keys (and
+fires `onchange_end`), as Mantine's does, but shows the signal unchanged. For a
+read-only slider, set `disabled`.
+
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
-| `min` | `Option<f64>` | `None` | |
-| `max` | `Option<f64>` | `None` | |
-| `value` | `Option<f64>` | `None` | Static value |
-| `value_signal` | `Option<Signal<f64>>` | `None` | Direct signal binding |
-| `step` | `Option<f64>` | `None` | |
-| `size` | `String` | `""` | |
-| `color` | `String` | `""` | |
+| `min` | `Option<f64>` | `0` | |
+| `max` | `Option<f64>` | `100` | |
+| `value` | `Option<f64>` | `0` clamped to the range | Starting value of an uncontrolled slider (Mantine's `defaultValue`); ignored with `value_signal` |
+| `value_signal` | `Option<Signal<f64>>` | `None` | Controlled value: the slider shows it and `onchange` writes it. Without it the slider keeps its own value and moves with no callbacks |
+| `step` | `Option<f64>` | `1` | Values snap to `min + n * step`, rounded to the step's decimals (`0.1` steps give `0.3`, not `0.30000000000000004`). `0.0` is continuous |
+| `large_step` | `Option<f64>` | range / 10, at least `step` | Page Up / Page Down |
+| `size` | `String` | `"md"` | xs, sm, md, lg, xl |
+| `color` | `String` | `""` | Theme color name or CSS color |
 | `radius` | `String` | `""` | |
-| `disabled` | `bool` | `false` | |
-| `label` | `String` | `""` | Tooltip label format |
-| `show_label_on_hover` | `bool` | `false` | |
-| `label_always_on` | `bool` | `false` | |
-| `onchange` | `Option<ValueCallback<f64>>` | `None` | Receives `f64` |
+| `disabled` | `bool` | `false` | No pointer, no keys, no Tab stop, `aria-disabled="true"` |
+| `label` | `String` | `""` | Label text with `{value}` replaced (`"{value}%"`); empty shows the value |
+| `label_fn` | `Option<Rc<dyn Fn(f64) -> String>>` | `None` | Formats the label from the value; wins over `label`. Write the argument type: `label_fn: move \|v: f64\| format!("{v:.1} dB")` |
+| `show_label_on_hover` | `bool` | `true` | Show the label on hover, while dragging and with keyboard focus. Off together with `label_always_on`, there is no label |
+| `label_always_on` | `bool` | `false` | Always show the label |
+| `marks` | `Vec<SliderMark>` | `[]` | `SliderMark::new(value, label)`: a dot on the track (filled at or below the value) and an optional label under it |
+| `inverted` | `bool` | `false` | Fill the bar from the thumb to the end |
+| `thumb_label` | `String` | `""` | Accessible name (`aria-label`) |
+| `onchange` | `Option<ValueCallback<f64>>` | `None` | Each time the value changes: the press, each drag frame that lands on a new step (not every frame), each key step |
+| `onchange_end` | `Option<ValueCallback<f64>>` | `None` | Once when a drag ends (including a drag the runtime ends without a release: a healed missed release, a pointer cancel), and after each key step that moved the value. Put persistence and undo entries here |
 
 ---
 
@@ -1049,11 +1078,16 @@ to join it is a real choice and these three overlays make the opposite one from
 at their root, so one written inside another still answers Escape first, #803); see
 [Register at mount, or at open](./focus.md#the-dismiss-stack).
 
-*Outside clicks* are caught by an invisible full-viewport backdrop the component
-renders while it is open, one stacking level under its own panel, so a click on
-the overlay's own content still reaches the content. `Modal` and `Drawer` use
-their dimming overlay for this and always have; `Popover` gained one with the
-same PR. Each such backdrop carries `data-backdrop`
+*Outside clicks* on a `Popover` are a browser's light dismiss by default
+(#2168): a press outside it, of any button, closes it, and the press, its focus
+change and its click still reach what is under the pointer; nothing covers the
+page, so hover keeps working. That is what `popover="auto"` and Mantine's
+`Popover` do. The components that are modal, or that have no browser
+equivalent of that, catch the outside click with an invisible full-viewport
+backdrop rendered while open, one stacking level under their own panel, so a
+click on the overlay's own content still reaches the content; `Modal` and
+`Drawer` use their dimming overlay for this, and a `Popover` with
+`outside_press_passthrough: false` gets one. Each such backdrop carries `data-backdrop`
 (`rinch_core::events::BACKDROP_ATTRIBUTE`), so a press of **any** button outside
 dismisses, not only a left one. A custom overlay's own backdrop needs it too, or
 a right or middle press outside it is swallowed by the backdrop and does nothing
@@ -1069,11 +1103,13 @@ component stamps `data-trap-focus` on its root, and both backends cycle Tab and
 Shift+Tab within that element instead of walking the page. A *click* outside is
 untouched — the pointer is not trapped, as a *non-modal* dialog's is not.
 
-It also **moves focus into the overlay when it opens and gives it back when it
-closes**, because it is the prop that says the overlay is modal. `Modal` and
-`Drawer` focus their first control (or an `autofocus` one); `Popover` moves
-focus only for an `autofocus` child, which is the HTML popover API's rule rather
-than the dialog's. Closing restores the element that held the keyboard when the
+On `Modal` and `Drawer` it also **moves focus into the overlay when it opens
+and gives it back when it closes**, because it is the prop that says the
+overlay is modal: they focus their first control (or an `autofocus` one).
+`Popover` does both without a trap (#2168), as a browser's popover does: by
+default it moves focus only for an `autofocus` child (`initial_focus`), the
+HTML popover API's rule rather than the dialog's, and gives it back on close
+(`return_focus`). Closing restores the element that held the keyboard when the
 overlay opened, provided that element can still take focus, and unmounting while
 open does the same. A claim the user had already moved outside the overlay is
 left alone. Details, the nesting rule and the backend timing are in the
@@ -1243,7 +1279,8 @@ Custom Default: `with_close_button` defaults to `true`.
 
 ### Popover
 
-Custom Default: `close_on_click_outside` and `close_on_escape` default to `true`.
+Custom Default: `close_on_click_outside`, `outside_press_passthrough`,
+`close_on_escape`, `return_focus`, `flip` and `shift` default to `true`.
 
 `Popover` had **no close callback and no reactive open state** until #474, so
 neither dismissal prop had anywhere to send a request. Both `onclose` and
@@ -1254,40 +1291,98 @@ neither dismissal prop had anywhere to send a request. Both `onclose` and
 |------|------|---------|-------------|
 | `opened` | `bool` | `false` | |
 | `opened_fn` | `Option<ReactiveBool>` | `None` | Reactive open state (auto-wrapped) |
-| `position` | `String` | `""` | |
-| `offset` | `Option<i32>` | `None` | |
+| `position` | `String` | `""` | The side and alignment of the dropdown: `top`, `bottom` (the default), `left`, `right`, each with `-start` or `-end` |
+| `offset` | `Option<i32>` | `None` | The gap between target and dropdown, in px (8) |
 | `radius` | `String` | `""` | |
 | `shadow` | `String` | `""` | |
 | `with_arrow` | `bool` | `false` | |
 | `arrow_size` | `Option<f32>` | `None` | |
 | `arrow_offset` | `Option<f32>` | `None` | |
-| `close_on_click_outside` | `bool` | **`true`** | Renders a dismiss backdrop while open; a click on it invokes `onclose` |
+| `close_on_click_outside` | `bool` | **`true`** | A press outside the popover (its target and its dropdown), of any button, invokes `onclose` |
+| `outside_press_passthrough` | `bool` | **`true`** | That press still reaches what it landed on, as a browser's light dismiss does (#2168). `false` renders an invisible backdrop while open that takes it: the first click outside only closes the popover |
 | `close_on_escape` | `bool` | **`true`** | Escape invokes `onclose` while this is the innermost open overlay |
 | `width` | `String` | `""` | |
-| `z_index` | `Option<i32>` | `None` | Stacking level of the dropdown; its click-catching backdrop stays one below (defaults 100 / 99) |
-| `trap_focus` | `bool` | `false` | Tab cycles inside the popover (target + dropdown) while it is open (#474) |
+| `z_index` | `Option<i32>` | `None` | Stacking level of the dropdown; the backdrop of `outside_press_passthrough: false` stays one below (defaults 100 / 99) |
+| `trap_focus` | `bool` | `false` | Tab cycles inside the popover (target + dropdown) while it is open (#474); the focus then always goes back on close |
+| `initial_focus` | `String` | `""` | Where the keyboard goes on open (#2168): `"auto"` (or empty) to the dropdown's first `autofocus` element, and nowhere without one, as a browser's popover; `"first"` as a dialog, the `autofocus` element else the first focusable one; `"none"` leaves it where it is |
+| `return_focus` | `bool` | **`true`** | On close, the keyboard goes back to what had it when the popover opened, only while the focus is inside the popover or nowhere (#2168) |
+| `flip` | `bool` | **`true`** | Open on the opposite side when the dropdown does not fit on its own and fits there. `false` keeps `position`'s side, capping a top or bottom dropdown to the room there (it scrolls) |
+| `shift` | `bool` | **`true`** | Move the dropdown back inside the window along the target's edge when it runs past the window's edge. `false` keeps it aligned as `position` says |
+| `collision_padding` | `Option<f32>` | `None` | The space a shift or a cap keeps from the window's edge, in px (8) |
+| `auto_size` | `bool` | `false` | Cap the dropdown to the room it has on every side, as Mantine's `middlewares.size` does: a `left`/`right` one in width to the room beside the target, and any one on the cross axis to the window less `collision_padding`; it scrolls (#3662) |
+| `on_position_change` | `Option<ValueCallback<String>>` | `None` | Invoked with the position used (`"top-start"`, `"bottom"`, …) when a flip changes it, on an open or while open; never for the position the popover opens at (#3662) |
 | `onclose` | `Option<Callback>` | `None` | Invoked when the popover asks to close |
 
 Sub-components: **PopoverTarget** (no props), **PopoverDropdown** (no props).
 
+**Light dismiss** (#2168). With the defaults, a press outside an open popover
+closes it and goes on: on another button it clicks that button, on a field it
+focuses the field, on another popover's trigger it opens that popover. "Outside"
+is the DOM's outside: the target is inside (so a toggling trigger toggles once),
+and so is anything written inside the dropdown, a `Select`'s list, a menu, a
+nested popover and their own backdrops included. A press on a `Select`'s
+backdrop inside the dropdown closes the list, not the popover. A press outside
+two unrelated open popovers closes both. Desktop and web judge the press the
+same way, before it is delivered. An app that opens the popover from a control
+outside `PopoverTarget` should move that control into it: from outside, the
+opening control's press is an outside press that closes the popover before its
+click toggles it open again.
+
+**Focus** (#2168). The keyboard moves on open and goes back on close without
+`trap_focus`, as a browser's `popover` does, so a settings popover can put the
+caret in its first field with `TextInput { autofocus: true, … }`. A close made
+by a press elsewhere gives the focus back first, then the press moves it, so
+the field the user clicked keeps it. `initial_focus` and `return_focus` turn
+each half off.
+
+**Placement.** The dropdown is placed on each open and follows its target
+while open; `flip` and `shift` are Floating UI's middlewares of those names,
+both on as in Mantine's `Popover` and Chrome's own popups. CSS anchor
+positioning flips only when asked to, which is `flip: false`.
+
+While open it is placed again as Floating UI's `autoUpdate` does (#3662): when
+the target moves (a scroll, a card that moved), when the window changes size
+(so a dropdown that flipped up for want of room flips back once there is room
+again, a page scrollbar appearing or going included), and it is measured again
+when the target changes size or the dropdown's content changes height or wants
+more width (#3675). A closed popover watches none of this and costs nothing.
+Content that gets narrower narrows the dropdown with it (#3690), and it widens
+back, up to the width it opened at, when its content widens again or a
+shrink-to-fit width (`width: "auto"`) has more room where it now is (#3743).
+
 ### ContextMenu
 
-A right-click context menu. Its open state is managed internally; its props are
-the keyboard options below (#2170).
+A context menu that behaves as Chrome's native one does (#2170). Its open state
+is its own unless `opened_fn` gives it the app's.
 
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
+| `opened_fn` | `Option<ReactiveBool>` | `None` | Controlled mode: the app's own state says whether it is open. An open request then only calls `on_open` (which sets that state), and a close calls `on_close` |
+| `on_open` | `Option<ContextMenuOpenHook>` | `None` | Called with the point `(x, y)` before the menu opens, from a right press, the menu key or the handle; returning `false` cancels the open, as `preventDefault()` does. `rsx!` takes a `move \|x: f32, y: f32\| -> bool` closure |
+| `on_close` | `Option<Callback>` | `None` | Called on every close: Escape, an item, a press outside, the handle |
+| `disabled` | `bool` | `false` | The target gets no handler: its `contextmenu` goes on to an outer menu, or the text menu in a field. The handle opens nothing either |
+| `handle` | `Option<ContextMenuHandle>` | `None` | Open from code: `handle.open_at(x, y)` (viewport px; `false` when refused), `close()`, `is_open()`. A menu whose only child is its `ContextMenuDropdown` has no target and opens only this way, so one menu can serve many rows |
+| `open_on_menu_key` | `bool` | **`true`** | The menu key and Shift+F10 open it when the target, or something inside it, holds the focus; the first item is focused, as Chrome selects it. A right-press-opened menu focuses nothing. `false` still takes the key's `contextmenu`, so nothing else (an outer menu, a field's text menu) opens either |
+| `reopen_on_context_click` | `bool` | **`true`** | A right press elsewhere while open closes the menu and delivers the press again to what is under it: the same target re-opens at the new point, another target opens its own menu. In a browser too (#3488): the press focuses what is there, fires its `onmousedown`, and a spot with no handler gets the browser's own menu. A macOS Control-click, a pen's barrel button and a right press made while another button is held count as right presses (#3509). `false`: the press only closes. A left press outside always only closes, and reaches nothing |
+| `z_index` | `Option<i32>` | `None` | The menu's stacking level; `None` uses `--rinch-context-menu-z-index` (default **400**, above `Modal` 200 and `Notification` 300) |
+| `collision_padding` | `Option<f32>` | `None` (4px) | The distance kept from the window edges; `None` uses `--rinch-context-menu-collision-padding` (default 4px) |
+| `min_width` | `Option<f32>` | `None` (180px) | The panel's minimum width; `None` uses `--rinch-context-menu-min-width` (default 180px) |
 | `close_on_escape` | `bool` | **`true`** | Escape closes the menu and returns the focus to the element that held it when the menu opened. An open `DropdownMenuSub` takes Escape first and closes only itself |
 | `keyboard_nav` | `bool` | **`true`** | ArrowUp/ArrowDown/Home/End and type-ahead while open (see [Menus › Keyboard](menus.md#keyboard-in-rendered-menus)) |
 | `loop_focus` | `bool` | **`true`** | The arrows wrap at the ends (Chrome's menus: `arrow_key_selection_wraps`) |
 | `typeahead` | `bool` | **`true`** | A letter or digit moves to the next item whose label starts with it; a single match is activated (Chrome's `SelectByChar`) |
-| `on_key` | `Option<MenuKeyHook>` | `None` | Escape hatch: `Rc<dyn Fn(&KeyEventData) -> bool>` offered every key the open menu would see, first; `true` consumes it |
+| `on_key` | `Option<MenuKeyHook>` | `None` | Escape hatch: `Rc<dyn Fn(&KeyEventData) -> bool>` offered every key the open menu would see, first; `true` consumes it. In `rsx!`: `on_key: move \|k: &KeyEventData\| k.key == "x"` |
 
-The dropdown opens at the pointer and is kept inside the viewport: if it would
-run past the bottom or right edge it is shifted back by the overflow, 4px from
-the edge, and a menu taller than the viewport scrolls. The placement is CSS (a
-viewport-sized flex frame with spacers around the dropdown), so it is the same
-on the desktop and in a browser and costs no extra layout.
+The dropdown opens at the pointer and is placed by its **measured** size: it
+starts at the pointer when it fits to the right and ends there when it fits only
+to the left, and hangs from the pointer when it fits below and stands on it when
+it fits only above. A menu that fits on neither side opens toward the larger
+room and is shifted back by its overflow, `collision_padding` from the edge; a
+menu taller than the viewport scrolls. The placement is CSS (a viewport-sized
+flex frame with spacers around the dropdown) written from the measured size, so
+it is the same on the desktop and in a browser. The stacking level, minimum
+width and padding are stylesheet variables, settable from any ancestor or
+`:root` as well as through the props.
 
 Sub-components: **ContextMenuTarget** (no props), **ContextMenuDropdown** (no props).
 
@@ -1364,7 +1459,7 @@ Two consequences of that spelling:
 | `keyboard_nav` | `bool` | **`true`** | ArrowUp/ArrowDown/Home/End and type-ahead while open (see [Menus › Keyboard](menus.md#keyboard-in-rendered-menus)) |
 | `loop_focus` | `bool` | **`true`** | The arrows wrap at the ends (Chrome's menus: `arrow_key_selection_wraps`) |
 | `typeahead` | `bool` | **`true`** | A letter or digit moves to the next item whose label starts with it; a single match is activated (Chrome's `SelectByChar`) |
-| `on_key` | `Option<MenuKeyHook>` | `None` | Escape hatch: `Rc<dyn Fn(&KeyEventData) -> bool>` offered every key the open menu would see, first; `true` consumes it |
+| `on_key` | `Option<MenuKeyHook>` | `None` | Escape hatch: `Rc<dyn Fn(&KeyEventData) -> bool>` offered every key the open menu would see, first; `true` consumes it. In `rsx!`: `on_key: move \|k: &KeyEventData\| k.key == "x"` |
 
 **DropdownMenuTarget**, **DropdownMenuDropdown**, **DropdownMenuLabel**, **DropdownMenuDivider**: No props.
 

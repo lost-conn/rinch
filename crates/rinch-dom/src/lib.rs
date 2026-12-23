@@ -13,8 +13,12 @@
 pub mod animation;
 pub mod attr_name;
 mod calc_layout;
+pub mod color_scheme;
 pub mod computed_style;
+#[doc(hidden)]
+pub mod css_audit;
 mod dom_impl;
+mod field_sizing;
 mod float_wrap;
 mod floats;
 mod font_metrics;
@@ -39,17 +43,20 @@ mod list_marker;
 pub mod node;
 pub mod node_slab;
 mod out_of_flow;
+mod own_declaration;
 pub mod paint;
 pub mod perf;
 pub mod query;
 pub mod reduced_motion;
 pub mod replaced;
+pub mod scroll_snap;
 pub mod select;
 pub mod shaped_text;
 pub mod stacking;
 mod style_resolution;
 pub mod stylesheet;
 pub mod stylo_impl;
+mod svg_hints;
 pub mod svg_image;
 mod svg_sanitize;
 pub mod table_layout;
@@ -57,6 +64,7 @@ pub mod testing;
 mod text_leaf;
 pub mod text_query;
 pub mod text_residency;
+mod transform_box;
 pub mod transition;
 pub mod visibility;
 mod webkit_box;
@@ -65,12 +73,13 @@ pub use computed_style::{ComputedStyle, SharedComputedStyle};
 pub use dom_impl::RinchDocument;
 pub use ifc::{HangStats, TreeCheckVerdict};
 pub use node::{
-    Animations, AtomicInlineCaches, Attributes, BlockStructure, DirtyFlags, DisplayMode,
-    ElementCounts, ElementData, FormControlMeasure, IfcState, IfcTextRange, ImageMeasure,
-    InlineFlowRole, InlineLayout, Interaction, Invalidation, LayoutBoxId, LayoutBoxKind,
-    LayoutResult, LayoutTree, Node, NodeContext, NodeKind, NodeTree, OutOfFlowState, PaintDamage,
-    PaintFeatures, PendingImages, ReplacedMeasure, ScrollState, SpellingMarks, TextData,
-    TextMeasure, first_legend_child, node_is_disabled, node_is_disabled_in_tree,
-    tag_is_disableable,
+    A11yChanges, Animations, AtomicInlineCaches, Attributes, BlockStructure, ContentSizing,
+    DirtyFlags, DisplayMode, ElementCounts, ElementData, FormControlMeasure, IfcState,
+    IfcTextRange, ImageMeasure, InlineFlowRole, InlineLayout, Interaction, Invalidation,
+    LayoutBoxId, LayoutBoxKind, LayoutResult, LayoutTree, Node, NodeContext, NodeKind, NodeTree,
+    OutOfFlowState, PaintDamage, PaintFeatures, PendingImages, ReplacedMeasure, RootScrollStyle,
+    ScrollState, SnapEventKind, SnapEventRecord, SnapRecord, SpellingMarks, TextData, TextMeasure,
+    effective_tabindex, first_legend_child, node_is_disabled, node_is_disabled_in_tree,
+    node_tabindex, tag_is_disableable, tag_is_focusable,
 };
 pub use style_resolution::{ComputedStyleSharing, StyloStyleSharing};

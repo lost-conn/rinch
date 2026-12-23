@@ -153,7 +153,7 @@ attribute a node's spec neither declares nor keeps is dropped by validation
 A textblock keeps the same attributes (same names, bounds and paste rule), written on
 its own element (`<p data-role="note">`) and on its host element, so an app's
 stylesheet can select on them: `p[data-role="note"]`, `p[data-role="note"] + p`
-(`:has()` does not work on the desktop). Set or remove one on every textblock of the
+or, on the editor, `:has(> p[data-role="note"])`. Set or remove one on every textblock of the
 selection with `EditorHandle::set_block_data_attr(name, Some(value) | None)`, read the
 shared value with `EditorHandle::block_data_attr(name)`; in a plugin or a command,
 `commands::set_block_data_attr`, `commands::block_data_attr` and
@@ -185,6 +185,8 @@ where the table says otherwise:
 | A paste of several blocks at a block's start, or over all its text | the first takes the pasted block's if that is its element (none, when it has none); if it is another, it keeps what it had, unless that went on with the text after the paste |
 | A paste that leaves a block only a later block's text, where the two are different elements | the pasted block's if that is its element, else none |
 | A paste at a block's start that turns it into another element (a pasted heading) | it has the pasted block's |
+| A paste in a heading's middle that ends in paragraphs (the heading's text after it stays a heading) | the heading's tail follows the split choice, as at Enter |
+| A closed slice (whole list items or table rows from `replace_selection`) that leaves an empty block at the paste point | the empty block has none; the block's text keeps them |
 | Pasting lines of plain text into one block | new blocks as that many Enters would make them, the app's choice included |
 | Pasting lines over two blocks | the lines follow the first block's Enter rules; the text left of the second keeps the second's |
 | Copying all of one block's text | the copy carries the block and its attributes (a part of it copies as text) |
@@ -354,7 +356,7 @@ The HTML import is **total about text** (#1397): `slice_from_html` does not fail
 markup, the text of every element it reads is in the slice it returns (it reads no
 CSS, and drops a fixed set of elements whole: scripts, styles, embedded content,
 `<select>`, `<svg>`, `<math>`), and the slice's content is valid. It is two passes. The tree builder
-(`serialize/html_tree.rs`) follows the HTML parsing rules as far as they decide what
+(`serialize/html_tree/`) follows the HTML parsing rules as far as they decide what
 is text and what holds what: a tag name runs to the next whitespace, `/` or `>` (so
 `<o:p>` is an element — the old tokenizer stopped reading at the colon); comments,
 `<![if …]>`, `<style>`, `<script>`, `<title>` and `<head>` give nothing; a `<p>`,
@@ -376,11 +378,21 @@ still open, so its end tag is its own, but it is flattened into the element at t
 limit — a block as a child of it, split around the blocks inside it, an inline
 element as its content alone — so past the limit no text is lost and every block
 is still a line of its own. Chrome's limit is 512 and it too keeps every element; 192 is what an
-unoptimized build reads on a 2 MB stack (about 6.4 KB a level). A tag scans the
+unoptimized build reads on a 1 MiB stack, what a Windows main thread has (about
+3.5 KB a level for the costliest shape, nested lists; measured on x86-64). In a
+debug wasm32 build in Chrome the same document reads in 258 KB of the 1 MiB wasm
+stack: the wasm shadow stack holds only the locals whose address is taken. The rest
+of what an editor does with a document at the limit fits in 1 MiB too (#3439, pinned
+by `rinch-editor-view`'s `tests/it/view_depth_stack.rs`): mounting it, loading it,
+typing in its deepest paragraph and pasting into it, with or without a node view
+inside. The view's recursive walks (`ViewDesc::build`, `update`, `diff_children`,
+`diff_stretch_keyed`, in `view/tree.rs` and `view/keyed.rs`) and `Node::rebind` keep
+only what is live across the call into the level below in the recursive frame; the
+rest of each level's work is in helpers that return before that call. A tag scans the
 innermost 192 open elements for the one it closes and past those asks an index of
 where each name is open (`open_at`), so it closes what an unbounded scan would at a
 fixed cost: reading stays linear with thousands of elements open, and a block's end
-tag ends it however many unclosed elements are inside. The reader (`serialize/html.rs`) then maps the tree onto the schema:
+tag ends it however many unclosed elements are inside. The reader (`serialize/html/read/`) then maps the tree onto the schema:
 
 - An element with no node or mark is read through. It is inline unless it holds a
   block or is a block-level HTML element (`div`, `section`, …).
@@ -445,6 +457,48 @@ a row's width: a row of 2,100 `colspan = 1000` cells is 2,100,000 columns wide, 
 at the slot budget's 2,097,152. `addRowBefore` / `addRowAfter` copy the spans of the
 row beside the new one (see the guide to using the editor), so a row added there is
 about 2,100 cells, not 2 million.
+
+A loaded document is held to the readers' depth too (#3475). `Schema::node_from_doc`
+refuses, with `EditorError::SchemaValidation`, a `DocNode` with a node more than
+`serialize::MAX_DEPTH` (192) levels below the root. In a valid document a level is a
+container, any node that is neither a textblock nor a leaf (a quote costs one, a list
+level two, a table three). The load does not check content against the schema, so
+below the root it counts every node but two kinds: a leaf with no children, and a
+textblock with no textblock above it. Inside a textblock, then, anything but a text
+node or a childless leaf costs a level, and so does a leaf that holds children.
+Whatever the shape, a loaded node is at most three levels deeper than the limit
+(the root, the first textblock, a childless node in it), and a valid document,
+which holds only text and childless leaves in its textblocks, counts as the readers
+do. It builds with an explicit stack, not a recursion, so the refusal itself fits
+on any stack; a `DocNode`'s own `Drop`, `Clone` and serde impls still recurse, as
+derived impls do. The collaboration read does the same for the shared document: it
+counts the containers it is inside (`rinch-editor-collab`'s `depth.rs`, a thread-local
+guard held while a container's children are read, a table entering its three levels
+at once) and refuses one past the limit, so an update that nests deeper poisons the
+session, and a snapshot that does cannot be joined.
+
+Edits keep to the same limit (#3484), so what an editor saves loads back and what it
+shares every peer can read. `Transform::step`, which every change goes through,
+refuses a step whose changed content nests more than `MAX_DEPTH` containers deep
+and deeper than what it replaced: a command that would do it cannot run (`can_run`
+is false), so *wrap in quote*, a list *sink* (Tab) and the `> ` / `- ` input rules
+stop at the limit, and the input rule's text is typed as text. The changed content is
+what the step's map reports, with the whole subtree of every node that starts in it,
+so a wrap's moved content counts. A document already past the limit (one an app built
+by hand) can still be typed in and lifted, since those do not deepen it; undoing such a
+lift is refused, though, as the undo deepens it past the limit again. A paste
+(`Transaction::replace_selection`) is flattened instead of refused, as the readers
+flatten, and only as far as it must: a container with no level left where the paste
+lands is replaced by its children, and one whose children no longer fit its content (a
+list whose items had no room) goes with them, so no text is lost and each block stays a
+block. In a collaboration the local bound is the merged one too (#3499): yrs never
+moves a node's map, so a node is as deep in the shared document as it was in the
+replica that wrote it: two peers' concurrent wraps can end up side by side, or one
+can be lost with a deleted copy, but neither is deeper than its author made it. Only a peer that writes
+past the limit itself (a hand-built document, or a build without this check) puts the
+shared document past it, which the collaboration read then refuses until a peer deletes
+the block. Deleting it works however deep it is: rinch's yrs deletes a shared type's nested
+items without recursing, so even thousands of levels delete on a small stack.
 
 Whatever route a table takes into the model — paste, `load_doc`, an app's own
 transaction, the table commands — the grid `TableMap` builds over it is bounded:
@@ -529,7 +583,15 @@ arrived unchecked (a `DocNode`, a collaboration peer) never reaches the output. 
 copy-out (`node_to_html`) applies the same check, so it no longer writes a colour like
 `var(--x)` or `oklch(…)`. Tag
 names are case-insensitive; the `style` attribute must be lowercase and quoted (either
-quote) and hold that one declaration.
+quote) and hold that one declaration. These tags nest the way the HTML they stand for
+must, with each other, with the bold, italic and strike runs and with a link: where two
+marks overlap, the one that ends first is closed where the other opens and reopened
+inside it, so underline on "ab" and highlight on "bc" is written
+`<u>a</u><mark><u>b</u>c</mark>`, and bold on "ab" with underline on "bc"
+`**a**<u>**b**c</u>` (#3543). A link is never split: a mark that starts or ends inside a
+link is closed at the link's bracket and reopened on the other side, so underline from
+the middle of a link to past its end is written `[a <u>b</u>](url)<u>c</u>` (#3534).
+Each reads back as the runs it was written from.
 
 **Task lists** (#1365). An item's marker starts its first paragraph, and the item's
 other blocks are indented under it like any list item's. An item that starts with
@@ -542,6 +604,17 @@ item, and GitHub shows one as the text `[ ]`. A bullet or task list that directl
 follows another is written with `*` instead of `-` (and back), because CommonMark
 continues a list across blank lines when the bullet is the same, which would turn a
 bullet list and the task list after it into one list.
+
+**Bullet and ordered lists.** An empty item is its marker alone (`-`, or its number and
+`.`), with no trailing space; without it the items after it would close up, and a list
+that starts with one would be numbered from the next. A blank line inside an item
+(between two of its paragraphs) gets no indent from the item (inside a quote it still
+starts with the quote's `>`). An ordered list is numbered from its
+`start`, within the nine digits CommonMark reads as a marker: a `start` below 0 is
+written from `0`, one above `999999999` (a document built in code, or read from an
+HTML `<ol start>`) from `999999999`, and an item numbered past `999999999` repeats it,
+since CommonMark takes a list's start from its first item alone. Written beyond that
+range, the list would read back as text.
 
 On reading, a bullet list whose items all start with a marker is a `task_list`. The
 reader finds a marker in the item's source rather than trusting pulldown-cmark's event
@@ -578,11 +651,27 @@ or keeps as text. `doc_from_markdown_strict` parses the same way but fails with
 `MarkdownError::Unsupported { construct, line, source }` on the first construct the
 lenient read would drop or degrade, naming it with a `Construct` (`InlineHtml`,
 `HtmlBlock`, `UnmatchedTag`, `Footnote`, `TaskList`, `UnsafeLink`, `UnsafeImage`,
-`UnsupportedMark`, `Other`; the enum is `#[non_exhaustive]`) and its 1-based line.
+`UnsupportedMark`, `Nesting`, `Other`; the enum is `#[non_exhaustive]`) and its 1-based line.
 `MarkdownError::Invalid` carries a schema validation error. Strict accepts everything
 the writer writes (`strict_reads_everything_the_writer_writes` in the fuzz holds it to
 that, losses included): a textblock of only hard breaks, written `<br>` alone on a line
-— which CommonMark reads as an HTML block — reads back as one. Inside an HTML `<table>`
+— which CommonMark reads as an HTML block — reads back as one. That block runs to the
+next blank line, so `<br>` with lines under it (`<br>\ntext`) is one block too: both
+readers read it with the HTML reader, as a browser shows it — the break, then those
+lines as HTML (entities and mark tags read, Markdown syntax kept as text), white space
+collapsed — and strict refuses one the HTML reader would lose anything of, as for a
+table (#3497; the lenient reader used to drop it, text and all). `<br>`s before a block
+element in it read as the textblock of breaks they would be alone on a line, as `<br>`s
+after one do (`<br>\n<p>x</p>` is a paragraph of one break, then `x`; #3507). In either
+block strict refuses table parts outside a `<table>` (the reader makes them a table, a
+browser shows their text) and a link that does not arrive whole — one with nothing in
+it, or text of it inside code, `<code><a …>c</a></code>` or `<a …><code>c</code></a>`
+alike, or in a code block, since code excludes the link mark (`HtmlBlock`); in Markdown,
+`[](url)`, or a link over code wholly or in part (`[`c`](url)`, `[a `c`](url)`; code
+excludes the link mark), is refused as `Other` (#3524). Formatting that code excludes
+(`**a `c`**`) is not refused, in either path: code text is plain in the document, and
+nothing but the formatting is lost.
+Inside an HTML `<table>`
 block strict refuses another tag, stray text, an unsafe `href` or `src` (`UnsafeLink` /
 `UnsafeImage`), and any attribute the import does not keep — a `style` other than a safe
 colour or `text-align`, a `colspan` above 1000, a `class`, an event handler, a
@@ -590,11 +679,30 @@ colour or `text-align`, a `colspan` above 1000, a `class`, an event handler, a
 `true`/`false` or outside a task list (`HtmlBlock`). What strict accepts, it parses
 exactly as the lenient reader does.
 
+**Nesting is at most 192 containers deep** (#3467), the HTML reader's limit
+(`html_tree::MAX_DEPTH`), because everything that walks a document recurses once or
+more per level: `">".repeat(5000)` used to read into a document 5,002 levels deep,
+which overflowed a 1 or 2 MiB stack when an editor loaded it. A quote, list or table
+opened past the limit is flattened into the innermost container kept: its blocks
+become that container's, so no text is lost and every block is still a line of its
+own, and a flattened item's task marker stays as its text (`[x] done`). An empty
+quote or item flattened is an empty line, as a kept one is. A list is
+kept only with room for its items and a table with room for its rows and cells, so
+the container that takes them always holds blocks. An HTML `<table>` block that would
+reach past the limit where it stands is flattened into its textblocks too. Strict
+refuses the first flattening (`Construct::Nesting`).
+
 **Known losses.**
-- Whitespace at the start or end of a textblock or line is stripped (CommonMark;
-  not in a table written as HTML, where it round-trips), and
-  whitespace at the edge of a bold, italic, strike or link run is written outside the
-  run: the text round-trips and that whitespace leaves the mark.
+- A document nested deeper than 192 containers (built in code, or from a
+  `DocNode` or a collaboration peer) is written whole, and reads back with the
+  nesting past the limit flattened; strict refuses it.
+- Spaces and tabs at the start or end of a textblock or line are stripped (CommonMark;
+  not inside a link, nor in a table written as HTML, where they round-trip; a no-break
+  space is text and is kept), and
+  whitespace at the edge of a bold, italic or strike run is written outside the
+  run: the text round-trips and that whitespace leaves the mark. A link keeps the
+  whitespace at its edges, and a link on white space alone is written `[ ](url)`
+  (#3523).
 - A code block's language is lost in a table written as HTML; two adjacent ordered
   lists, or two adjacent blockquotes, merge; empty paragraphs are dropped; a link `href`
   containing `\` before punctuation or an entity is decoded on read (#1366).

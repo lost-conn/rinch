@@ -39,7 +39,8 @@ import os
 import subprocess
 import sys
 
-LINTS = ("fmt", "clippy", "clippy-wasm", "clippy-android", "check-android", "check-macos")
+LINTS = ("fmt", "clippy", "clippy-wasm", "clippy-android", "check-android", "check-macos",
+         "check-freebsd", "check-windows")
 
 # Each branch's required checks, by the workflow (the `base-changed.yml` job
 # that calls it) whose job reports that check. These lists are the branch
@@ -52,6 +53,8 @@ REQUIRED = {
         "test-changed (unit)": "ci",
         "test-changed (integration-1)": "ci",
         "test-changed (integration-2)": "ci",
+        "test-changed (feature-gated)": "ci",
+        "test-changed (feature-gated-2)": "ci",
         "docs (rustdoc)": "docs",
     },
     "main": {
@@ -61,8 +64,10 @@ REQUIRED = {
         "test (feature-gated)": "landing",
         "test (feature-gated-2)": "landing",
         "test-wasm": "landing",
-        "docs (full)": "docs",
-        **{name: "ci" for name in LINTS},
+        # landing.yml owns the lints and `docs (full)` too (#3446): one run
+        # produces every check `main` requires.
+        "docs (full)": "landing",
+        **{name: "landing" for name in LINTS},
     },
 }
 

@@ -229,7 +229,24 @@ Then the theme `<style>` declares nothing on an element outside rinch's own
 classes: its `:root` block holds only custom properties, and the theme's
 `color-scheme` goes on the elements with a `rinch-…` class (so the components'
 scrollbars and fields match their colours) rather than on the page. The
-island's content inherits the page's font and colour. The
+island's content inherits the page's font and colour. The components still
+look as designed: the three base rules they rely on, `box-sizing:
+border-box`, the theme's focus ring and the reduced-motion rule, are kept for
+the elements with a `rinch-…` class (in `:where()`, so at the specificity of
+the page-wide rules they replace), and the page's and your own elements get
+none of them.
+
+Your own markup with no `rinch-…` class inherits its `color-scheme` from
+where it sits. Inside an island's host element that is the page's scheme;
+under a full-page `mount`, the `<div id="rinch-root">` wrapper carries the
+theme's scheme, so it is the theme's. Give an element of your own that paints
+with the `--rinch-*` colours `color-scheme: light` or `dark` (or a `rinch-`
+class) if it sits in the host page. The scheme rule on rinch's elements is a
+class-level selector, so with `ComponentStyles::Unlayered` (or `Off`) an
+unlayered `color-scheme` rule of your own on an element with a `rinch-` class
+wins only if it is more specific or comes later in the page; with
+`ComponentStyles::Layered` the theme sheet is in a layer, and any unlayered
+rule of yours wins. The
 theme `<style>` is shared by every island on the page, so give each island the
 same `ThemeProviderProps`.
 
@@ -454,7 +471,8 @@ wasm-bindgen target/wasm32-unknown-unknown/release/my_app_web.wasm --out-dir pkg
 The browser backend is tested in **Chrome and Firefox**: CI runs
 `crates/rinch-web`'s browser tests (and `rinch-storage`'s IndexedDB tests) in
 both, headless, on every push to `develop` and on every pull request into `main`
-(`test-wasm` in `.github/workflows/landing.yml`). Safari is not run anywhere.
+(`test-wasm` in `.github/workflows/landing.yml`, whose steps are
+`.github/actions/test-wasm/action.yml`). Safari is not run anywhere.
 
 The tests are `wasm-bindgen-test` tests under `crates/rinch-web/tests/`. They
 are modules of one program, `it` (`tests/it/main.rs`), grouped by area
@@ -493,7 +511,7 @@ GECKODRIVER=/path/to/geckodriver \
 
 # The tests behind the `collaboration` feature (CI runs every such test:
 # `crates/rinch-web-test-macro/tests/rinch_web_programs` fails for a test no
-# command of landing.yml runs, in either browser):
+# command of test-wasm (.github/actions/test-wasm) runs, in either browser):
 GECKODRIVER=/path/to/geckodriver \
   cargo test -p rinch-web --target wasm32-unknown-unknown --features collaboration --test it -- editor_read_only::
 GECKODRIVER=/path/to/geckodriver \
@@ -608,6 +626,12 @@ exceptions: a plain `Event("click")` still activates the `data-rid` element it i
 dispatched at, as untrusted clicks always have, and a plain `Event("contextmenu")`
 still runs a live `data-oncontextmenu` handler; both are read as having no
 position (the element's centre) and no modifier held.
+
+**Notifications.** `rinch::notification` (feature `notifications`) shows the
+browser's notifications, asking for permission on the first `show()`. Their
+action buttons need rinch's service worker, a file you serve beside
+`index.html` and name with `set_service_worker`. See
+[Notifications in the browser](platform.md#notifications-in-the-browser).
 
 **Spellcheck.** Text fields are checked by the browser. The rich-text
 `Editor` is checked by rinch, in slices on the page's thread, but only with

@@ -8,8 +8,12 @@ guide is `docs/src/guide/rtc.md`.
 
 ## Shape
 
-- `src/lib.rs`: the public types, `Peer` and `Channel`. Every method works
-  on the main-thread registry, then posts to the backend.
+- The public types, re-exported from `src/lib.rs`: `src/config.rs`
+  (`RtcConfig`, `IceServer`, and the URL check `Peer::new` makes),
+  `src/signalling.rs` (`Description`, `IceCandidate`, the peer and channel
+  states), `src/peer.rs` (`Peer`, `WeakPeer`, `shutdown`) and
+  `src/channel.rs` (`Channel`, `ChannelOptions`). Every method works on the
+  main-thread registry, then posts to the backend.
 - `src/registry.rs`: the main-thread half both backends share. It holds each
   peer's and channel's state, the callback slots, and the replies the async
   signalling calls wait for. A backend reports an `Event` for a peer id, and
@@ -17,8 +21,9 @@ guide is `docs/src/guide/rtc.md`.
   - The slots are rinch-ws's (`crates/rinch-ws/src/lib.rs`): each records its
     owner and `CallbackFrame`, is taken out while it runs, and is pruned (with
     its dead siblings swept) once its owner has gone.
-- `src/native.rs`: webrtc-rs 0.21.
-- `src/wasm.rs`: web-sys.
+- `src/native.rs`: webrtc-rs 0.21.1, from rinch's forks (below, "The webrtc-rs forks").
+- `src/wasm.rs`: web-sys. The peer's signalling task (the per-peer queue
+  worked in order, below) is `src/wasm/task.rs`.
 
 There are no cargo features for the backends: the target picks one.
 
@@ -145,6 +150,17 @@ There are no cargo features for the backends: the target picks one.
   body. Three tests stay programs of their own (`before_app_run.rs`,
   `media_lifetime.rs`, `review_1993_reneg.rs`), each saying why at its top.
   The cases are listed in each module's docs.
+  - **`media_lifetime` counts threads from a listing the kernel's count
+    agrees with (#3582).** One read of `/proc/self/task` can leave out a
+    live thread when another thread exits during it (measured: 9 in a
+    million listings). The test's wait after each call lists threads every
+    2 ms while the call's threads exit, so it once saw "no `rinch-rtc-`
+    thread" with an encoder pump still exiting, and the check after it
+    failed with `threads left ["rinch-rtc-enc-5"]`. No thread had outlived
+    its call: the run reached call 22 at the pace of calls with no wait.
+    The test now accepts a listing only when its length equals the
+    `Threads:` count of `/proc/self/status` read before and after it, and a
+    failure gives each leftover thread's state, system call and kernel wait.
   - `interop_lite`: against `tests/it/common/lite.rs`, a str0m 0.24.1 ICE-lite
     peer shaped like Playweft's server (one UDP port, a host candidate, never
     told the client's candidates). It counts what it receives (the positive
@@ -227,17 +243,43 @@ H.264 backend, and `lib.rs` stops it with a `compile_error!` naming the two
 valid combinations (without that, `media-core` alone fails with E0599 on
 `OpenH264API::from_source`).
 
-- **Layout.** `media/mod.rs` holds the API and the main-thread state:
-  - local tracks in their own thread-local `LOCALS` (they belong to no
-    peer);
+- **Layout.** `media/` holds the API and the main-thread state: `mod.rs`
+  the types and the source writers, `local.rs` / `remote.rs` / `sender.rs`
+  the tracks, senders and transceivers, `peer_api.rs` the `Peer` methods,
+  `devices.rs` the device lists, the audio output choice and the device
+  events (#3206), `level.rs` audio levels and voice activity (#3205),
+  `peer.rs` the per-peer state and event dispatch. It keeps:
+  - local tracks in their own thread-local `LOCALS` (`local.rs`; they belong
+    to no peer);
   - remote tracks and the `on_track` / `on_negotiation_needed` slots in the
-    peer's registry entry (`PeerEntry::media`), so they follow the
+    peer's registry entry (`PeerEntry::media`, `peer.rs`), so they follow the
     data-channel rules: a batch, owner pruning in `sweep_dead`, `on_ended`
-    for every remote track when the peer closes (`media::peer_closed`).
+    for every remote track when the peer closes (`media::peer_closed`);
+  - the `on_devices_changed` and `on_audio_output_lost` slots in
+    thread-locals of `devices.rs` (the output is the process's, not a
+    peer's). They are run through `registry::run_slot`, so a slot whose
+    owner has unmounted is dropped.
+  - audio level listeners and each track's detector state in `level.rs`'s
+    `LEVELS`, keyed by `Target` (local key, or peer and remote key). The
+    backend sends one dBov per 50 ms window to `level::deliver`, which runs
+    the voice-activity decision (threshold, hang counted in windows, so no
+    clock is needed on the web) the same way on both backends. The first
+    listener turns the backend's meter on (`backend::meter_level`); a
+    window that finds no listener left (its owner unmounted) turns it off,
+    and a track that ends (`local_ended`, a dropped `LocalTrack`,
+    `remote_ended`) is forgotten.
 
   A backend reports `Event::Media(MediaEvent)` through
   `registry::dispatch`. `media/view.rs` is `MediaView`.
 - **Web (`wasm_media.rs`).**
+  - Levels (`wasm_media/level.rs`): one metering `AudioContext` (never
+    connected to the speakers), and per metered track a
+    `MediaStreamAudioSourceNode` into an `AnalyserNode` (`fftSize` 2048)
+    read by a 50 ms interval. A remote track is metered from its
+    `MediaStreamTrack`; Chrome feeds a remote WebRTC track into Web Audio
+    only while a media element plays it, which the hidden `<audio>` does.
+    A suspended context reads silence: it is resumed at once and on the
+    page's next gesture.
   - `attach` / `detach` are called from `wasm.rs`'s `new_peer` / `close`.
     They own `ontrack`, `onnegotiationneeded` and every remote track's
     closures. Detached closures are dropped after the current call, which
@@ -257,6 +299,16 @@ valid combinations (without that, `media-core` alone fails with E0599 on
     through its port) replaces it once loaded.
   - A remote audio track gets a hidden `<audio data-rinch-rtc-audio>` in
     the body, removed on `ended` or close.
+  - Devices are in `wasm_media/devices.rs`. `set_audio_output` checks the
+    id against `enumerateDevices`, records the choice first (so an
+    `<audio>` made while it waits takes it too, through `sink_new` in
+    `play_audio`), then awaits `setSinkId` on every remote `<audio>`. On
+    failure it restores the old choice and sinks. `setSinkId` is called
+    through `Reflect`: web-sys has it only behind `web_sys_unstable_apis`.
+    The watcher is a `devicechange` listener (added with
+    `addEventListener`, so an app's own `ondevicechange` is untouched). On
+    each event it first drops a chosen output that is no longer listed,
+    resetting the sinks to `""` and firing `output_lost`.
   - `MediaView` looks its `<video>` up by `data-rtc-view` on animation
     frames, for up to ~5 s, then sets `srcObject`, and `muted` as a
     property as well as the attribute.
@@ -264,7 +316,142 @@ valid combinations (without that, `media-core` alone fails with E0599 on
     `currentTime` advances with the clock, frames or not, so rAF plus
     `currentTime` re-read the frozen last frame.
 - **Desktop (`native_media.rs`).** The module comment lists the threads.
+  The remote-audio mixer is in `native_media/mixer.rs`. Its devices
+  (#3206) are in four modules:
+  - `host.rs`, the seam: a `Host` trait listing devices and opening an
+    output, an input (the microphone, since #3204) or a camera (#3271),
+    with rinch-av (`RinchAv`) the real one. Tests swap in `fake.rs`'s
+    `FakeDevices` (`testing::fake_devices`), whose outputs pull the mixer
+    on a thread paced like a device, whose inputs capture a test's signal
+    (`set_input_signal`) plus, with `set_echo`, an output's playback after
+    a delay and a gain (a speaker the microphone hears), and whose cameras
+    send frames of `FakeDevices::CAMERA_RGBA` at the asked size and rate.
+    So no test lists or opens a real device. Each fake device of a kind
+    is flagged default when first plugged in, and `set_default` moves it;
+    `None` opens the flagged one.
+  - The lists (#3272) are what a browser's `enumerateDevices` gives:
+    `media::default_first` puts the flagged default first (both backends),
+    and the web flags each kind's first entry, which the spec makes the
+    default. rinch-av decides what is listed on Linux:
+    `camera/v4l_list.rs` keeps the V4L2 nodes whose `VIDIOC_QUERYCAP`
+    device caps include video capture (not a UVC camera's metadata node),
+    named by the USB `product` from sysfs (V4L2's `card` is cut to 31
+    bytes); and cpal's `pulseaudio` feature makes `default_host()` the
+    sound server's client where one runs, so every sink and source is
+    listed and opened by its server name (`native/cpal_devices.rs` drops
+    the `.monitor` sources). Through ALSA a PipeWire desktop listed only
+    the `pulse` PCM. That host is a server connection whose reactor
+    thread never exits while the server is up, so rinch-av makes it once
+    per process (`native/cpal_host.rs`) and replaces it only when its
+    requests fail `StreamInvalidated` (the server went away): a host per
+    call leaked a thread and a descriptor on each of the watcher's lists. Neither opens a real device in a test: both are
+    tested on fixtures. `common::init` installs an empty fake with one output for
+    every test, so a test that plays remote audio without
+    `capture_audio_output` still opens no speaker. `set_host` bumps a
+    generation, and the watcher treats a new host's lists as a new
+    baseline, not a change.
+  - `output.rs`, the process's output stream (`OUT`, thread-local: a cpal
+    stream is `!Send`). Moving it opens the new stream first and drops the
+    old after. A global `GEN` is bumped on each open, and a fill callback
+    whose generation is stale plays silence, so two streams never pull the
+    mixer at once. A device-lost report (cpal's `DeviceNotAvailable`, via
+    rinch-av's `on_device_lost`) comes back to the main thread with its
+    generation. Only the current stream's report counts: the stream falls
+    back to the default and fires `output_lost`. A chosen device that is
+    `NotFound` at open also falls back.
+  - `watch.rs`, the `rinch-rtc-devices` thread. cpal has no general
+    hot-plug notification, so it lists the devices every `POLL_MS` (2 s)
+    while `WANTED`, and compares ids and each kind's default (a browser
+    fires `devicechange` when the default moves). It runs while an `on_devices_changed`
+    listener is registered or an output is chosen. On a difference, the
+    main thread runs `output::outputs_changed` (losing a playing or chosen
+    device that left the list) and then the listeners. Its first look
+    (`baseline`) runs `outputs_changed` too, so an output unplugged between
+    `set_audio_output` and that look is still reported.
+  - A microphone's `on_device_lost` stops the capture and ends its
+    `LocalTrack` (`media::local_ended`).
+  - Levels (#3205, `native_media/level_tap.rs`): a `LevelTap` (off until
+    `meter_level` sets a target: one atomic load per buffer) on each
+    `LocalSource` and each `RemoteSink`. It sums squares over 50 ms windows
+    (the mean over channels) and dispatches each window's dBov.
+    - A local track's is fed by its audio pump, on the pump's 20 ms clock,
+      with the 48 kHz audio about to be encoded (mapped to at most two
+      channels, so an `audio_source` with more measures the first two
+      only, since #3204): after the zero padding,
+      the `enabled` mask and a microphone's voice processing. A source that
+      stops pushing, or a muted track, reads silence, as on the web, and a
+      microphone's level is that of what it sends (echo removed). Not in
+      `AudioSourceWriter::push` or the microphone callback, which see none
+      of that (review of #3247).
+    - A remote track's is fed with the decoded 48 kHz stereo PCM just
+      before `mixer_push` (so before volume and pause). Packets stop when
+      the far side stops sending, so the `rinch-rtc-levels` thread ticks
+      every metering tap each window, and a tap with nothing for two
+      windows reports silence once a window. Without it the last level,
+      `speaking` included, stood until audio came back. The thread ends
+      when no tap meters.
+  - Voice processing (#3204, `native_media/apm.rs`): `sonora` 0.3, a
+    pure-Rust port of WebRTC's audio processing module (AEC3, the noise
+    suppressor, AGC2 with adaptive digital gain, the high-pass filter).
+    Chosen over `webrtc-audio-processing` (which binds the C++ library: a
+    system package or a C++ build) and over the speexdsp bindings (an older
+    canceller, and C): same algorithms as the browsers, no system
+    dependency, BSD-3-Clause.
+    - Only a microphone's `LocalSource` has a `Switch` (`processing`, set
+      once at open); `audio_source` tracks are sent as the app gives them.
+      The pump owns a `Processor` and runs it on each 20 ms of 48 kHz audio
+      (two 10 ms frames, sonora's unit) after resampling, before the level
+      meter and the encoder, with or without a sender, so the canceller
+      keeps adapting. `set_audio_processing` writes the `Switch` and bumps
+      its generation; the pump reconfigures before its next frame
+      (`apply_config`, or dropped entirely when all three are off).
+    - The far-end reference is what is played: `mixer::mix` hands each
+      block (48 kHz stereo, after volume and clamping) to `apm::played`,
+      which appends it as mono to the queue of every processor with echo
+      cancellation on (`REFERENCES`, weak; a processor drops its own to
+      leave). The pump feeds the queued far end to `process_render_f32`
+      ahead of each capture frame. The device latencies are never measured:
+      AEC3's delay estimator finds the echo's delay itself
+      (`set_stream_delay_ms` is left at 0).
+    - Gain control is digital only (`input_volume_controller: false`): the
+      OS's microphone volume stays the user's. It raises only what its RNN
+      voice detector takes for speech; a steady tone is noise to it, which
+      is why its test uses a synthesized vowel.
+    - `testing::echo_return_loss_enhancement` reads AEC3's ERLE, which the
+      pump stores after each block (near 0 until it adapts; cleared by the
+      switch itself when echo cancellation goes off, and cleared again if
+      the pump's store raced that).
+    - The queued far end is shared out over a block's two capture frames
+      rather than all fed ahead of the first, so a late pump does not hand
+      AEC3 a long burst of render frames.
+    - The web asks the browser instead (`wasm_media/processing.rs`): the
+      three constraints on `getUserMedia`, and `applyConstraints` for a
+      change, whose rejection is the error. `MICS` remembers what was asked
+      per microphone.
   Things that are not obvious:
+  - **Stopping a local track is synchronous with its pump** (#3288). The
+    pump thread is never joined. Instead each tick, after its sleep, the
+    pump takes `LocalSource::pump_turn` (`LocalSource::tick`), reads
+    `stopped` under it, and holds it across the take from the source
+    (`VideoSlot` / `AudioQueue`), the encode, the self-views and the
+    hand-off to the senders. `LocalSource::stop` (from `stop_local`, so
+    `stop` and drop) sets `stopped`, then takes the lock, and clears the
+    subscribers and views before it lets go. So once `stop_local` returns,
+    and so before the writer's `is_ended()` is true, nothing more is taken,
+    encoded, sent or shown. The flag is set *before* the lock is taken
+    because a std mutex is not fair: an overloaded pump (ticks longer than
+    its period, so no sleep between them) wins the lock back each time,
+    and would keep `stop` out for as long as it stays behind. Reading the
+    flag set first, it ends at its next turn. The price is that `stop` can
+    wait on the main thread for one tick: an encode, or making an encoder.
+    Before, the pump read an `AtomicBool` only
+    at the top of its loop, then slept up to a period: a pump asleep at the
+    stop took the next frame or 20 ms of samples on waking, and one that
+    took a frame before the stop could still encode and queue it to the
+    senders. On the web, `stop_local` clears the canvas timer and
+    the audio pump's interval, which a browser never runs again after
+    that, so nothing more is taken there either (`web_media.rs`'s
+    `source_writers_keep_up_and_see_the_end` checks this).
   - **One webrtc-rs track per sender, for life.** webrtc-rs 0.21's
     `RtpSender::replace_track` swaps the track in its core but never binds
     the new handle, so its writes fail ("bind failed"). `replace_track` here
@@ -282,6 +469,17 @@ valid combinations (without that, `media-core` alone fails with E0599 on
     parameters of a replaced track report no codecs. The sender's codec goes
     into an `AtomicU8` the pump reads (`wanted_codecs`), so the pump encodes
     once per codec in use and nothing before any is known.
+    rtc has no sender while the transceiver's direction does not send, so
+    `get_parameters` fails then: `forward` keeps waiting rather than ending
+    (a track added and set `RecvOnly` before the first offer, as Postrinch
+    does, never sent once the direction came back to `SendRecv`; #3276).
+    The worker ends a forwarder whose sender is gone: on close, on
+    `replace_track`, and when its transceiver stops (`stop_sending`, here
+    or by a rejecting description).
+  - **A transceiver's kind** is webrtc-fork's `RtpTransceiver::kind`. One a
+    remote offer made has neither a sender track nor a receiver until media
+    flows, and read from those an answerer's audio transceiver was called
+    video (#3276; `tests/it/media_answerer_section.rs`).
   - **Codec order.** `media_engine` registers VP8 (only with `media-vp8`)
     then H.264 (when `h264_available()`: built from source, or Cisco's
     binary loaded), no RTX. Without `media-vp8` the `VideoCodec::Vp8`
@@ -304,6 +502,24 @@ valid combinations (without that, `media-core` alone fails with E0599 on
     itself says nothing, so before this a VP8-only offer to a build without
     `media-vp8` lost its video silently (#1975's review;
     `tests/media_vp8_only_offer.rs`).
+  - **A video codec that fails is reported, and the track stays live**
+    (#3280). An encoder that cannot be made, or whose encodes fail, gives
+    each peer with a sender of that codec one `on_error(RtcError::Media(..))`
+    naming the local track id, the codec and the error
+    (`LocalSource::report_codec_failure`). The pump retries the encoder each
+    frame (a new size may work) and stays quiet until the codec has produced
+    a frame again; a failure after that is told again, and a sender that
+    joins meanwhile is told too. A decoder that cannot be made gives the
+    receiving peer one error naming the remote track id
+    (`start_video_decoder`). A frame that fails to decode is not reported:
+    loss does that, and the keyframe request recovers it. **Neither ends the
+    track**, as in a browser: Chrome and Firefox report a codec failure
+    (an `RTCError`, a log, stats), and the `MediaStreamTrack` stays `live`,
+    because a track is its source (the camera still works, and a self-view
+    keeps showing it), not its encoding; a remote one just shows no new
+    frames. An app that wants to stop the call or switch codec does so
+    from `on_error`. Tests inject the failure
+    (`testing::fail_video_codecs`): `tests/it/media_codec_failure.rs`.
   - **Trap: a sender track's codec label.** rtc uses it twice.
     `codec_preferences_from_encodings` makes it the transceiver's only
     codec preference (a labelled track offers that codec alone), and
@@ -438,6 +654,21 @@ valid combinations (without that, `media-core` alone fails with E0599 on
     now takes a `Send + Sync` factory (an API break).
     `MediaView`'s sink is created on the main thread (the surface registry
     is the main thread's) and dropped by the view's scope cleanup.
+  - **Ready on the first frame (#3271).** `create_view` stamps
+    `data-viewport-ready="false"` and a black background, and
+    `rinch_dom::paint::viewport_ready` paints no surface until it reads
+    `"true"`. A local track's and a remote track's views are one `Views`
+    (`native_media/view.rs`): `deliver` feeds the sinks and, on the first
+    frame since a view was added, dispatches `view_ready` to the main
+    thread. Until #3271 only `RemoteSink::deliver` readied its views, so a
+    local camera's self-view got every frame and stayed black. `add`
+    resets `shown` under the list's lock, or a frame delivered between the
+    reset and the push readied only the older views and left the new one
+    black. A still `video_source` pushes no new frame, so the video pump
+    also shows its current picture again while `Views::waiting` (a view
+    added since the last frame). `tests/it/media_view.rs` mounts views in
+    rinch-core's mock document with a recording sink factory, on the fake
+    camera.
 - **Trap: `MediaStreamTrack` and `MediaStream` have an inherent `clone()`**
   (JS `clone()`, which makes a *new* track), and it outranks `Clone::clone`.
   `track.clone()` handed the sender a copy that `set_enabled` never
@@ -486,10 +717,121 @@ valid combinations (without that, `media-core` alone fails with E0599 on
     step without the autoplay flag pins `WaitingForGesture`
     (`RINCH_RTC_NO_AUTOPLAY`).
 - **Known gaps:**
-  - Remote audio routed to a chosen output device (`setSinkId`) is not
-    exposed.
   - The worklet-or-processor choice is not reported.
   - The gesture that unblocks autoplay is the app's job.
+
+### Screen share (#3207)
+
+`LocalTrack::screen(ScreenOptions)` is a local video track like a camera's.
+The backends' `open_screen` gives the future.
+
+- **Desktop (`native_media/screen.rs`).**
+  - The picker is behind `ScreenHost`, a process-wide seam: `System` is
+    rinch-screen-capture's portal and PipeWire stream (Linux, `media-screen`;
+    `NotSupported` elsewhere), and the tests install `FakeScreen`
+    (`screen_fake.rs`, `testing::fake_screen`). **`testing::reset_devices`
+    installs a fresh fake too**, so no test can reach the real portal.
+  - `ScreenHost::availability` answers `LocalTrack::can_share_screen`
+    without a picker, and `open` returns the same refusal before one. The
+    system's is `rinch_screen_capture::availability()`: whether libpipewire
+    loads. `FakeScreen::set_available(false)` plays a machine without it.
+  - **libpipewire at run time (#3325, #3326).** rinch-screen-capture links
+    no PipeWire and generates no bindings. `pipewire_capture/`:
+    `ffi.rs` declares by hand the 18 functions and the libspa structs used
+    (`spa_buffer`/`spa_data`/`spa_chunk`, `spa_hook`, the loop's utils
+    interface, `pw_stream_events` version 0), all fixed by the
+    `libpipewire-0.3.so.0` soname's ABI; a test checks their offsets.
+    `loader.rs` opens the library by that soname at the first share (or
+    `availability()`), calls `pw_init` and keeps it for the process, as
+    rinch-video keeps libmpv; a library that fails is closed and the next
+    ask starts over. `pod.rs` writes the `EnumFormat` offer and reads the
+    negotiated `Format` (libspa's pod builder and parser are inline header
+    code), tested against bytes pipewire-rs 0.8 wrote. `stream.rs` runs the
+    loop: the timer (`pw_loop_add_timer` is an inline call through the
+    loop's utils before libpipewire 1.4, so it goes through the interface)
+    and every object are freed in reverse order, before the state the
+    callbacks point to. A panic in a callback ends the share rather than
+    unwinding into C. Before this the `pipewire` crate linked the library
+    (an app without PipeWire did not start) and `libspa-sys` 0.8 ran
+    bindgen 0.69, whose output lost `spa_pod_builder`'s fields under
+    libclang 22.
+  - **One ashpd runtime (#3322).** The portal is ashpd on tokio, and so is
+    rinch's rfd (`default-features = false`, `xdg-portal` and `tokio`);
+    ashpd does not compile with both its runtimes, so rfd's default
+    `async-std` beside screen share broke an app with file dialogs. CI's
+    `clippy` job builds the two features together and fails if ashpd's
+    `async-std` or PipeWire bindings come back.
+  - `open` blocks until the person picks, so it runs on its own thread
+    (`rinch-rtc-screen-<key>`) and hands the capture to the future through a
+    oneshot. The future finishes on the main thread: the track's
+    `LocalSource` and pump start there, and the capture handle is kept in
+    `CAPTURES` (`Capture::Screen`), so `stop_local` (`stop`, drop) drops it,
+    which ends the portal session. A future dropped while the picker is
+    open drops the receiver, and the share is dropped on the picker thread.
+  - Frames arrive on the capture's thread at the screen's size. `frame_feed`
+    fits them to `max_width`×`max_height` (shape kept, never enlarged,
+    `fit`) with a box filter (`scale_down`: thin text fades rather than
+    vanishing) and pushes them into the track's `VideoSlot`. The pump then
+    treats it as any source: unchanged frames are skipped, a still screen is
+    re-sent every 500 ms. rinch-screen-capture caps the buffers at
+    `fps` (`pipewire_capture/throttle.rs`). A screencast sends a buffer
+    only when the picture changes, so one that comes too soon is held,
+    not dropped (it may be the last before the screen goes still), and
+    the capture loop's timer delivers it when its turn comes.
+  - The source carries `ContentHint::Detail` (`LocalSource::set_hint`).
+    The pump hands it to `native_codec::new_encoder`: openh264's
+    `ScreenContentRealTime` usage, libvpx's `VP8E_SET_SCREEN_CONTENT_MODE`.
+    `LocalSource::bitrate` uses `screen_bitrate` for it (2.5 Mb/s above
+    1280×720, 1.5 above 640×480, 0.8 below) before any cap.
+  - **The end of a share.** rinch-screen-capture reports the person's "Stop
+    sharing" through `ScreenCapture::on_ended`: the portal session's
+    `Closed` signal, or the PipeWire stream leaving the graph
+    (`Unconnected`, `Error`). Our own `stop` or a drop never fires it.
+    `open_screen`'s `on_ended` posts `stop_local` and `local_ended` to the
+    main thread, as an unplugged microphone does. A share ended before the
+    future finished (`ended_early`, or the end already run) comes back as
+    an ended track, and its capture is dropped. `on_ended` does not fire
+    for an already-ended track, so the guide's recipe checks `ended()`.
+- **Web (`wasm_media/screen.rs`).** `getDisplayMedia` with
+  `{ video: { width: {max}, height: {max}, frameRate: {max}, cursor }, audio:
+  false }`, called synchronously in `open_screen` (inside the app's click
+  handler, where a browser allows it), awaited through `request_with` (the same own-task request as
+  `getUserMedia`, so a dropped future leaves nothing on). The track gets
+  `contentHint = "detail"` (by `Reflect`: web-sys lacks it) before
+  `keep_local`, whose `onended` ends the local track when the person stops.
+  `testing::fake_display_media` replaces `getDisplayMedia` with a test's
+  function. A dismissed picker's `NotAllowedError` maps to
+  `PermissionDenied` (`gum_error`).
+- **The far side.** A browser does not end a remote track when its sender's
+  source ends: the app stops the transceiver and renegotiates (the guide's
+  recipe). A browser offers a stopped transceiver's m-section with port 0.
+  The native worker's `refresh` ends every remote track whose m-section the
+  negotiated descriptions reject (`worker/rejected.rs`, `rejected_mids`:
+  port 0, not `bundle-only`). It aborts the track's reader and emits
+  `Ended` once (`remote_ended`, shared with the reader's own end).
+  webrtc-rs has no end for that case: it stops the transceiver, but its
+  `TrackRemote` reports nothing. Upstream 0.21.1 also offered a stopped
+  transceiver on port 9 with `a=inactive`; the rtc fork (below, "The
+  webrtc-rs forks") offers and answers it on port 0, as a browser does, so
+  the far track ends between two desktops too (#3267).
+- **Tests.** `tests/it/media_screen.rs` (native, fake picker): an
+  800×500 screen reaches the far peer at 400×250 with its box intact, the
+  screen bitrate is chosen, "Stop sharing" ends the local track once, the
+  transceiver's stop then sends a port-0 offer and answer and ends the far
+  track once, a refusal is
+  `PermissionDenied`, `stop` and drop end the share, and a share stopped
+  before the future finished comes back ended.
+  `tests/it/web_screen.rs` (browser, a canvas stream as the "screen"):
+  the constraints asked for, `contentHint`, frames at the far peer, the
+  `ended` event and the far end after renegotiating, and a refusal.
+  `an_unavailable_screen_share_is_not_supported_before_any_picker` checks
+  `can_share_screen` and a refused share with no picker opened.
+  rinch-screen-capture's own unit tests cover the stride-aware conversion,
+  which stream states end a share, the pods, the FFI layouts, the loader
+  (a missing library is `Unavailable`; libc is refused for lacking
+  `pw_init`; the installed one loads, required where CI sets
+  `RINCH_REQUIRE_LIBPIPEWIRE`), and that the test binary has no
+  `NEEDED` libpipewire (`readelf -d`).
 
 ## The call demos, and what they replaced (#1916, step 4)
 
@@ -543,8 +885,8 @@ test-only interop peer, and with it `sctp-proto` 0.10.
   uses `try_with` for them: with `with` it panicked there, which aborts
   the process (`tests/it/media_drop_at_exit.rs`).
 - **A peer held at thread exit.** `PeerInner::drop` reaches the registry
-  (`registry::remove_peer`), `native_media::SENDING` and, on the web,
-  `wasm::PEERS` and `wasm_media::PEERS`, all with `try_with` (#1916, #1952).
+  (`registry::remove_peer`), `SENDING` (`native_media/transceivers.rs`) and, on the web,
+  `wasm::PEERS` and `PEERS` (`wasm_media/local.rs`), all with `try_with` (#1916, #1952).
   `tests/it/review_peer_drop_at_exit.rs` is the order-dependent shape (a peer in
   an app's thread-local); `tests/it/peer_drop_in_registry_teardown_1952.rs` the
   forced one, a peer owned by another peer's callback and so dropped by the
@@ -560,9 +902,26 @@ test-only interop peer, and with it `sctp-proto` 0.10.
   need no libvpx (until 2026-10-28 VP8 was part of `media` and they all
   installed it).
 
+## The webrtc-rs forks
+
+`webrtc` and `rtc` come from joeleaver/webrtc-fork, pinned by rev. Its `rtc` submodule is
+joeleaver/rtc-fork. What they change from upstream 0.21.1: a stopped transceiver's m-section
+goes out on port 0, as a browser's does, and a rejecting offer or answer stops the transceiver
+on the other side; `a=inactive` is a direction (it mutes, and can come back), not a stop, and an
+answer's direction is intersected with the offer's; and every transceiver has a receiver, so a
+section the answerer made while it did not receive gets the far track once the offerer sends on
+it, and a transceiver knows its own kind (#3276). Between two desktops, stopping the transceiver now ends the far track
+(`worker/rejected.rs` ends it, as it does for a browser's offer; #3267). Why there are two
+forks, the revs, how to move a fix in, and how to check there is one `rtc`:
+`dependencies.md` "webrtc-rs Forks".
+
 ## Known gaps
 
 - On native, TURN is UDP only (D11; #1917).
+- Screen share has no macOS or Windows backend yet (#3265).
+- An unpatched webrtc-rs peer stops a transceiver with port 9 and `a=inactive`, not port 0: a
+  rinch peer reads that as a pause, so its remote track mutes and does not end. Browsers and
+  rinch peers send port 0.
 - On native, an in-band channel's stream id is unknown (webrtc-rs 0.21 does
   not expose it).
 - rtc-sctp's full-window escape may let an endless fragmented message grow

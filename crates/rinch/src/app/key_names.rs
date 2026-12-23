@@ -4,7 +4,7 @@
 //!
 //! Shared by the two callers that synthesize keystrokes rather than receive
 //! them from winit: the debug interface's `key_press`/`key_down`/`key_up`/
-//! `type_text` (`debug_commands.rs`) and the public test harness
+//! `type_text` (`debug_keyboard.rs`) and the public test harness
 //! (`crate::testing`, issue #2553). Both go through
 //! [`RinchApp::dispatch_named_key_down`], which checks the menu shortcuts first
 //! exactly as the winit `KeyboardInput` arm does (issue #533) — the yield to
@@ -98,6 +98,7 @@ pub(crate) fn keyname_to_keycode(key: &str) -> Option<KeyCode> {
         "F10" => KeyCode::F10,
         "F11" => KeyCode::F11,
         "F12" => KeyCode::F12,
+        "ContextMenu" => KeyCode::ContextMenu,
         k if k.chars().count() == 1 => char_to_keycode(k.chars().next().unwrap()),
         _ => return None,
     })
@@ -145,6 +146,7 @@ pub(crate) fn keyname_to_w3c_code(key: &str) -> Option<&'static str> {
         "F10" => "F10",
         "F11" => "F11",
         "F12" => "F12",
+        "ContextMenu" => "ContextMenu",
         k if k.chars().count() == 1 => char_to_w3c_code(k.chars().next().unwrap())?,
         _ => return None,
     })

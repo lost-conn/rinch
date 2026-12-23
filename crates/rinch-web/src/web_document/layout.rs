@@ -373,13 +373,17 @@ impl DomLayout for WebDocument {
         }
     }
 
+    /// Refresh this document's viewport signals on window resizes from now
+    /// on (issue #3662, `crate::bounds`).
+    fn watch_viewport(&mut self) {
+        crate::bounds::watch_viewport(self.doc_key);
+    }
+
     /// `documentElement.clientWidth/clientHeight` (issue #1764): the layout
     /// viewport less a classic scrollbar, which is the space a dropdown can be
     /// placed in without being hidden under one.
     fn viewport_size(&self) -> Option<(f32, f32)> {
-        let el = web_sys::window()?.document()?.document_element()?;
-        let (w, h) = (el.client_width(), el.client_height());
-        (w > 0 && h > 0).then_some((w as f32, h as f32))
+        crate::bounds::viewport_size()
     }
 
     /// `getBoundingClientRect()` (issue #1779). A disconnected element answers
@@ -486,6 +490,20 @@ impl DomLayout for WebDocument {
         };
         let side = |s: &str| px(&format!("padding-{s}")) + px(&format!("border-{s}-width"));
         (side("left"), side("top"), side("right"), side("bottom"))
+    }
+
+    /// `getComputedStyle(el).direction`; a text node answers its parent
+    /// element's. A detached element's computed style is empty: `None`.
+    fn computed_rtl(&self, node_id: u64) -> Option<bool> {
+        let node = self.nodes.get(&node_id)?;
+        let el: web_sys::Element = match node.clone().dyn_into::<web_sys::Element>() {
+            Ok(el) => el,
+            Err(node) => node.parent_element()?,
+        };
+        if !el.is_connected() {
+            return None;
+        }
+        crate::bounds::computed_rtl(&el)
     }
 
     fn node_font(&self, node_id: u64) -> Option<rinch_core::dom::NodeFont> {

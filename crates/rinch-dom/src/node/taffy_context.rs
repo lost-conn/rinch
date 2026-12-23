@@ -53,7 +53,7 @@ pub enum NodeContext {
     /// algorithm sums in-flow children, of which a root whose inline content
     /// was detached has none. Block virtualization depends on the same
     /// invariant — `estimated_height`'s early return lives *inside* the
-    /// measure closure (`layout_engine.rs`), so a non-leaf virtualized root
+    /// measure closure (`layout_engine/taffy_compute.rs`), so a non-leaf virtualized root
     /// would silently report 0 instead of its estimate.
     ///
     /// `setup_inline_formatting_contexts` enforces this: it sweeps the stale
@@ -64,8 +64,8 @@ pub enum NodeContext {
     /// invariant after every setup pass.
     /// Stores the IFC root's id. On the root's own Taffy node that is the
     /// node it stands for; a dedicated measure leaf names its root too but
-    /// stands for no DOM node, which [`dom_node_of`] tells apart by asking
-    /// whether the root's `taffy_id` is that leaf.
+    /// stands for no DOM node, which [`dom_node_of`] tells apart by the id
+    /// it is named by ([`super::LayoutBoxId::measure_leaf`]).
     InlineRoot(RawNodeId),
     /// A text-entry form control — `<textarea>`, or an `<input>` of a
     /// text-like type — whose value is an attribute rather than a child, so
@@ -92,17 +92,16 @@ impl NodeContext {
 }
 
 /// The DOM node Taffy node `taffy_id` stands for: the node whose own box it
-/// lays out ([`super::LayoutBoxId::dom_node`]), if that node's `taffy_id` is
-/// still `taffy_id`. `None` for an IFC measure leaf
-/// (`IfcState::ifc_measure_leaves`), a removed Taffy node, and one whose
-/// node was freed.
+/// lays out ([`super::LayoutBoxId::dom_node`]). `None` for an IFC measure
+/// leaf (`LayoutBoxId::measure_leaf`), a removed box, and one whose node was
+/// freed.
 pub fn dom_node_of(
     taffy: &super::LayoutTree,
     nodes: &NodeSlab,
     taffy_id: taffy::NodeId,
 ) -> Option<RawNodeId> {
     let id = taffy.box_of(taffy_id)?.dom_node()?;
-    (nodes.get(id)?.taffy_id == Some(taffy_id)).then_some(id)
+    nodes.contains(id).then_some(id)
 }
 
 /// [`NodeContext::Image`]'s payload.
@@ -158,7 +157,35 @@ pub struct FormControlMeasure {
     /// character width (`crate::form_control::form_control_content_width`).
     pub content_width: f32,
     /// Content-box height: `rows × line-height` (one row for an `<input>`).
+    /// Under `field-sizing: content`, one line, and unread: the measure
+    /// shapes the text at the width it is given instead.
     pub content_height: f32,
+    /// `Some` for a `<textarea>` under `field-sizing: content` (#3203): it is
+    /// sized by its text, at the width it is measured at
+    /// (`crate::form_control::measure`), not by `rows`/`cols`.
+    pub content_sizing: Option<ContentSizing>,
+}
+
+/// What a `field-sizing: content` `<textarea>` is measured from (#3203),
+/// written by `crate::form_control::sync_form_control_measure` and compared
+/// there, so a change of its text or of anything its text is shaped with
+/// owes a layout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContentSizing {
+    /// A hash of the text it is sized by (its value, or its placeholder
+    /// while empty), the font generation and every style input of the text
+    /// builder.
+    pub key: u64,
+    /// The text's min-content width in px: its widest unbreakable run.
+    pub min_width: f32,
+    /// The text's max-content width in px: its widest line unwrapped (1, the
+    /// caret's, when there is no text).
+    pub max_width: f32,
+    /// The floor in lines its content height is clamped to (#3264,
+    /// `crate::form_control::line_bounds`), in `key` too.
+    pub min_lines: Option<u32>,
+    /// The cap in lines its content height is clamped to (#3264).
+    pub max_lines: Option<u32>,
 }
 
 /// [`NodeContext::Replaced`]'s payload: sized from the element's natural
@@ -221,6 +248,8 @@ pub struct TextMeasure<'a> {
     /// Extra advance after every space and no-break space, in CSS pixels
     /// (0 is `normal`).
     pub word_spacing: f32,
+    /// The parent's OpenType features and variations (#3305).
+    pub font_settings: &'a crate::computed_style::FontSettings,
     /// Overflow wrap mode (controls emergency line-breaking).
     pub overflow_wrap: crate::computed_style::OverflowWrapValue,
     /// The parent's `word-break` (#2388).
@@ -272,6 +301,7 @@ impl<'a> TextMeasure<'a> {
                 white_space: WhiteSpaceValue::Normal,
                 letter_spacing: 0.0,
                 word_spacing: 0.0,
+                font_settings: &crate::computed_style::FontSettings::NORMAL,
                 overflow_wrap: OverflowWrapValue::default(),
                 word_break: WordBreakValue::default(),
                 line_break: LineBreakValue::default(),
@@ -302,6 +332,7 @@ impl<'a> TextMeasure<'a> {
             white_space: cs.white_space,
             letter_spacing: cs.letter_spacing,
             word_spacing: cs.word_spacing,
+            font_settings: &cs.font_settings,
             overflow_wrap: cs.overflow_wrap,
             word_break: cs.word_break,
             line_break: cs.line_break,

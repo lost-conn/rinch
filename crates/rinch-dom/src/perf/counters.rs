@@ -56,9 +56,12 @@ define_counters! {
     /// `::before` / `::after` resolution attempts (two per cascaded element).
     PseudoElementPasses = "pseudo_element_passes",
     /// Full-document restyle *requests*, any reason. Each is also counted
-    /// under one of the `full_restyle_*` reasons below. Two requests can land
-    /// in one walk (a theme restyle that also changes the root font-size counts
-    /// twice), so this can exceed the number of full walks actually made.
+    /// under one of the `full_restyle_*` reasons below. Requests for
+    /// different reasons can land in one walk (a theme restyle that also
+    /// changes the root font-size counts twice), so this can exceed the number
+    /// of full walks actually made. A second request for a reason the owed
+    /// walk was already asked for is the same restyle and is not counted
+    /// again (#3430).
     FullRestyles = "full_restyles",
     /// ...because the viewport size changed (`resolve_layout`).
     /// Only when the resize flipped a media query's result; a resize that
@@ -66,7 +69,7 @@ define_counters! {
     /// (`viewport_unit_restyles`).
     FullRestyleViewport = "full_restyle_viewport",
     /// ...because the theme or another whole-document style input changed
-    /// (`recompute_all_styles_full`).
+    /// (`recompute_all_styles_full`, a change of the preferred colour scheme).
     FullRestyleTheme = "full_restyle_theme",
     /// ...because a stylesheet was added, replaced or removed (`load_css`, a
     /// `<style>` element) with a rule Stylo's stylesheet invalidation cannot
@@ -77,9 +80,25 @@ define_counters! {
     FullRestyleDpr = "full_restyle_dpr",
     /// ...because the root element's font-size (the `rem` basis) changed.
     FullRestyleRootFontSize = "full_restyle_root_font_size",
+    /// ...because the root element's line height (the `rlh` basis) changed
+    /// after some style had read it (#3695).
+    FullRestyleRootLineHeight = "full_restyle_root_line_height",
+    /// ...because fonts registered after a layout changed the face of the
+    /// default font, and with it the answer of a media query in
+    /// font-relative units (`lh`, `ex`, ...; #3710).
+    FullRestyleMediaFonts = "full_restyle_media_fonts",
     /// Elements whose attribute or state change Stylo's invalidator examined
     /// (one per snapshotted element per resolve).
     StyleInvalidations = "style_invalidations",
+    /// Elements the `:has()` invalidation examined (#3551): one per run of
+    /// Stylo's relative-selector invalidator (a changed, inserted or removed
+    /// element, a sibling an insertion or removal moved, a child whose
+    /// emptiness a `:has()` reads, or whose position as one reads it a
+    /// child-list change moved, #3580), plus each child a child-list change
+    /// looked at for such a `:has()` (per scan: a child the index walk and
+    /// the edge search both read counts twice). 0 in a document with no
+    /// `:has()` rule.
+    RelativeInvalidations = "relative_invalidations",
     /// Elements a media-neutral viewport resize restyled because their last
     /// cascade resolved a viewport unit (each with its subtree).
     ViewportUnitRestyles = "viewport_unit_restyles",
@@ -115,6 +134,13 @@ define_counters! {
     /// document of spans that don't change the family, and one per span
     /// that does.
     InlineFontFamilyResolves = "inline_font_family_resolves",
+    /// `font-size-adjust` used sizes searched for (#3781), each reading the
+    /// face's metrics three times: by the font-metrics provider (a `ch`, `ex`,
+    /// ... under the adjustment) and by parley (a layout's fonts and line
+    /// metrics). Each face and the layout context keep their answers, so one
+    /// per font, size and adjustment, not per element. Counted at the end of
+    /// `resolve_layout`.
+    SizeAdjustSearches = "size_adjust_searches",
     /// Parley layouts built by the Taffy measure function for an IFC root.
     ShapeMeasureIfc = "shape_measure_ifc",
     /// Parley layouts the same measure built a second time, at the width it
@@ -189,6 +215,12 @@ define_counters! {
     /// (`form_control::displayed_metrics`). An unfocused field keeps no layout,
     /// so a caret write to one shapes.
     ShapeInputScroll = "shape_input_scroll",
+    /// Parley layouts built to size a `field-sizing: content` `<textarea>`
+    /// by its text (#3203): one for its min- and max-content widths when its
+    /// text or font changes (`form_control::sync_form_control_measure`), and
+    /// one per width a layout measures its height at that it was not
+    /// measured at under that text before (`form_control::measure`).
+    ShapeContentSizedField = "shape_content_sized_field",
     /// IFC measures served from `ifc_measure_cache` without shaping.
     IfcMeasureCacheHits = "ifc_measure_cache_hits",
     /// Per-root invalidations of the IFC measure cache by a restyle or a
@@ -239,6 +271,12 @@ define_counters! {
     LayoutSkippedPaintOnly = "layout_skipped_paint_only",
     /// ...that skipped Taffy but rebuilt dirty IFC text layouts.
     LayoutSkippedTextOnly = "layout_skipped_text_only",
+    /// Text writes checked at their box and found to leave every size it
+    /// answered the same: nothing above the box is laid out (#3313).
+    TextWritesCutOff = "text_writes_cut_off",
+    /// Text writes whose box was checked and answered differently, or could
+    /// not be checked, and was laid out again with its ancestors.
+    TextWritesRelaidOut = "text_writes_relaid_out",
     /// IFC structural setup passes, whole-document or scoped
     /// (`sync_display_contents` + `setup_inline_formatting_contexts` +
     /// atomic-inline sizing). Same semantics as the
@@ -265,9 +303,9 @@ define_counters! {
     /// inline/`display: contents` region, and the boxes directly under it.
     IfcScopeNodes = "ifc_scope_nodes",
     /// Taffy leaves a structural pass made for text nodes that may be laid
-    /// out by Taffy: a flex or grid item's text, hidden text, and text in or
-    /// after a `display: contents` wrapper holding a block
-    /// (`text_leaf.rs`). Text inside an inline formatting context has none.
+    /// out by Taffy: a flex or grid item's text, and text with no element
+    /// container (`text_leaf.rs`). Text inside an inline formatting context
+    /// (anonymous block boxes' runs included) and hidden text have none.
     TextLeavesMade = "text_leaves_made",
     /// Text nodes' Taffy leaves the marking pass freed because it made the
     /// text IFC content: a flex item's text whose container became a block,
@@ -360,8 +398,10 @@ define_counters! {
     /// and nothing was painted.
     RepaintNone = "repaint_none",
     /// Rects the partial repaints cleared and painted (at most
-    /// `MAX_DAMAGE_RECTS` per frame). Two changes far apart are two rects, not
-    /// the span between them.
+    /// `MAX_SOFTWARE_DAMAGE_RECTS` per software frame, `MAX_DAMAGE_RECTS` per
+    /// GPU frame). Two changes far apart are two rects, not the span between
+    /// them. A software frame paints each rect in a pass of its own (#3312),
+    /// so this is also its tree walks.
     DamageRects = "damage_rects",
     /// Full repaints, any reason. Each is also counted under one
     /// `repaint_full_*` reason below.
@@ -476,20 +516,28 @@ define_counters! {
     /// Software painter: clip masks pushed.
     ClipMasks = "clip_masks",
     /// Software painter: mask pixels those clips were filled and intersected
-    /// over — each clip's own bounds, not the surface; none for a clip that
-    /// fully covers the clip enclosing it, and no intersection for one inside
-    /// the enclosing clip's fully covered area (#907).
+    /// over. Each mask is the size of its clip's padded device bounds within
+    /// the enclosing mask's bounds (#3314: under a damage clip, at most the
+    /// damage), and this counts that area once for the fill and once more
+    /// for the intersection: the bytes the painter really allocates, fills
+    /// and multiplies, never the surface. None for a clip that fully covers
+    /// the clip enclosing it, and no intersection for one inside the
+    /// enclosing clip's fully covered area (#907).
     ClipMaskPx = "clip_mask_px",
     /// Software painter: opacity layers opened.
     PaintLayers = "paint_layers",
     /// Software painter: layer pixels composited back onto their parent —
     /// the part of each layer something was drawn into.
     LayerPx = "layer_px",
-    /// Software painter: surface-sized masks and layer pixmaps newly
-    /// allocated rather than reused from its pool. Zero in a steady state.
+    /// Software painter: buffers allocated rather than reused from its pool:
+    /// a surface-sized layer pixmap, or a clip-mask buffer allocated or grown
+    /// because no pooled one held the mask (#3314: masks are the size of
+    /// their clips, and a buffer grows to a power of two). Zero in a steady
+    /// state.
     PaintSurfaceAllocs = "paint_surface_allocs",
-    /// Software painter: pooled masks and layer pixmaps released at the end
-    /// of a frame because no recent frame needed that many at once.
+    /// Software painter: pooled mask buffers and layer pixmaps released at the
+    /// end of a frame because no recent frame needed that many layers, or
+    /// that many mask bytes, at once.
     PaintSurfaceTrims = "paint_surface_trims",
     /// Software painter: images premultiplied at draw time. A cached `<img>`
     /// or `background-image` is premultiplied once, on its first software
@@ -520,6 +568,13 @@ define_counters! {
     /// Image cache entries those sweeps dropped because no node uses their
     /// source any more.
     ImageCacheEvictions = "image_cache_evictions",
+    /// Pictures a document's cache took a smaller level of in place of the
+    /// pixels it held, as they were drawn at half that size or less (#3234,
+    /// `image_cache::draw_size`).
+    ImageReductions = "image_reductions",
+    /// Pictures decoded again because they were drawn larger than the level
+    /// a cache held allows (#3234).
+    ImageRegrows = "image_regrows",
     /// Background layers painted as a repeating pattern whose tile had to be
     /// rasterised this frame (#468): a new image, gradient or tile size.
     BackgroundTileRasters = "background_tile_rasters",
@@ -593,6 +648,18 @@ define_counters! {
     /// Input regions handed to the windowing system: only a region that
     /// differs from the one the window has.
     InputRegionSends = "input_region_sends",
+    /// Elements (and the document node) an accessibility tree's
+    /// hidden-and-bounds walk visited (`rinch_a11y::A11yTree::update`,
+    /// #3672): the nodes the damage path marked paint-dirty since the last
+    /// update, and below them what moved. `0` while no assistive technology
+    /// listens.
+    A11yBoundsVisits = "a11y_bounds_visits",
+    /// Ancestor answers an accessibility tree computed (#3693): each node
+    /// placed (its painted origin and transform) or checked for a hidden
+    /// ancestor, once per update, from its parent's answer. A turn costs one
+    /// per distinct node its derivations and walk reach, and their
+    /// ancestors. `0` while no assistive technology listens.
+    A11yAncestorSteps = "a11y_ancestor_steps",
 
     // ── Reactive (folded in by the shell from rinch-core's counters) ───
     /// Effect bodies run. A memo's invalidation marker runs through the same

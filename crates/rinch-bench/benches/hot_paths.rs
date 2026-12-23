@@ -277,6 +277,29 @@ fn font_stack_resolve(cx: parley::FontContext) -> parley::FontContext {
     black_box(measure(black_box(cx), op_font_stack_resolve))
 }
 
+// Every paragraph of a page set in a face with an `opsz` axis re-shaped, at
+// 24 sizes (#3450); `none` is the same page at the face's default location.
+#[library_benchmark]
+#[bench::auto(setup = setup_text_opsz_auto)]
+#[bench::none(setup = setup_text_opsz_none)]
+fn text_opsz(f: OpszFixture) -> OpszFixture {
+    black_box(measure(black_box(f), op_text_opsz))
+}
+
+// Two hundred paragraphs under `font-size-adjust: ch-width` in an `opsz`
+// face, sized in `ch`, restyled and re-shaped (#3781).
+#[library_benchmark]
+#[bench::restyle(setup = setup_size_adjust_restyle)]
+fn size_adjust_restyle(f: SizeAdjustFixture) -> SizeAdjustFixture {
+    black_box(measure(black_box(f), op_size_adjust_restyle))
+}
+
+#[library_benchmark]
+#[bench::text(setup = setup_size_adjust_text)]
+fn size_adjust_text(f: SizeAdjustFixture) -> SizeAdjustFixture {
+    black_box(measure(black_box(f), op_size_adjust_text))
+}
+
 library_benchmark_group!(
     name = dom,
     benchmarks = [
@@ -305,7 +328,10 @@ library_benchmark_group!(
         shadow_paint,
         fixed_under_clips,
         text_shadow_paint,
-        font_stack_resolve
+        font_stack_resolve,
+        text_opsz,
+        size_adjust_restyle,
+        size_adjust_text
     ]
 );
 

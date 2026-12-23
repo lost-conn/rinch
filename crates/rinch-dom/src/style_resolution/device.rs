@@ -54,6 +54,8 @@ impl RinchDocument {
         use style::shared_lock::StylesheetGuards;
 
         self.viewport_units_used |= self.stylist.device().used_viewport_size();
+        self.root_line_height_used |= self.stylist.device().used_root_line_height();
+        self.media_font_used |= self.stylist.device().used_media_query_font();
         // The shared styles (`cascade_sharing`) stay: of what a new Device
         // changes, a viewport unit marks the style that read it, and such a
         // style is never shared; a flipped media query, a new device pixel
@@ -61,9 +63,17 @@ impl RinchDocument {
         // them (`NodeTree::note_full_restyle`).
         self.tree.viewport = crate::layout::Viewport { width, height };
         let device = crate::dom_impl::build_device(width, height, &self.device_params);
-        let guard = self.tree.guard.read();
-        let guards = StylesheetGuards::same(&guard);
-        self.stylist.set_device(device, &guards)
+        // The new Device's default font, before `set_device` evaluates the
+        // media queries against it, once one has read it (#3746).
+        if self.media_font_used {
+            self.resolve_media_font_of(&device);
+        }
+        let changed = {
+            let guard = self.tree.guard.read();
+            let guards = StylesheetGuards::same(&guard);
+            self.stylist.set_device(device, &guards)
+        };
+        changed | self.settle_media_font()
     }
 
     /// Restyle for a viewport resize: only what the new size can change.
@@ -97,20 +107,7 @@ impl RinchDocument {
     pub(crate) fn restyle_for_viewport_change(&mut self, width: f32, height: f32) {
         let affected = self.install_device(width, height);
         if !affected.is_empty() {
-            // A media flip can reorder the cascade layers with no sheet
-            // change; this restyle covers the flip itself, and the next sheet
-            // change compares against the order it left (review of #2699).
-            self.refresh_author_layer_order();
-            self.stylist.force_stylesheet_origins_dirty(affected);
-            self.tree
-                .note_full_restyle(crate::perf::FullRestyleReason::Viewport);
-            for (node_id, _) in self.tree.nodes.iter() {
-                self.tree.nodes[node_id].stylo_element_data.clear();
-            }
-            self.tree.invalidation.style_roots.clear(); // Force full tree walk
-            crate::node::invalidate_sibling_marks();
-            self.tree.invalidation.full_style_walk = true;
-            self.tree.invalidation.styles_dirty = true;
+            self.restyle_for_media_flip(affected, crate::perf::FullRestyleReason::Viewport);
         } else if self.viewport_units_used {
             let users: Vec<RawNodeId> = self
                 .tree
@@ -157,6 +154,29 @@ impl RinchDocument {
         self.tree.invalidation.layout_dirty = true;
     }
 
+    /// Restyle the whole document for media queries whose answers flipped
+    /// in the `affected` origins (`Stylist::media_features_change_changed_style`):
+    /// a rule appearing or disappearing can reach any element.
+    pub(super) fn restyle_for_media_flip(
+        &mut self,
+        affected: style::stylesheets::OriginSet,
+        reason: crate::perf::FullRestyleReason,
+    ) {
+        // A media flip can reorder the cascade layers with no sheet
+        // change; this restyle covers the flip itself, and the next sheet
+        // change compares against the order it left (review of #2699).
+        self.refresh_author_layer_order();
+        self.stylist.force_stylesheet_origins_dirty(affected);
+        self.tree.note_full_restyle(reason);
+        for (node_id, _) in self.tree.nodes.iter() {
+            self.tree.nodes[node_id].stylo_element_data.clear();
+        }
+        self.tree.invalidation.style_roots.clear(); // Force full tree walk
+        crate::node::invalidate_sibling_marks();
+        self.tree.invalidation.full_style_walk = true;
+        self.tree.invalidation.styles_dirty = true;
+    }
+
     /// Fonts were registered: a stack's first available font may be another
     /// face now, so the `ex`/`ch`/`cap`/`ic` metrics measured so far are
     /// dropped (#2422, `crate::font_metrics`), and every element whose style
@@ -164,8 +184,11 @@ impl RinchDocument {
     /// parent's for a `font-size` in those units — is restyled with its
     /// subtree (which inherits a `font-size: 2ex` as pixels). A generated box
     /// is restyled through its element, whose pseudo pass cascades it. Nothing
-    /// to do when no metrics were measured, which is every document that uses
-    /// none of these units.
+    /// to do when no metrics were measured. The root's `normal` line height
+    /// (`sync_root_line_height`) measures its font in nearly every document,
+    /// so this scans the nodes' flags on most registrations; it restyles only
+    /// the elements that read metrics, and the whole document only when an
+    /// `rlh` read a root line height that the new fonts change.
     fn restyle_font_metric_users(&mut self) {
         use style::computed_value_flags::ComputedValueFlags as Flags;
         if !self.device_params.font_metrics.clear() {
@@ -194,6 +217,27 @@ impl RinchDocument {
             .collect();
         for id in users {
             self.invalidate_subtree_styles(id);
+        }
+        // A media query in font-relative units read the default font's face,
+        // which may be another now (#3710): resolve it again and ask Stylo
+        // whether any answer flipped. Nothing to ask when no media query has
+        // read it (#3746).
+        if self.media_font_used() {
+            self.resolve_media_font();
+            let affected = self.media_queries_changed();
+            if !affected.is_empty() {
+                self.restyle_for_media_flip(affected, crate::perf::FullRestyleReason::MediaFonts);
+            }
+        }
+        // The root's `normal` line height, which `rlh` reads (#3695), is the
+        // root font's too, though the root's own style may not have read it.
+        if let Some(root_style) = self.device_params.root_style.clone()
+            && self.sync_root_line_height(&root_style)
+            && self.root_line_height_used
+        {
+            self.tree
+                .note_full_restyle(crate::perf::FullRestyleReason::RootLineHeight);
+            self.invalidate_subtree_styles(self.tree.html_id);
         }
     }
 
@@ -253,6 +297,43 @@ impl RinchDocument {
         self.tree.invalidation.layout_dirty = true;
     }
 
+    /// Whether this document's preferred colour scheme is dark (#3277).
+    pub fn prefers_dark_color_scheme(&self) -> bool {
+        self.device_params.prefers_dark
+    }
+
+    /// Set the preferred colour scheme (`true` for dark) the Stylo Device
+    /// answers with (#3277): `@media (prefers-color-scheme: …)`, and the arm of
+    /// `light-dark()` and the palette of the system colours wherever an
+    /// element's `color-scheme` allows both schemes (`crate::color_scheme`).
+    ///
+    /// A no-op when nothing changes. A change rebuilds the Device and restyles
+    /// the whole document, as a device-pixel-ratio change does: a
+    /// `light-dark()` or a system colour depends on the scheme without any
+    /// media query to tell Stylo so. It counts as `full_restyle_theme`, a
+    /// whole-document style input.
+    pub fn set_prefers_dark_color_scheme(&mut self, dark: bool) {
+        if dark == self.device_params.prefers_dark {
+            return;
+        }
+        self.device_params.prefers_dark = dark;
+        let viewport = self.tree.viewport;
+        self.set_stylist_viewport(viewport.width, viewport.height);
+        // A `prefers-color-scheme` media flip can reorder the cascade layers;
+        // the full restyle below covers it (#2694).
+        self.refresh_author_layer_order();
+        self.tree
+            .note_full_restyle(crate::perf::FullRestyleReason::Theme);
+        for (node_id, _) in self.tree.nodes.iter() {
+            self.tree.nodes[node_id].stylo_element_data.clear();
+        }
+        self.tree.invalidation.style_roots.clear();
+        crate::node::invalidate_sibling_marks();
+        self.tree.invalidation.full_style_walk = true;
+        self.tree.invalidation.styles_dirty = true;
+        self.tree.invalidation.layout_dirty = true;
+    }
+
     /// Tell the document that faces were registered on its `font_cx` after it
     /// was laid out (#1177, widened by #1297). A text control is sized from
     /// its primary font's metrics, cached on the node against its font
@@ -298,6 +379,11 @@ impl RinchDocument {
         // fonts (#2719): drop every kept raster.
         crate::paint::raster_cache::clear_all(&self.tree);
         self.restyle_font_metric_users();
+        // Every element's `line-height: normal` is its first available
+        // font's (#3731), which may now be another face.
+        if self.refresh_normal_lines() {
+            self.tree.invalidation.layout_dirty = true;
+        }
         // An image's alt text placeholder is shaped once (#2309), keyed by the
         // font generation: shape it again with the new fonts.
         let images: Vec<RawNodeId> = self
@@ -310,13 +396,33 @@ impl RinchDocument {
         for node_id in images {
             self.sync_img_placeholder(node_id);
         }
+        // A control's measure holds its width in characters and, at
+        // `line-height: normal`, its primary font's line (#3720): a
+        // `<select>` is one of those, though not a value control. A
+        // `<textarea>`'s line bounds are its style's `min-height`/
+        // `max-height`, written by the cascade in that line, so it is
+        // restyled for them to be written again.
         let controls: Vec<RawNodeId> = self
             .tree
             .nodes
             .iter()
-            .filter(|(_, n)| crate::form_control::is_value_control(n))
+            .filter(|(_, n)| {
+                crate::form_control::is_value_control(n)
+                    || crate::form_control::is_line_sized_control(n)
+            })
             .map(|(id, _)| id)
             .collect();
+        let line_bounded: Vec<RawNodeId> = controls
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let (min, max) = crate::form_control::line_bounds(&self.tree.nodes[id]);
+                min.is_some() || max.is_some()
+            })
+            .collect();
+        for node_id in line_bounded {
+            self.invalidate_subtree_styles(node_id);
+        }
         for node_id in controls {
             if crate::form_control::sync_form_control_measure(
                 &mut self.tree,
@@ -371,7 +477,7 @@ impl RinchDocument {
             .nodes
             .iter()
             .filter_map(|(_, n)| match n.kind {
-                NodeKind::Text(_) => n.taffy_id,
+                NodeKind::Text(_) => self.tree.taffy.taffy_of_node(n.id),
                 _ => None,
             })
             .collect();
@@ -396,7 +502,8 @@ impl RinchDocument {
 
 impl RinchDocument {
     /// Feed the root (`<html>`) element's computed font-size back to the
-    /// Stylo `Device` as the `rem` basis, mirroring what stylo's own
+    /// Stylo `Device` as the `rem` basis, and its line height as the `rlh`
+    /// one (`sync_root_line_height`, #3695), mirroring what stylo's own
     /// `finish_restyle` does for documents it traverses (issue #279).
     ///
     /// When the basis actually changes, every cached descendant style may
@@ -429,21 +536,27 @@ impl RinchDocument {
         let size = root_style
             .effective_zoom
             .unzoom(root_style.get_font().clone_font_size().computed_size().px());
-        if size == self.device_params.root_font_size {
+        let line_height_changed = self.sync_root_line_height(root_style);
+        if size != self.device_params.root_font_size {
+            self.device_params.root_font_size = size;
+            self.stylist.device().set_root_font_size(size);
+            self.tree
+                .note_full_restyle(crate::perf::FullRestyleReason::RootFontSize);
+        } else if line_height_changed && self.root_line_height_used {
+            self.tree
+                .note_full_restyle(crate::perf::FullRestyleReason::RootLineHeight);
+        } else {
             return;
         }
-        self.device_params.root_font_size = size;
-        device.set_root_font_size(size);
-        self.tree
-            .note_full_restyle(crate::perf::FullRestyleReason::RootFontSize);
 
-        // Descendants cached before this change resolved `rem` against the
-        // old basis — clear them so the walk we're inside recascades them.
+        // Descendants cached before this change resolved `rem` (or `rlh`)
+        // against the old basis — clear them so the walk we're inside
+        // recascades them.
         let html_id = self.tree.html_id;
+        // A generated box's style goes too: its originator, cleared here,
+        // refills it in place (`Node::is_generated_box`, #1023, #3433).
         for (node_id, _) in self.tree.nodes.iter() {
-            // A generated box keeps its pseudo style (see
-            // `recompute_all_styles_full`, #1023).
-            if node_id == html_id || self.tree.nodes[node_id].is_generated_box() {
+            if node_id == html_id {
                 continue;
             }
             self.tree.nodes[node_id].stylo_element_data.clear();
@@ -451,5 +564,45 @@ impl RinchDocument {
         // A recascaded `rem` length is a Taffy style change; make sure the
         // relayout isn't skipped when nothing else marked layout dirty.
         self.tree.invalidation.layout_dirty = true;
+    }
+
+    /// Hand the Device the root's line height, what a descendant's `rlh`
+    /// reads (#3695); `true` when it changed. Stylo does this in its own
+    /// traversal (`finish_restyle`), which rinch does not run, so `rlh` read
+    /// Stylo's initial 19.2px (16px × 1.2) whatever the root's line height.
+    ///
+    /// `normal` is the root's first available font's normal line height
+    /// (`Device::calc_line_height`, `crate::font_metrics`). Its face may not
+    /// be resolved yet, since the root's own cascade may not have asked for
+    /// it: it is resolved here, before any descendant reads the value.
+    ///
+    /// A change restyles every descendant only once some style has read the
+    /// value (`root_line_height_used`, sticky across Devices as Stylo's
+    /// `used_root_line_height` is not): the first cascade of a document sets
+    /// it before any descendant is cascaded, and costs nothing.
+    fn sync_root_line_height(&mut self, root_style: &ServoArc<ComputedValues>) -> bool {
+        let line_height = |doc: &Self| {
+            let lh = doc.stylist.device().calc_line_height(
+                root_style.get_font(),
+                root_style.writing_mode,
+                None,
+            );
+            root_style.effective_zoom.unzoom(lh.px())
+        };
+        let mut lh = line_height(self);
+        if self
+            .device_params
+            .font_metrics
+            .resolve_pending(&mut self.font_cx)
+        {
+            lh = line_height(self);
+        }
+        self.root_line_height_used |= self.stylist.device().used_root_line_height();
+        if lh == self.device_params.root_line_height {
+            return false;
+        }
+        self.device_params.root_line_height = lh;
+        self.stylist.device().set_root_line_height(lh);
+        true
     }
 }

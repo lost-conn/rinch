@@ -5,11 +5,16 @@
 
 mod apply;
 mod diff;
+pub(crate) mod layout_props;
+mod property;
+mod tick;
 pub mod transform;
 pub mod types;
+mod value;
 
 pub use apply::apply_value_to_style;
 pub use diff::diff_animatable;
+pub use tick::tick_transitions;
 pub use transform::{
     Affine, TransformOp, compose, compose_about_origin_z, compose_matrices, interpolate_lists,
 };
@@ -20,20 +25,22 @@ use std::collections::HashMap;
 use crate::node::{DirtyFlags, NodeTree, RawNodeId};
 
 /// Find a matching TransitionSpec for a property change.
+///
+/// The **last** item of `transition-property` that names the property —
+/// itself, through a shorthand that contains it, or through `all` — decides
+/// its duration, delay and easing (css-transitions-1 §2.1). This used to take
+/// the first exact match and fall back to `all`, so `transition: width 1s,
+/// all 2s` gave `width` 1s where Chrome gives it 2s, and, once shorthands
+/// expanded (#3399), `transition: padding 1s, padding-left 2s` would have
+/// given `padding-left` 1s.
 pub fn find_matching_spec(
     specs: &[TransitionSpec],
     property: TransitionProperty,
 ) -> Option<&TransitionSpec> {
-    // First try exact match
     specs
         .iter()
-        .find(|spec| spec.property == property)
-        // Then try "all"
-        .or_else(|| {
-            specs
-                .iter()
-                .find(|spec| spec.property == TransitionProperty::All)
-        })
+        .rev()
+        .find(|spec| spec.property == property || spec.property == TransitionProperty::All)
 }
 
 /// Start, retarget, reverse or leave alone a transition for each changed
@@ -55,14 +62,17 @@ pub fn find_matching_spec(
 /// measured on one UI Zoo navigation, the `--lg` checkbox's width transition
 /// restarted nine times and crawled toward its target instead of arriving.
 ///
-/// What is **not** implemented, and is a deliberate scoping rather than an
-/// oversight: §3's *transitionability* precondition, which appears in item 1
-/// and again in item 4.2. A pair of values that cannot be interpolated (`auto`
-/// against a length; a length against a percentage interpolates as a `calc()`
-/// since #767) still gets an `ActiveTransition` that idles for its whole
-/// duration, because `AnimatableValue::interpolate` answers `None` for it and
-/// the tick then writes nothing. That is the pre-existing behaviour and it
-/// snaps either way; cancelling instead would only save the idle ticks.
+/// §3's *transitionability* precondition, in item 1 and again in item 4.2,
+/// is [`AnimatableValue::transitionable`] (#3320): a pair of values that
+/// cannot be interpolated (`auto` against a length, SVG `d` paths of
+/// different commands, `none` against a colour paint) starts no transition
+/// and cancels a running one, so the after-change value stands at once, as
+/// browsers do without `transition-behavior: allow-discrete`. Such a pair used
+/// to get an `ActiveTransition` that held the before-change value through its
+/// whole delay (its fill backwards) and then idled for its duration, writing
+/// nothing; a delayed `d` transition kept the old path on screen until the
+/// delay ran out. (A length against a percentage interpolates as a `calc()`
+/// since #767, and is transitionable.)
 ///
 /// §3 item 3 — cancel a running transition whose property has stopped
 /// matching `transition-property` — is done in two places (#693). Here, a
@@ -93,12 +103,12 @@ pub fn start_transitions(
             }
         };
 
-        // §3 calls `duration + delay` the *combined duration*. A negative
-        // `transition-delay` can drive it to zero or below — `transition: width
-        // 150ms linear -200ms` is emitted by `extract_from_stylo`, which gates
-        // on `duration > 0 || delay > 0` — and the spec then wants no
-        // transition at all: item 1 declines to start one, item 4.2 cancels a
-        // running one. Both leave the after-change value standing, which is
+        // §3 calls `duration + delay` the *combined duration*. An item of `0s`
+        // has none, and a negative `transition-delay` can drive it below zero
+        // (`transition: width 150ms linear -200ms`); `extract_from_stylo` keeps
+        // both kinds of item, since they still match their property (#3416).
+        // The spec then wants no transition at all: item 1 declines to start
+        // one, item 4.2 cancels a running one. Both leave the after-change value standing, which is
         // what the property snaps to.
         let combined_duration_ms = spec.duration_ms + spec.delay_ms;
 
@@ -111,6 +121,8 @@ pub fn start_transitions(
             // §3 item 1: nothing was transitioning this property, so start from
             // the before-change value over the declared duration.
             None if combined_duration_ms <= 0.0 => continue,
+            // §3 item 1 again: the two values must be transitionable.
+            None if !change.old_value.transitionable(&change.new_value) => continue,
             None => ActiveTransition::starting(
                 change.property,
                 change.old_value.clone(),
@@ -137,8 +149,12 @@ pub fn start_transitions(
                 // value stand — which is the value the box is already at.
                 //
                 // §3 item 4.2 is the other cancel: no combined duration left in
-                // which to reach the new target.
-                if current.same_computed_value(&change.new_value) || combined_duration_ms <= 0.0 {
+                // which to reach the new target, or a current value that is not
+                // transitionable with it (#3320).
+                if current.same_computed_value(&change.new_value)
+                    || combined_duration_ms <= 0.0
+                    || !current.transitionable(&change.new_value)
+                {
                     active_transitions.remove(&change.property);
                     continue;
                 }
@@ -456,137 +472,4 @@ pub fn propagate_inherited_visibility(tree: &mut NodeTree, from: RawNodeId, now:
     if changed {
         tree.hit_cache.invalidate();
     }
-}
-
-/// Advance all active transitions. Returns true if any transitions are still active.
-///
-/// For each active transition:
-/// 1. Compute interpolated value
-/// 2. Write to node's computed_style
-/// 3. Mark node dirty (PAINT, and LAYOUT if layout-affecting)
-/// 4. Remove completed transitions
-pub fn tick_transitions(tree: &mut NodeTree, current_time_ms: f64) -> bool {
-    // A `color` / `font-size` sample goes through the cascade (#777, #787):
-    // its node is cascaded again by the next `resolve_layout`.
-    let cascade_nodes = tree.transition_cascade_nodes();
-    if !cascade_nodes.is_empty() {
-        // A style change is owed: a host that skips a clean frame
-        // (`RinchApp::resolve_and_repaint`) must still run the cascade.
-        tree.invalidation.styles_dirty = true;
-        tree.animations.animated_recascade.extend(cascade_nodes);
-    }
-    let node_ids: Vec<RawNodeId> = tree.animations.active_transitions.keys().copied().collect();
-    let mut any_active = false;
-
-    for node_id in node_ids {
-        if !tree.nodes.contains(node_id) {
-            tree.animations.active_transitions.remove(&node_id);
-            continue;
-        }
-
-        let transitions = match tree.animations.active_transitions.get(&node_id) {
-            Some(t) => t.clone(),
-            None => continue,
-        };
-
-        let visibility_before = transitions
-            .contains_key(&TransitionProperty::Visibility)
-            .then(|| tree.nodes[node_id].computed_style.visibility);
-        let mut completed = Vec::new();
-        let mut needs_layout = false;
-        let mut needs_paint = false;
-        let hit_key = crate::hit_cache::HitStyleKey::of(&tree.nodes[node_id].computed_style);
-        let region_key = crate::hit_cache::region_paint_key(&tree.nodes[node_id].computed_style);
-        let moves = transitions.contains_key(&TransitionProperty::Transform);
-
-        for (prop, transition) in &transitions {
-            if transition.is_complete(current_time_ms) {
-                // Apply final value
-                apply_value_to_style(
-                    tree.nodes[node_id].computed_style.make_mut(),
-                    *prop,
-                    &transition.to,
-                );
-                // A finished transition leaves the cascaded value, and a
-                // transform transition back to `none` leaves `none` — no
-                // stacking context, no containing block (Chrome 153 reports
-                // `none` once it has finished, #415). `to_style` writes every
-                // other transform value as not `none`, which is right for the
-                // frames of a run and for an animation's fill, so the end of a
-                // transition is the one place to say it.
-                if let AnimatableValue::Transform(t) = &transition.to
-                    && t.functions.is_empty()
-                {
-                    tree.nodes[node_id].computed_style.make_mut().transform =
-                        crate::computed_style::TransformValue::default();
-                }
-                completed.push(*prop);
-                needs_paint = true;
-                if prop.affects_layout() {
-                    needs_layout = true;
-                }
-            } else {
-                // Apply interpolated value
-                if let Some(value) = transition.value_at(current_time_ms) {
-                    apply_value_to_style(
-                        tree.nodes[node_id].computed_style.make_mut(),
-                        *prop,
-                        &value,
-                    );
-                    needs_paint = true;
-                    if prop.affects_layout() {
-                        needs_layout = true;
-                    }
-                }
-                any_active = true;
-            }
-        }
-
-        // A colour or opacity fade leaves every hit-test input alone; only a
-        // write that changes one costs the next pointer move its memo.
-        if hit_key != crate::hit_cache::HitStyleKey::of(&tree.nodes[node_id].computed_style) {
-            tree.hit_cache.invalidate();
-        }
-        // An input region moves with every transform frame (the hit cache
-        // sees only `none` or not) and with a colour fade across alpha 0
-        // (#2741; `NodeTree::region_generation`).
-        if moves
-            || region_key != crate::hit_cache::region_paint_key(&tree.nodes[node_id].computed_style)
-        {
-            tree.region_generation += 1;
-        }
-
-        // Mark dirty
-        if needs_paint {
-            tree.nodes[node_id].dirty.insert(DirtyFlags::PAINT);
-            tree.damage.paint_dirty_nodes.push(node_id);
-        }
-        if needs_layout {
-            tree.nodes[node_id]
-                .dirty
-                .insert(DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-            tree.invalidation.dirty_nodes.insert(node_id);
-        }
-
-        // Remove completed
-        if let Some(map) = tree.animations.active_transitions.get_mut(&node_id) {
-            for prop in completed {
-                map.remove(&prop);
-            }
-            if map.is_empty() {
-                tree.animations.active_transitions.remove(&node_id);
-            }
-        }
-
-        // A `visibility` step reaches the descendants that inherit it (#759) —
-        // after the removal above, so a finished transition no longer shields
-        // its own node from an ancestor's walk.
-        if let Some(before) = visibility_before
-            && tree.nodes[node_id].computed_style.visibility != before
-        {
-            propagate_inherited_visibility(tree, node_id, current_time_ms);
-        }
-    }
-
-    any_active
 }

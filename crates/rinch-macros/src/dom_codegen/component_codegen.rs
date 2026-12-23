@@ -148,11 +148,8 @@ pub fn generate_reactive_component_stmt(
     // captured from the body it was built in and moved out of it (issue #223).
     // Its children are a caller-owned region (issue #3030).
     ctx.push_caller_frame();
-    let children_code: Vec<TokenStream2> = element
-        .children
-        .iter()
-        .map(|child| super::generate_child_code(child, &temp_var, ctx))
-        .collect();
+    let children_code: Vec<TokenStream2> =
+        super::generate_component_children(&element.children, &temp_var, ctx);
     ctx.pop_closure_frame();
 
     let bindings = RootBindings::plan(
@@ -290,11 +287,8 @@ pub fn element_to_dom_component(element: &RsxElement, ctx: &mut DomCodegenContex
     let children_var = ctx.next_var("children");
     let temp_var = ctx.next_var("temp");
 
-    let children_code: Vec<TokenStream2> = element
-        .children
-        .iter()
-        .map(|child| super::generate_child_code(child, &temp_var, ctx))
-        .collect();
+    let children_code: Vec<TokenStream2> =
+        super::generate_component_children(&element.children, &temp_var, ctx);
 
     // Generate post-render attribute/style/class/shorthand application code
     let attr_code = generate_attr_code(&attr_props, &result_var, ctx);
@@ -344,7 +338,7 @@ pub fn element_to_dom_component(element: &RsxElement, ctx: &mut DomCodegenContex
 /// When any component prop is a closure (e.g., `variant: {|| if active.get() { "filled" } else { "light" }}`),
 /// the entire component is reconstructed whenever those signals change.
 ///
-/// Uses a `display:contents` wrapper div as the parent for `reactive_component_dom`, so the
+/// Uses a transparent wrapper (`create_contents_wrapper`) as the parent for `reactive_component_dom`, so the
 /// returned node can be appended to any parent by the caller. This avoids using
 /// `__scope.parent()` which would misroute to the scope root (body).
 #[allow(clippy::too_many_arguments)]
@@ -379,11 +373,8 @@ pub fn element_to_dom_component_reactive(
     // captured from the body it was built in and moved out of it (issue #223).
     // Its children are a caller-owned region (issue #3030).
     ctx.push_caller_frame();
-    let children_code: Vec<TokenStream2> = element
-        .children
-        .iter()
-        .map(|child| super::generate_child_code(child, &temp_var, ctx))
-        .collect();
+    let children_code: Vec<TokenStream2> =
+        super::generate_component_children(&element.children, &temp_var, ctx);
     ctx.pop_closure_frame();
 
     let bindings = RootBindings::plan(
@@ -398,7 +389,7 @@ pub fn element_to_dom_component_reactive(
     // `ref:` binds each render's root, in that render's scope (issue #1779).
     let ref_code = generate_ref_code(ref_prop, &result_var);
 
-    // Use a display:contents wrapper div as the parent for reactive_component_dom.
+    // Use a transparent wrapper as the parent for reactive_component_dom.
     // This ensures the component content is placed inside the wrapper, which the caller
     // then appends to the actual parent — avoiding __scope.parent() misrouting.
     let body = quote! {
@@ -447,8 +438,7 @@ pub fn element_to_dom_component_reactive(
     quote! {
         {
             #binding_fns
-            let #wrapper_var = __scope.create_element("div");
-            #wrapper_var.set_attribute("style", "display:contents");
+            let #wrapper_var = rinch::core::dom::create_contents_wrapper(__scope);
             #placement
             #wrapper_var
         }
@@ -475,7 +465,7 @@ pub fn element_to_dom_component_reactive(
 /// an analysis that cannot see inside `format!` could not even tell. Instead the
 /// whole site is **one** `move` closure, a site bundle
 /// (`rinch::core::dom::SiteFn`), that renders the component on
-/// `SiteCall::Render` and evaluates binding `N` on `SiteCall::Binding(N)`; the
+/// `SiteCall::Render` and evaluates binding `N` on `SiteCall::Binding(N, sink)`; the
 /// render closure handed to `reactive_component_dom` and every binding effect
 /// hold it by `Rc`. So everything the caller's tokens name is captured exactly
 /// once, as when the bindings were evaluated inside the render closure: a borrow
@@ -484,7 +474,8 @@ pub fn element_to_dom_component_reactive(
 /// clones (`#fire`), since the bundle is an `Fn` that rebuilds it on every call.
 /// A site with no reactive binding keeps the plain render closure.
 struct RootBindings {
-    /// Binding `N`'s user expression, evaluated to a `String`.
+    /// Binding `N`'s user expression, formatted and handed to the call's sink
+    /// (`__sink`).
     evals: Vec<TokenStream2>,
     /// The name the render arm binds the bundle to (`&Rc<SiteFn>`).
     site_self: syn::Ident,
@@ -517,17 +508,20 @@ impl RootBindings {
                 } else {
                     quote! {}
                 };
-                quote! { { #fire ::std::string::ToString::to_string(&(#closure)()) } }
+                quote! { { #fire rinch::core::dom::with_formatted(&(#closure)(), __sink) } }
             } else {
-                quote! { ::std::string::ToString::to_string(&(#value)) }
+                quote! { rinch::core::dom::with_formatted(&(#value), __sink) }
             };
             let index = proc_macro2::Literal::u32_unsuffixed(evals.len() as u32);
             evals.push(eval);
-            // A closure over the bundle that evaluates this binding.
+            // A closure over the bundle that evaluates this binding and lends
+            // its text to the sink it is given.
             Some(quote! {
                 {
                     let __s = ::std::rc::Rc::clone(#site_self);
-                    move || (__s)(rinch::core::dom::SiteCall::Binding(#index)).into_string()
+                    move |__sink: &mut dyn ::std::ops::FnMut(&str)| {
+                        (__s)(rinch::core::dom::SiteCall::Binding(#index, __sink));
+                    }
                 }
             })
         };
@@ -544,7 +538,7 @@ impl RootBindings {
                         let __h = #result_var.clone();
                         let __f = #f;
                         __scope.create_effect(move || {
-                            __h.write_attribute(#name, &__f());
+                            __f(&mut |__v| __h.write_attribute(#name, __v));
                         });
                     }
                 }),
@@ -563,7 +557,7 @@ impl RootBindings {
                         let __f = #f;
                         let mut __sp = rinch::core::StyleProp::default();
                         __scope.create_effect(move || {
-                            __sp.apply(&__h, &__f());
+                            __f(&mut |__v| __sp.apply(&__h, __v));
                         });
                     }
                 }),
@@ -580,17 +574,15 @@ impl RootBindings {
                     {
                         let __h = #result_var.clone();
                         let __f = #f;
-                        let __prev = ::std::cell::RefCell::new(String::new());
+                        let mut __prev = ::std::string::String::new();
                         __scope.create_effect(move || {
-                            let __old = __prev.borrow().clone();
-                            for __c in __old.split_whitespace() {
-                                __h.remove_class(__c);
-                            }
-                            let __new_class = __f();
-                            for __c in __new_class.split_whitespace() {
-                                __h.add_class(__c);
-                            }
-                            *__prev.borrow_mut() = __new_class;
+                            __f(&mut |__new| {
+                                __h.replace_classes(&__prev, __new);
+                                // What this run added is what the next one
+                                // takes off.
+                                __prev.clear();
+                                __prev.push_str(__new);
+                            });
                         });
                     }
                 }),
@@ -616,8 +608,9 @@ impl RootBindings {
                         let __h = #result_var.clone();
                         let __f = #f;
                         __scope.create_effect(move || {
-                            let __resolved = rinch::core::resolve_spacing(&__f());
-                            __h.set_style(#css_prop, &__resolved);
+                            __f(&mut |__v| {
+                                __h.set_style(#css_prop, rinch::core::resolve_spacing_str(__v));
+                            });
                         });
                     }
                 });
@@ -637,15 +630,19 @@ impl RootBindings {
     /// closure calling it.
     fn finish(self, ctx: &DomCodegenContext, body: &TokenStream2) -> (TokenStream2, TokenStream2) {
         if self.evals.is_empty() {
-            let shadows = ctx.site_shadows(&collect_body_captures(body), &no_siblings());
-            let render = wrap_site(&shadows, quote! { move |__child_scope| { #body } });
+            let render = quote! { move |__child_scope| { #body } };
+            let shadows = ctx.site_shadows(&render, &collect_body_captures(body), &no_siblings());
+            let render = wrap_site(&shadows, render);
             return (quote! {}, render);
         }
         let site_self = &self.site_self;
         let arms = self.evals.iter().enumerate().map(|(i, eval)| {
             let index = proc_macro2::Literal::u32_unsuffixed(i as u32);
             quote! {
-                rinch::core::dom::SiteCall::Binding(#index) => rinch::core::dom::SiteOut::Str(#eval),
+                rinch::core::dom::SiteCall::Binding(#index, __sink) => {
+                    #eval;
+                    rinch::core::dom::SiteOut::Written
+                }
             }
         });
         let site_body = quote! {
@@ -654,12 +651,16 @@ impl RootBindings {
                     rinch::core::dom::SiteOut::Node({ #body })
                 }
                 #(#arms)*
-                rinch::core::dom::SiteCall::Binding(_) => {
+                rinch::core::dom::SiteCall::Binding(..) => {
                     ::std::unreachable!("no such root binding")
                 }
             }
         };
-        let shadows = ctx.site_shadows(&collect_body_captures(&site_body), &no_siblings());
+        let shadows = ctx.site_shadows(
+            &site_body,
+            &collect_body_captures(&site_body),
+            &no_siblings(),
+        );
         let bundle = wrap_site(
             &shadows,
             quote! {

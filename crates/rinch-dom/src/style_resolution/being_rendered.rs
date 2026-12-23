@@ -171,7 +171,7 @@ impl RinchDocument {
     /// Dropping rather than parking is what the spec asks for — a hidden
     /// element has no animation effect at all, and is shown again with a *new*
     /// animation from t=0 — and it is also the only thing the desktop shell can
-    /// see: `rinch/src/app/event_dispatch.rs` decides whether to schedule
+    /// see: `rinch/src/app/about_to_wait.rs` decides whether to schedule
     /// another frame from whether `tree.animations.active_animations` holds a running
     /// animation, so a running entry parked here would keep an app rendering
     /// at full rate with nothing on screen moving. [`Self::restart_animations_in_subtree`] is the other half.
@@ -264,7 +264,7 @@ impl RinchDocument {
         // `none` → rendered crossing runs does **not** re-measure everything,
         // because an atomic inline is measured out of Taffy's cache (#784). So
         // the rule it was said to rest on did not hold at all for text inside
-        // an `inline-block`. With that hole closed in `ifc.rs`, deleting this
+        // an `inline-block`. With that hole closed in `ifc/`, deleting this
         // loop fails `a_paused_font_size_animation_in_a_panel_shown_inline_
         // resizes_its_inline_block` — measured, 318x80 against a 159x40
         // reference — and **only** that one: the class route re-cascades the

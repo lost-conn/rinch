@@ -27,6 +27,34 @@ where
         self
     }
 
+    /// Set the smallest size the window may be resized to, in CSS pixels
+    /// (`WindowProps::min_size`, issue #3296): the size the app's layout
+    /// needs. It follows the app's zoom (`rinch::window::set_zoom`), so at
+    /// zoom 0.9 `.min_size(1180.0, 1060.0)` keeps the window at least
+    /// 1062 x 954 of the display's logical pixels. Held for the window
+    /// manager's resize, a borderless window's own resize edges,
+    /// `set_current_window_size` and a window shown again after a hide;
+    /// change it while the window is open with
+    /// `rinch::windows::set_current_window_min_size`.
+    ///
+    /// Wins over the minimum carried by [`window_props`](App::window_props)
+    /// regardless of which is called first. Where it and
+    /// [`max_size`](App::max_size) disagree on an axis, the minimum wins.
+    /// Nothing on the web, where the browser owns the window, or on Android.
+    pub fn min_size(mut self, width: f32, height: f32) -> Self {
+        self.min_size = Some((width, height));
+        self
+    }
+
+    /// Set the largest size the window may be resized to, in CSS pixels
+    /// (`WindowProps::max_size`): [`min_size`](App::min_size)'s counterpart,
+    /// with the same units, zoom and precedence. Change it while the window
+    /// is open with `rinch::windows::set_current_window_max_size`.
+    pub fn max_size(mut self, width: f32, height: f32) -> Self {
+        self.max_size = Some((width, height));
+        self
+    }
+
     /// Configure the theme (colors, radius, dark mode).
     ///
     /// Without this, the default theme CSS is loaded — which is what makes
@@ -161,8 +189,9 @@ where
 
     /// Set the full window configuration.
     ///
-    /// [`title`](App::title) and [`size`](App::size) are applied *over* this,
-    /// so `.title("X").window_props(p)` still gets the title `"X"` rather than
+    /// [`title`](App::title), [`size`](App::size), [`min_size`](App::min_size)
+    /// and [`max_size`](App::max_size) are applied *over* this, so
+    /// `.title("X").window_props(p)` still gets the title `"X"` rather than
     /// `p`'s. Every other field comes from `props`.
     pub fn window_props(mut self, props: WindowProps) -> Self {
         self.props = props;
@@ -196,6 +225,8 @@ where
             props: self.props,
             title: self.title,
             size: self.size,
+            min_size: self.min_size,
+            max_size: self.max_size,
             theme: self.theme,
             fonts: self.fonts,
             font_defaults: self.font_defaults,
@@ -218,6 +249,8 @@ where
             #[cfg(feature = "windowing")]
             font_warmup: self.font_warmup,
             #[cfg(feature = "windowing")]
+            release_startup_pages: self.release_startup_pages,
+            #[cfg(feature = "windowing")]
             smooth_wheel_scroll: self.smooth_wheel_scroll,
             #[cfg(feature = "windowing")]
             devtools: self.devtools,
@@ -227,6 +260,8 @@ where
             vsync: self.vsync,
             #[cfg(feature = "windowing")]
             activation_policy: self.activation_policy,
+            #[cfg(any(feature = "windowing", feature = "android"))]
+            animation: self.animation,
             #[cfg(any(feature = "windowing", feature = "android"))]
             text_rasterization: self.text_rasterization,
             #[cfg(feature = "gpu-renderer")]
@@ -297,6 +332,22 @@ where
         self
     }
 
+    /// Whether a focus the app's code moves before the user first moves the
+    /// focus shows the `:focus-visible` ring (issue #3440). On by default, as
+    /// in Chrome: a `focus()` or `autofocus` with no interaction yet, like a
+    /// field focused as the window opens, is ringed. `false` is the escape hatch for an app
+    /// that wants its startup focus unringed: until the user first gives an
+    /// element the focus (a click on something focusable, or Tab), a script
+    /// focus then shows the ring only after a key press. Tab and other keyboard moves ring the focus either way. (An
+    /// embedded `RinchContext` uses
+    /// [`RinchApp::set_startup_focus_ring`](crate::app::RinchApp::set_startup_focus_ring)
+    /// through `app_mut()`; on the web, the browser decides.)
+    #[cfg(feature = "windowing")]
+    pub fn startup_focus_ring(mut self, enabled: bool) -> Self {
+        self.startup_focus_ring = enabled;
+        self
+    }
+
     /// When the system's generic font families (`sans-serif`, `system-ui`,
     /// `serif`, `monospace`, headed by the app's own) are looked up on a
     /// thread of their own (issue #2552):
@@ -310,6 +361,25 @@ where
     #[cfg(feature = "windowing")]
     pub fn font_warmup(mut self, when: crate::font::FontWarmup) -> Self {
         self.font_warmup = when;
+        self
+    }
+
+    /// Whether the pages of code and read-only data that only starting up
+    /// touched are handed back once the app has started (issue #3295): on
+    /// by default, on Linux (glibc). Two seconds after the first frame, rinch drops
+    /// the process's mappings of every loaded library's and the program's
+    /// never-written pages, so the drivers', the loader's and start-up's own
+    /// code stop counting in the app's resident memory; what the app still
+    /// runs is mapped again from the page cache when it next runs (a minor
+    /// fault, no disk read). The `monitor` scene's GPU start measured 137 MB
+    /// resident before, 46 MB after (144 → 63 MB once it has run a while).
+    /// `false` keeps them mapped;
+    /// `RINCH_RELEASE_STARTUP_PAGES=0` or `1` overrides either way, and
+    /// [`rinch::memory::release_startup_pages`](crate::memory::release_startup_pages)
+    /// does it on demand.
+    #[cfg(feature = "windowing")]
+    pub fn release_startup_pages(mut self, enabled: bool) -> Self {
+        self.release_startup_pages = enabled;
         self
     }
 
@@ -410,6 +480,21 @@ where
     #[cfg(any(feature = "windowing", feature = "android"))]
     pub fn reduced_motion(self, value: Option<bool>) -> Self {
         crate::reduced_motion::set_reduced_motion(value);
+        self
+    }
+
+    /// Force the colour scheme (issue #3277): `Some(ColorScheme::Dark)` makes
+    /// `@media (prefers-color-scheme: dark)` match in every window (and
+    /// `light-dark()` take its dark arm where `color-scheme` allows it), and a
+    /// theme with [`follow_color_scheme`](crate::ThemeProviderProps::follow_color_scheme)
+    /// dark; `None` (the default) follows the desktop's light/dark setting, as
+    /// Chrome does.
+    ///
+    /// The same as [`rinch::set_color_scheme`](crate::color_scheme::set_color_scheme),
+    /// which it calls and which also changes it while the app runs; read it
+    /// reactively with [`rinch::color_scheme`](crate::color_scheme::color_scheme).
+    pub fn color_scheme(self, value: Option<crate::ColorScheme>) -> Self {
+        crate::color_scheme::set_color_scheme(value);
         self
     }
 

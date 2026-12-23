@@ -184,10 +184,12 @@ fn pin_code_lines_in_every_kind_of_line() {
     ] {
         assert_eq!(fit(target, at, at, code), want, "{target}");
     }
-    // A selection across two blocks.
+    // A selection across two blocks: the list item the range ends in keeps
+    // its place and the text after the range (#3680). chrome: the same
+    // (Chrome 159; the list used to be lost, `<p>l3gh</p>`).
     assert_eq!(
         fit("<p>abcd</p><ul><li><p>efgh</p></li></ul>", 3, 11, code),
-        "<p>abl1</p><p>l2</p><p>l3gh</p>"
+        "<p>abl1</p><p>l2</p><p>l3</p><ul><li><p>gh</p></li></ul>"
     );
 }
 
@@ -461,11 +463,13 @@ fn code_lines_are_paragraphs_at_the_start_middle_and_end_of_a_line() {
             3,
             "<ul><li><p>l1</p><p>l2</p><p>l3abcd</p></li></ul>".to_string(),
         ),
+        // At a heading's start the lines go before it and the last joins
+        // it, as Chrome 159's `insertHTML` of the same paragraphs (#3639).
         (
             "<h2>abcd</h2>",
             1,
             1,
-            "<h2>l1</h2><p>l2</p><p>l3abcd</p>".to_string(),
+            "<p>l1</p><p>l2</p><h2>l3abcd</h2>".to_string(),
         ),
         (
             &format!("<p>{img}</p>"),

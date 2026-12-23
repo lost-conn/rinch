@@ -68,6 +68,8 @@ fn main() {
 | `monitor` | `Option<String>` | `None` | The monitor `x`/`y` is on, by the platform's name for it (from `current_window_restore`); settles a position on a desktop whose monitors have different scales |
 | `borderless` | `bool` | `false` | Remove native window decorations |
 | `resizable` | `bool` | `true` | Allow window resizing |
+| `min_size` | `Option<(f32, f32)>` | `None` | Smallest inner size, in CSS pixels (follows the zoom); see [Minimum and maximum size](#minimum-and-maximum-size) |
+| `max_size` | `Option<(f32, f32)>` | `None` | Largest inner size, in CSS pixels, as `min_size` |
 | `transparent` | `bool` | `false` | Enable window transparency |
 | `always_on_top` | `bool` | `false` | Keep window above others |
 | `maximized` | `bool` | `false` | Open the first appearance maximized, `width` x `height` at `x`/`y` being what an un-maximize returns to (see [Bringing the window back as it was](#bringing-the-window-back-as-it-was)) |
@@ -297,6 +299,63 @@ These functions work from onclick handlers and affect the window containing the 
 `set_input_region_current_window(region)` belong to the same family; see
 [Overlay Windows](#overlay-windows) and [Input regions](#input-regions).
 
+### Minimum and maximum size
+
+A window can refuse to be resized smaller (or larger) than its layout can draw
+(issue #3296). Give the limits when the app starts, on the builder or in
+`WindowProps`:
+
+```rust
+App::new(app)
+    .title("Monitor")
+    .size(1280, 1100)
+    .min_size(1180.0, 1060.0)   // the smallest layout that makes sense
+    .max_size(2400.0, 1600.0)
+    .run();
+
+// or, for a window opened with `open_window` / `Window { }`:
+WindowProps { min_size: Some((400.0, 300.0)), ..Default::default() }
+```
+
+and change them while the window is open, when the smallest sensible size
+depends on what it shows:
+
+```rust
+rinch::windows::set_current_window_min_size(Some((900.0, 700.0)));
+rinch::windows::set_current_window_max_size(None); // no maximum
+// or through a window's handle:
+handle.set_min_size(Some((400.0, 300.0)));
+```
+
+- **The units are CSS pixels**, the ones the layout is written in, so the
+  limits follow the [zoom](#zoom) and the display's scale. At zoom 0.9, a
+  1180 x 1060 minimum keeps the window at least 1062 x 954 of the display's
+  logical pixels, and it changes when the zoom does. The window's size itself
+  (`width`/`height`, `set_current_window_size`) stays in the display's logical
+  pixels, as before.
+- **Where they hold:** the window manager keeps them for its own frame and
+  resizing, and rinch keeps them for everything it sizes itself: a
+  [borderless window's resize edges](#custom-resize-handles), including a
+  Wayland layer surface's, `set_current_window_size`, a window shown again
+  after a hide (it comes back inside limits that changed while it was hidden),
+  and a window opened smaller than its minimum. A limit set while the window is
+  open resizes a window that is outside it, unless it is maximized or
+  fullscreen.
+- Where a minimum and a maximum disagree on an axis, the minimum wins, as
+  CSS's `min-width` wins over `max-width`. A value that is not finite, or is
+  negative, is ignored with a warning.
+- **On Wayland** the limits are hints to the compositor
+  (`xdg_toplevel.set_min_size`), as every window size there is.
+- A window [sized by its content](#a-window-sized-by-its-content) ignores
+  them: its `ContentSizing` has its own maximum.
+- **On the web** the browser owns the window, so the builder's `min_size` /
+  `max_size` do nothing there (the page's own CSS, `min-width` on its root,
+  is the tool). On Android they do nothing either.
+
+To start at a zoom that fits the screen, read the monitor's size from
+[Outputs](#outputs-monitors). That is the whole output: rinch does not report
+its work area (the part panels and docks leave free) yet.
+
 ### Hiding, showing, and where the window comes back
 
 `hide_current_window()` takes the window off screen and
@@ -396,6 +455,13 @@ that wants another window raised, and a
 [windowless](#starting-with-no-window-tray-only-apps) app, which has no main
 window, call `WindowHandle::activate_with_token(&token)` on the window's
 handle instead.
+
+**From a tray or notification click.** You need no token of your own there:
+inside a tray callback or a notification's `on_click` (or action), rinch hands
+the click's token to `show_current_window()` and `focus_current_window()`, which
+then activate the window with it. See
+[Platform › Raising the window from a click](platform.md#raising-the-window-from-a-click-wayland).
+`input_activation_token()` returns that token while the callback runs.
 
 `take_launch_activation_token()` is `unsafe` because it changes the process's
 environment, which is undefined behaviour while another thread reads it: call
@@ -1440,6 +1506,17 @@ differ (a binary run through a symlink has `argv[0]` naming the link), so a
 `.desktop` file whose `StartupWMClass` must match on both should set
 `WindowProps::app_id`.
 
+A Wayland compositor finds a window's taskbar icon through the desktop entry
+named like its `app_id`. When the app has a `WindowProps::icon` and no entry is
+installed, rinch writes a hidden one (`NoDisplay=true`, marked
+`X-Rinch-Stub=true`) to `$XDG_DATA_HOME/applications/<app_id>.desktop` (by
+default `~/.local/share/applications`), with the icon under
+`$XDG_DATA_HOME/rinch/icons`. Once the app is installed from a package that
+ships `<app_id>.desktop` in a system directory (`$XDG_DATA_DIRS`, by default
+`/usr/local/share` and `/usr/share`), rinch writes nothing and removes the stub
+and icon it wrote earlier as the app starts, so the packaged entry is the one
+the menu and `gtk-launch` see. It never removes an entry it did not write.
+
 ### Wayland layer-shell overlays
 
 A plain xdg-toplevel cannot refuse keyboard focus or a taskbar entry: the
@@ -2395,6 +2472,20 @@ It accepts `auto`, `gpu`, `software`, and `cpu` (an alias of `software`), trimme
 
 Everywhere else, `gpu_handle()` returns `None` for the whole session while the software renderer presents, so code that reads it should handle `None`.
 
+### Which GPU
+
+On a machine with more than one GPU, the GPU renderer uses **the system's GPU**, the one the desktop itself is drawn with, as a browser does. On a hybrid laptop that is the integrated GPU, so a rinch window doesn't wake the discrete GPU or keep it awake while the window is open. On a desktop whose discrete GPU drives the display, it is the discrete GPU. On Linux the choice follows Mesa (the compositor's GPU, or the one `DRI_PRIME` names), and on Windows it usually follows the GPU setting under Settings › Display › Graphics. On macOS it is the integrated GPU. A software driver such as lavapipe is used only when there is no hardware GPU.
+
+An app that wants a particular kind of GPU asks for it:
+
+```rust
+App::new(app)
+    .gpu_preference(GpuPreference::HighPerformance) // the discrete GPU
+    .run();
+```
+
+`GpuPreference::LowPower` asks for the integrated GPU, and `GpuPreference::System` is the default. The `RINCH_GPU_PREFERENCE` environment variable (`system`, `low-power`, `high-performance`; also `low`/`integrated` and `high`/`discrete`) overrides the app's choice. Unlike `App::gpu_config`, this doesn't count as configuring the device: `Renderer::Auto` still falls back to software, and `RINCH_RENDERER` still applies. A device the app supplies with `App::external_gpu` is used as it is. In the browser, `rinch::web_gpu::set_gpu_preference` passes the choice to WebGPU as a hint, and by default rinch passes none.
+
 ### GPU antialiasing
 
 The GPU renderer antialiases every shape, image edge and glyph with **area coverage** (`GpuAntialiasing::Area`, Vello's `AaConfig::Area`), which gives an edge any of about 240 levels and is the cheapest mode Vello has. Until issue #2286 the desktop window and the embed overlay drew with 16-sample MSAA, which gives an edge at most 15 levels between ground and ink; on lavapipe a full page of 13px text took 37.7 ms with it and 24.8 ms with area coverage, and on a phone GPU MSAA cost 3.5 times as much for the whole frame (Android always drew with area coverage).
@@ -2473,6 +2564,6 @@ let honoured: Presentation = set_vsync(true);
 
 **Vsync off does not make an idle window spin.** rinch draws a frame when something asks for one — a continuous `RenderSurface`, a running animation or transition, a texture source's new frame, input — and with vsync off those frames follow each other as fast as they can be drawn. A window with nothing to draw still sleeps.
 
-The setting applies to the main window's surface and to the DevTools window's, and a window re-created by hide/show takes it. **The software renderer ignores it**: softbuffer has no present mode, so its pacing is the windowing system's (on Wayland a frame waits until the compositor has released the buffer it reuses). The `gpu-device-config` example's `RINCH_GPU_MODE=frames` shows the frame time with a vsync button; `RINCH_MEASURE_FRAMES=300` makes it print a summary of each mode and exit.
+The setting applies to the main window's surface and to the DevTools window's, and a window re-created by hide/show takes it. **The software renderer ignores it**: softbuffer has no present mode, and an app's frames are paced to the display: on Wayland by the compositor's frame callbacks, on X11, Windows and macOS by the refresh rate of the window's monitor (60 Hz when it reports none). A running animation therefore draws once per refresh, not as fast as the CPU allows (a `RenderSurface` asking for its own repaints is not held), and a window the platform reports hidden draws nothing until it is shown again: macOS reports it, X11 only without a compositing window manager. The `gpu-device-config` example's `RINCH_GPU_MODE=frames` shows the frame time with a vsync button; `RINCH_MEASURE_FRAMES=300` makes it print a summary of each mode and exit.
 
-**Windows the compositor is not showing (Wayland, #2669).** With vsync on, a GPU present on Wayland can wait for the compositor's go-ahead for the previous frame, which a compositor sends only while it shows the window: a layer surface hidden under another, a window on a workspace that is not shown, on some compositors a minimised one. rinch therefore waits for that go-ahead itself (a `wl_surface.frame` callback) before presenting again, without blocking: the hidden window simply stops drawing, picks up again when it is shown (at its current size), and the app's other windows run on. Where the compositor offers `wp_fifo_v1` (KWin) the driver paces vsync with it and a hidden window cannot stall, so rinch does not add its own wait there. `App::wayland_frame_pacing(WaylandFramePacing::On | Off | Auto)` or `RINCH_WAYLAND_FRAME_PACING=on|off|auto` (over the app's choice) forces it; `Auto` is the default. Vsync off, other platforms and the software renderer are not affected.
+**Windows the compositor is not showing (Wayland, #2669).** With vsync on, a GPU present on Wayland can wait for the compositor's go-ahead for the previous frame, which a compositor sends only while it shows the window: a layer surface hidden under another, a window on a workspace that is not shown, on some compositors a minimised one. rinch therefore waits for that go-ahead itself (a `wl_surface.frame` callback) before presenting again, without blocking: the hidden window simply stops drawing, picks up again when it is shown (at its current size), and the app's other windows run on. Where the compositor offers `wp_fifo_v1` (KWin) the driver paces vsync with it and a hidden window cannot stall, so rinch does not add its own wait there. `App::wayland_frame_pacing(WaylandFramePacing::On | Off | Auto)` or `RINCH_WAYLAND_FRAME_PACING=on|off|auto` (over the app's choice) forces it; `Auto` is the default. Vsync off and other platforms are not affected; the software renderer is paced as described above.

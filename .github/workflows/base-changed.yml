@@ -28,8 +28,10 @@ name: Base changed
 #
 #   * onto `develop`: the per-PR tier, `ci.yml` and `docs.yml`, and Perf's
 #     opt-in (`perf.yml`, label-gated inside).
-#   * onto `main` (the urgent-fix path): `ci.yml` and `docs.yml`, the landing
-#     tier (`landing.yml`) and the release tier (`release.yml`).
+#   * onto `main` (the urgent-fix path): the landing tier (`landing.yml`),
+#     which produces every check `main` requires, lints and `docs (full)`
+#     included (#3446), and the release tier (`release.yml`). Not `ci.yml` or
+#     `docs.yml`, which do not run on a pull request into `main` either.
 #
 # Their checks are named `ci / test-changed (unit)`, `docs / docs (rustdoc)`
 # and so on, which are not the names a branch requires. So `hold` and
@@ -96,9 +98,14 @@ jobs:
     outputs:
       runs: ${{ steps.hold.outputs.runs }}
     steps:
+      # The self-test reads the workflows and docs/internals/ci.md too: this
+      # list must cover its INPUTS, which the self-test itself checks (#3279).
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
+            docs/internals
 
       - name: Self-test
         run: python3 .github/scripts/test_retarget_checks.py
@@ -116,15 +123,25 @@ jobs:
           --base "$BASE" --sha "$SHA" --details "$DETAILS" --run "$RUN"
 
   ci:
-    if: github.event.action == 'edited' && github.event.changes.base != null
+    if: >-
+      github.event.action == 'edited' && github.event.changes.base != null
+      && github.event.pull_request.base.ref == 'develop'
+    # Its lint jobs ask for `actions: write` (they prune cargo caches on a
+    # push, never in a call; #3607).
+    permissions:
+      contents: read
+      actions: write
     uses: ./.github/workflows/ci.yml
 
   docs:
-    if: github.event.action == 'edited' && github.event.changes.base != null
+    if: >-
+      github.event.action == 'edited' && github.event.changes.base != null
+      && github.event.pull_request.base.ref == 'develop'
     permissions:
       contents: read
       pages: write
       id-token: write
+      actions: write
     uses: ./.github/workflows/docs.yml
 
   perf:
@@ -134,18 +151,25 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      actions: write
     uses: ./.github/workflows/perf.yml
 
   landing:
     if: >-
       github.event.action == 'edited' && github.event.changes.base != null
       && github.event.pull_request.base.ref == 'main'
+    permissions:
+      contents: read
+      actions: write
     uses: ./.github/workflows/landing.yml
 
   release:
     if: >-
       github.event.action == 'edited' && github.event.changes.base != null
       && github.event.pull_request.base.ref == 'main'
+    permissions:
+      contents: read
+      actions: write
     uses: ./.github/workflows/release.yml
 
   report:

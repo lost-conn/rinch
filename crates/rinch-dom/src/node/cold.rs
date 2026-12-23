@@ -18,6 +18,8 @@
 //!   that is not the default and drops the box once everything in it is back
 //!   to the default. It also holds where an out-of-flow box was hoisted to
 //!   (#591) and an absolute box's static anchor (#1404).
+//!   It also keeps the one piece of control state that is not a cache, an
+//!   `<input>`'s app-written `value` once the user changed it (#3714).
 //! * [`MotionSpecs`] — the parsed `transition` and `animation` lists, 48
 //!   bytes inline before, on the few nodes that declare one.
 //!
@@ -32,6 +34,10 @@ use super::{InputLineMetrics, Node, RawNodeId};
 use crate::animation::types::AnimationSpec;
 use crate::out_of_flow::StaticAnchor;
 use crate::transition::TransitionSpec;
+
+/// A `field-sizing: content` textarea's text heights, `(width bits, height)`,
+/// under the key of what its text is shaped from.
+type ContentSizedHeights = Option<(u64, Vec<(u32, f32)>)>;
 
 /// The shaping caches of a form control (see the module docs). Each one is
 /// keyed by a hash of what it was computed from, so a stale entry is a miss,
@@ -68,6 +74,34 @@ pub(crate) struct FormCaches {
     /// when the control is shaped unfocused, so only the field being edited
     /// keeps one.
     pub(crate) input_text_layout: RefCell<Option<(u64, parley::layout::Layout<Brush>)>>,
+    /// A text control's text as shaped at 1x, its lines' starts, baselines
+    /// and boxes (`form_control::FieldLines`), under the hash of what it was
+    /// shaped from: where paint puts each device-scale line off scale 1
+    /// (#3800). Kept whenever the text is shaped at 1x — by
+    /// `displayed_metrics` and by paint at scale 1 — so a repaint at another
+    /// scale shapes nothing at 1x (#3801).
+    pub(crate) field_lines: RefCell<Option<(u64, std::rc::Rc<crate::form_control::FieldLines>)>>,
+    /// A `field-sizing: content` `<textarea>`'s text height at each width
+    /// it was measured at, under the hash of what its text is shaped from
+    /// (`ContentSizing::key`, #3203), so a layout's repeated measures at one
+    /// width shape once. A few widths are kept; a new key drops them all.
+    pub(crate) content_sized_heights: RefCell<ContentSizedHeights>,
+    /// A `<textarea>`'s **unrounded** content-box width as of its last
+    /// layout (`clamp_scroll_offsets` writes it): the width its text is
+    /// broken at (`form_control::text_column`). A `field-sizing: content`
+    /// textarea's measure breaks its text at Taffy's unrounded width, so
+    /// paint, the caret and the scroll extent must too, or a line within the
+    /// rounding of the column's edge wraps in one and not the other (review
+    /// of #3203; #3202 is the same for an inline formatting context). `None`
+    /// until laid out, or while the node has no box.
+    pub(crate) textarea_content_width: Cell<Option<f32>>,
+    /// Not a cache: an `<input>`'s `value` attribute as the app last wrote
+    /// it (HTML's default value, `""` for none), kept once the runtime's own
+    /// writes (a keystroke, a step) replace the attribute with the live value
+    /// (`Node::write_live_value`); `None` while the attribute is the app's.
+    /// A number or range input counts its step from it (#3714). Here, not
+    /// on `Node`, as only a control the user changed holds one.
+    pub(crate) authored_value: Option<Box<str>>,
 }
 
 /// Layout state only a few boxes hold (see the module docs). Every field's
@@ -149,6 +183,10 @@ pub(crate) struct RareLayout {
     /// leaves it, and every bake of its size reads it. `StaticAnchor::EDGE`
     /// (the block's start edge: the whole width) on every other box.
     pub(crate) abs_static_anchor: StaticAnchor,
+    /// The same on the vertical axis (rinch #3824): where a box with both
+    /// vertical insets `auto` and a `stretch` height, min or max height
+    /// starts, ends or is centred, the room that size fills.
+    pub(crate) abs_static_anchor_y: StaticAnchor,
 }
 
 /// The parsed CSS `transition` and `animation` specs of a node that declares
@@ -168,12 +206,31 @@ static NO_RARE_LAYOUT: RareLayout = RareLayout {
     clamp_height: None,
     hoisted_out_of_flow_to: None,
     abs_static_anchor: StaticAnchor::EDGE,
+    abs_static_anchor_y: StaticAnchor::EDGE,
 };
 
 impl Node {
     /// This control's shaping caches, or `None` if nothing was cached on it.
     pub(crate) fn form_caches(&self) -> Option<&FormCaches> {
         self.form_caches.get().map(|b| &**b)
+    }
+
+    /// The `value` the app wrote, kept aside by a live-value write
+    /// ([`FormCaches::authored_value`]); `None` while the attribute is it.
+    pub(crate) fn authored_value(&self) -> Option<&str> {
+        self.form_caches()?.authored_value.as_deref()
+    }
+
+    /// Keep (`Some`) or drop (`None`) the app-written `value`
+    /// ([`FormCaches::authored_value`]); dropping allocates nothing.
+    pub(crate) fn set_authored_value(&mut self, value: Option<Box<str>>) {
+        if value.is_none() && self.form_caches().is_none() {
+            return;
+        }
+        self.form_caches_or_init();
+        if let Some(caches) = self.form_caches.get_mut() {
+            caches.authored_value = value;
+        }
     }
 
     /// This control's shaping caches, allocated empty on first use.
@@ -264,8 +321,10 @@ mod tests {
     /// interned boxed slice (`Attributes`, 16 bytes where the `HashMap` was
     /// 48), and 696 once the dead `computed_style_str` went, the
     /// `transition`/`animation` specs moved to [`MotionSpecs`] and the
-    /// hoisting host and static anchor of out-of-flow boxes to [`RareLayout`].
-    /// The pin is that size exactly (688 in a release build, which drops
+    /// hoisting host and static anchor of out-of-flow boxes to [`RareLayout`];
+    /// 680 once the node stopped keeping its box's Taffy id (a node's box is
+    /// named by the node's id, `docs/design/taffy-own-storage.md` stage 4).
+    /// The pin is that size exactly (672 in a release build, which drops
     /// debug-only fields), so any change is a decision: a field that grows
     /// it belongs in [`FormCaches`], [`RareLayout`], [`MotionSpecs`] or a
     /// box of its own unless most nodes use it, and a change that shrinks
@@ -274,7 +333,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn node_stays_small() {
         let size = std::mem::size_of::<Node>();
-        let pinned = if cfg!(debug_assertions) { 696 } else { 688 };
+        let pinned = if cfg!(debug_assertions) { 680 } else { 672 };
         assert_eq!(
             size, pinned,
             "size_of::<Node>() is {size} bytes, pinned at {pinned}: every node in the slab \

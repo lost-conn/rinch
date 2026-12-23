@@ -20,6 +20,10 @@ wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
 #[cfg(all(feature = "windowing", target_os = "linux"))]
 mod activation_token_2501;
+#[cfg(all(feature = "testing", feature = "windowing", feature = "components"))]
+mod base_styles_off_3194;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod bsd_backends_3723;
 #[cfg(feature = "clipboard")]
 mod clipboard_copy_then;
 #[cfg(feature = "windowing")]
@@ -27,9 +31,21 @@ mod component_colors_2200;
 #[cfg(feature = "windowing")]
 mod component_layers_2208;
 #[cfg(feature = "windowing")]
+mod component_sheet_triggers_3315;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod context_menu_2170;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod context_menu_escape_hook_3442;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod dblclick_3341;
+#[cfg(feature = "windowing")]
 mod debug_event_latency;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod dropdown_menu_escape_hook_3458;
 #[cfg(feature = "windowing")]
 mod editor_html_roundtrip;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod editor_tab_focus_3455;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embed"))]
 mod embed_web_fonts_2102;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embed"))]
@@ -38,8 +54,14 @@ mod embed_web_images_2100;
 mod filled_contrast_2208;
 #[cfg(all(feature = "windowing", target_os = "linux"))]
 mod first_frame_scale_2652;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod focus_modality_click_3429;
 #[cfg(all(feature = "windowing", target_os = "linux"))]
 mod focus_race_2731;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod focus_visible_option_3767;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod focus_visible_script_3440;
 #[cfg(feature = "gpu-renderer")]
 mod gpu_absolute_escape_2815;
 #[cfg(feature = "gpu-renderer")]
@@ -55,6 +77,8 @@ mod gpu_border_edges_2344;
 #[cfg(feature = "gpu-renderer")]
 mod gpu_box_snap_2368;
 #[cfg(feature = "gpu-renderer")]
+mod gpu_colr_glyphs_3153;
+#[cfg(feature = "gpu-renderer")]
 mod gpu_conic_gradient_2719;
 #[cfg(feature = "gpu-renderer")]
 mod gpu_decoded_rgba_2740;
@@ -66,6 +90,12 @@ mod gpu_filter_2719;
 mod gpu_fixed_escape_549;
 #[cfg(feature = "gpu-renderer")]
 mod gpu_glyph_atlas_2286;
+#[cfg(feature = "gpu-renderer")]
+mod gpu_gradient_extend_3625;
+#[cfg(feature = "gpu-renderer")]
+mod gpu_gradient_focal_outside_3748;
+#[cfg(feature = "gpu-renderer")]
+mod gpu_gradient_hard_stops_3613;
 #[cfg(feature = "gpu-renderer")]
 mod gpu_gradient_mask_1798;
 #[cfg(feature = "gpu-renderer")]
@@ -96,10 +126,14 @@ mod gpu_svg_images_2111;
 mod gpu_text_clip_stroke_2719;
 #[cfg(all(feature = "windowing", target_os = "linux"))]
 mod hide_show_geometry;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod html_root_viewport_3500_3501;
 #[cfg(any(feature = "windowing", feature = "gpu-renderer"))]
 mod image_filter_2534;
 #[cfg(all(feature = "windowing", target_os = "linux"))]
 mod input_region_2741;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod keyboard_context_menu_3342;
 #[cfg(all(feature = "testing", feature = "windowing"))]
 mod keyboard_scroll_2977;
 #[cfg(all(feature = "windowing", target_os = "linux"))]
@@ -109,7 +143,9 @@ mod layer_one_commit_2464;
 #[cfg(feature = "windowing")]
 mod light_variants_dark_scheme_2879;
 mod menu_dom_bar_frame_1032;
-#[cfg(feature = "windowing")]
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod menu_key_hook_rsx_3387;
+#[cfg(all(feature = "testing", feature = "windowing"))]
 mod option_hover_selected_2727;
 #[cfg(all(feature = "testing", feature = "windowing"))]
 mod smooth_scroll_2291;
@@ -117,19 +153,35 @@ mod support;
 #[cfg(all(feature = "testing", feature = "windowing"))]
 mod test_app_children_2793;
 #[cfg(all(feature = "testing", feature = "windowing"))]
+mod test_app_frame_3200;
+#[cfg(all(feature = "testing", feature = "windowing"))]
 mod test_app_outputs_2836;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod test_app_svg_styles_3333;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod test_app_window_size_limits_3296;
 #[cfg(all(feature = "testing", feature = "windowing"))]
 mod testing_harness;
 #[cfg(all(feature = "testing", feature = "windowing"))]
+mod testing_host_thread_3201;
+#[cfg(all(feature = "testing", feature = "windowing"))]
 mod testing_parallel_send_2778;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod textarea_field_sizing_typing_3256;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod tokio_targets_3395;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod transition_layout_props_3399;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod transition_percentages_2051;
+#[cfg(all(feature = "testing", feature = "windowing"))]
+mod transition_zero_list_3416;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod tray_backends_3716;
 #[cfg(feature = "windowing")]
 mod tree_row_states_2871;
 #[cfg(all(feature = "testing", feature = "windowing"))]
 mod ui_clock_2842;
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[path = "../support/program_modules.rs"]
-mod program_modules;
 
 /// Every file under `tests/it/` is reached by a `mod` line: cargo builds
 /// only those, so a file without one would silently never run. On the host
@@ -137,6 +189,53 @@ mod program_modules;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn every_file_is_a_module() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it");
-    program_modules::assert_every_file_is_a_module(&root, 60);
+    rinch_core::test_program::assert_every_file_is_a_module(env!("CARGO_MANIFEST_DIR"), 61);
+}
+
+/// Every `gpu_*` module here is named by the release tier's `test-gpu
+/// (lavapipe)` job (`.github/workflows/release.yml`). Their tests are
+/// `#[ignore]`d, as they need an adapter, and that job runs each module by
+/// name, so no other job would notice a module it leaves out: until #3625
+/// five were never run anywhere. On the host only, as above.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn the_release_tier_runs_every_gpu_module() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let release = std::fs::read_to_string(root.join("../../.github/workflows/release.yml"))
+        .expect("the release workflow");
+    let modules: Vec<String> = std::fs::read_dir(root.join("tests/it"))
+        .expect("tests/it")
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|f| Some(f.strip_suffix(".rs")?.to_string()))
+        .filter(|m| m.starts_with("gpu_"))
+        .collect();
+    // The positive control: the walk sees the modules (30 on 2026-12-16).
+    assert!(
+        modules.len() >= 30,
+        "only {} gpu_ modules found",
+        modules.len()
+    );
+    // A module counts only on a `run` of this program (`-p rinch ... --test it
+    // --`, the line before its `--ignored <module>::`), not in a comment.
+    let lines: Vec<&str> = release
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    let runs = |m: &str| {
+        let filter = format!("--ignored {m}:: ");
+        lines.windows(2).any(|w| {
+            w[0].starts_with("run ")
+                && w[0].contains("-p rinch ")
+                && w[0].contains("--test it --")
+                && w[1].starts_with(&filter)
+        })
+    };
+    let missing: Vec<&String> = modules.iter().filter(|m| !runs(m)).collect();
+    assert!(
+        missing.is_empty(),
+        "release.yml's test-gpu job runs no `--ignored <module>::` for {missing:?}; \
+         add a `run <count> -p rinch --features gpu,video --test it -- --ignored <module>:: \
+         --test-threads=1` line"
+    );
 }

@@ -2,6 +2,7 @@
 
 use peniko::Color;
 
+use crate::computed_style::svg::{SvgGeometry, SvgStyle};
 use crate::computed_style::{
     BackgroundValue, ComputedStyle, DimensionValue, LengthPercentageAutoValue,
     LengthPercentageValue, TransformValue,
@@ -95,13 +96,13 @@ pub fn diff_animatable(old: &ComputedStyle, new: &ComputedStyle) -> Vec<Property
     );
 
     // Background position (#468)
-    diff_lp_exact(
+    diff_lp(
         &mut changes,
         TransitionProperty::BackgroundPositionX,
         &old.background_position_x,
         &new.background_position_x,
     );
-    diff_lp_exact(
+    diff_lp(
         &mut changes,
         TransitionProperty::BackgroundPositionY,
         &old.background_position_y,
@@ -225,6 +226,16 @@ pub fn diff_animatable(old: &ComputedStyle, new: &ComputedStyle) -> Vec<Property
         diff_corner_radius(&mut changes, prop, (ox, oy), (nx, ny));
     }
 
+    // `min-*`, `max-*`, the insets, the gaps and `flex-basis` (#3399).
+    for property in LAYOUT_SIZING {
+        if let (Some(old_value), Some(new_value)) = (
+            super::layout_props::read(old, property),
+            super::layout_props::read(new, property),
+        ) {
+            diff_exact(&mut changes, property, old_value, new_value);
+        }
+    }
+
     // Font size
     if !approx_eq(old.font_size, new.font_size) {
         changes.push(PropertyChange {
@@ -243,7 +254,127 @@ pub fn diff_animatable(old: &ComputedStyle, new: &ComputedStyle) -> Vec<Property
         });
     }
 
+    // SVG's paint properties (#3308), between two styles of an SVG element.
+    if let (Some(old), Some(new)) = (&old.svg, &new.svg)
+        && !std::sync::Arc::ptr_eq(old, new)
+    {
+        diff_svg(old, new, &mut changes);
+    }
+    if let (Some(old), Some(new)) = (&old.svg_geometry, &new.svg_geometry)
+        && !std::sync::Arc::ptr_eq(old, new)
+    {
+        diff_svg_geometry(old, new, &mut changes);
+    }
+
     changes
+}
+
+/// The properties [`super::layout_props`] reads, in the order the differ
+/// reports them.
+const LAYOUT_SIZING: [TransitionProperty; 11] = [
+    TransitionProperty::MinWidth,
+    TransitionProperty::MinHeight,
+    TransitionProperty::MaxWidth,
+    TransitionProperty::MaxHeight,
+    TransitionProperty::FlexBasis,
+    TransitionProperty::Top,
+    TransitionProperty::Right,
+    TransitionProperty::Bottom,
+    TransitionProperty::Left,
+    TransitionProperty::RowGap,
+    TransitionProperty::ColumnGap,
+];
+
+/// [`diff_animatable`] for SVG's paint properties.
+fn diff_svg(old: &SvgStyle, new: &SvgStyle, changes: &mut Vec<PropertyChange>) {
+    use AnimatableValue as V;
+    let pairs = [
+        (
+            TransitionProperty::Fill,
+            V::SvgPaint(old.fill),
+            V::SvgPaint(new.fill),
+        ),
+        (
+            TransitionProperty::Stroke,
+            V::SvgPaint(old.stroke),
+            V::SvgPaint(new.stroke),
+        ),
+        (
+            TransitionProperty::FillOpacity,
+            V::Float(old.fill_opacity),
+            V::Float(new.fill_opacity),
+        ),
+        (
+            TransitionProperty::StrokeOpacity,
+            V::Float(old.stroke_opacity),
+            V::Float(new.stroke_opacity),
+        ),
+        (
+            TransitionProperty::StrokeWidth,
+            V::LengthPercentage(old.stroke_width),
+            V::LengthPercentage(new.stroke_width),
+        ),
+        (
+            TransitionProperty::StrokeDasharray,
+            V::DashArray(old.stroke_dasharray.clone()),
+            V::DashArray(new.stroke_dasharray.clone()),
+        ),
+        (
+            TransitionProperty::StrokeDashoffset,
+            V::LengthPercentage(old.stroke_dashoffset),
+            V::LengthPercentage(new.stroke_dashoffset),
+        ),
+    ];
+    for (property, old_value, new_value) in pairs {
+        if !old_value.same_computed_value(&new_value) {
+            changes.push(PropertyChange {
+                property,
+                old_value,
+                new_value,
+            });
+        }
+    }
+}
+
+/// [`diff_animatable`] for SVG's geometry properties (#3308).
+fn diff_svg_geometry(old: &SvgGeometry, new: &SvgGeometry, changes: &mut Vec<PropertyChange>) {
+    use AnimatableValue as V;
+    use TransitionProperty as P;
+    let pairs = [
+        (
+            P::Cx,
+            V::LengthPercentage(old.cx),
+            V::LengthPercentage(new.cx),
+        ),
+        (
+            P::Cy,
+            V::LengthPercentage(old.cy),
+            V::LengthPercentage(new.cy),
+        ),
+        (P::R, V::LengthPercentage(old.r), V::LengthPercentage(new.r)),
+        (
+            P::Rx,
+            V::LengthPercentageAuto(old.rx),
+            V::LengthPercentageAuto(new.rx),
+        ),
+        (
+            P::Ry,
+            V::LengthPercentageAuto(old.ry),
+            V::LengthPercentageAuto(new.ry),
+        ),
+        (P::X, V::LengthPercentage(old.x), V::LengthPercentage(new.x)),
+        (P::Y, V::LengthPercentage(old.y), V::LengthPercentage(new.y)),
+        (P::D, V::Path(old.d.clone()), V::Path(new.d.clone())),
+    ];
+    for (property, old_value, new_value) in pairs {
+        if !old_value.same_computed_value(&new_value) {
+            changes.push(PropertyChange {
+                property,
+                old_value,
+                new_value,
+            });
+        }
+    }
 }
 
 /// The tolerance every animatable comparison in this module uses: two computed
@@ -279,77 +410,81 @@ fn diff_option_color(
     }
 }
 
+/// Pushes a change when `old` and `new` are not the same computed value
+/// ([`AnimatableValue::same_computed_value`]).
+///
+/// Every length-like property is compared this way (#2051), whatever its two
+/// values' kinds. The differ used to start a transition on width, height and
+/// margin only between two lengths, and to compare padding, border widths and
+/// corner radii by `to_px()`, which reads a percentage as 0. So a meter whose
+/// fill moved `20%` → `100%` jumped to the end, and `padding: 0` → `10%` saw no
+/// change at all, where Chrome eases both (a length against a percentage as a
+/// `calc()`, #767).
+///
+/// Whether the change then *starts* a transition is not decided here:
+/// `start_transitions` asks [`AnimatableValue::transitionable`], so a pair
+/// such as `auto` against a length starts none, and cancels a running one so
+/// the after-change value stands (css-transitions-1 §3, items 1 and 4.2).
+fn diff_exact(
+    changes: &mut Vec<PropertyChange>,
+    property: TransitionProperty,
+    old_value: AnimatableValue,
+    new_value: AnimatableValue,
+) {
+    if !old_value.same_computed_value(&new_value) {
+        changes.push(PropertyChange {
+            property,
+            old_value,
+            new_value,
+        });
+    }
+}
+
 fn diff_dimension(
     changes: &mut Vec<PropertyChange>,
     prop: TransitionProperty,
     old: &DimensionValue,
     new: &DimensionValue,
 ) {
-    match (old, new) {
-        (DimensionValue::Length(a), DimensionValue::Length(b)) if !approx_eq(*a, *b) => {
-            changes.push(PropertyChange {
-                property: prop,
-                old_value: AnimatableValue::Dimension(*old),
-                new_value: AnimatableValue::Dimension(*new),
-            });
-        }
-        _ => {}
-    }
+    diff_exact(
+        changes,
+        prop,
+        AnimatableValue::Dimension(*old),
+        AnimatableValue::Dimension(*new),
+    );
 }
 
-/// A corner's two radii as one change. Compared with `to_px` like
-/// [`diff_lp`], so a percentage-only change is no change here either.
+/// A corner's two radii as one change, so the two halves of a corner start,
+/// retarget and finish together.
 fn diff_corner_radius(
     changes: &mut Vec<PropertyChange>,
     prop: TransitionProperty,
     old: (&LengthPercentageValue, &LengthPercentageValue),
     new: (&LengthPercentageValue, &LengthPercentageValue),
 ) {
-    if !approx_eq(old.0.to_px(), new.0.to_px()) || !approx_eq(old.1.to_px(), new.1.to_px()) {
-        changes.push(PropertyChange {
-            property: prop,
-            old_value: AnimatableValue::CornerRadius(*old.0, *old.1),
-            new_value: AnimatableValue::CornerRadius(*new.0, *new.1),
-        });
-    }
+    diff_exact(
+        changes,
+        prop,
+        AnimatableValue::CornerRadius(*old.0, *old.1),
+        AnimatableValue::CornerRadius(*new.0, *new.1),
+    );
 }
 
+/// Padding, border widths and `background-position` (#468, which first
+/// compared a position exactly, since one is as often a percentage as a
+/// length).
 fn diff_lp(
     changes: &mut Vec<PropertyChange>,
     prop: TransitionProperty,
     old: &LengthPercentageValue,
     new: &LengthPercentageValue,
 ) {
-    let old_px = old.to_px();
-    let new_px = new.to_px();
-    if !approx_eq(old_px, new_px) {
-        changes.push(PropertyChange {
-            property: prop,
-            old_value: AnimatableValue::LengthPercentage(*old),
-            new_value: AnimatableValue::LengthPercentage(*new),
-        });
-    }
-}
-
-/// `diff_lp` compares `to_px()`, which reads every percentage as 0 — so a
-/// `background-position` change from `0%` to `100%` would be no change at
-/// all. A position is as often a percentage as a length, so it is compared
-/// as the computed value it is (#468).
-fn diff_lp_exact(
-    changes: &mut Vec<PropertyChange>,
-    prop: TransitionProperty,
-    old: &LengthPercentageValue,
-    new: &LengthPercentageValue,
-) {
-    let old_value = AnimatableValue::LengthPercentage(*old);
-    let new_value = AnimatableValue::LengthPercentage(*new);
-    if !old_value.same_computed_value(&new_value) {
-        changes.push(PropertyChange {
-            property: prop,
-            old_value,
-            new_value,
-        });
-    }
+    diff_exact(
+        changes,
+        prop,
+        AnimatableValue::LengthPercentage(*old),
+        AnimatableValue::LengthPercentage(*new),
+    );
 }
 
 fn diff_lpa(
@@ -358,18 +493,12 @@ fn diff_lpa(
     old: &LengthPercentageAutoValue,
     new: &LengthPercentageAutoValue,
 ) {
-    match (old, new) {
-        (LengthPercentageAutoValue::Length(a), LengthPercentageAutoValue::Length(b))
-            if !approx_eq(*a, *b) =>
-        {
-            changes.push(PropertyChange {
-                property: prop,
-                old_value: AnimatableValue::LengthPercentageAuto(*old),
-                new_value: AnimatableValue::LengthPercentageAuto(*new),
-            });
-        }
-        _ => {}
-    }
+    diff_exact(
+        changes,
+        prop,
+        AnimatableValue::LengthPercentageAuto(*old),
+        AnimatableValue::LengthPercentageAuto(*new),
+    );
 }
 
 /// Whether a transform changed, by the rule a running transition's end value

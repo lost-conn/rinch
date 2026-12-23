@@ -38,7 +38,7 @@ async fn tick() {
     let _ = wasm_bindgen_futures::JsFuture::from(p).await;
 }
 
-async fn sleep(ms: i32) {
+pub(crate) async fn sleep(ms: i32) {
     let p = js_sys::Promise::new(&mut |resolve, _| {
         let _ = web_sys::window()
             .unwrap()
@@ -49,7 +49,7 @@ async fn sleep(ms: i32) {
 
 /// Wait until `cond` holds, or fail naming `what` after 10 s of wall
 /// clock (not a tick count: a throttled timer would stretch that).
-async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = js_sys::Date::now() + 10_000.0;
     while js_sys::Date::now() < deadline {
         if cond() {
@@ -72,15 +72,15 @@ fn trickle(peer: &Peer) -> Inbox {
     inbox
 }
 
-struct Pair {
-    a: Peer,
-    b: Peer,
+pub(crate) struct Pair {
+    pub(crate) a: Peer,
+    pub(crate) b: Peer,
     a_out: Inbox,
     b_out: Inbox,
 }
 
 impl Pair {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let a = Peer::new(RtcConfig::default()).unwrap();
         let b = Peer::new(RtcConfig::default()).unwrap();
         let (a_out, b_out) = (trickle(&a), trickle(&b));
@@ -105,7 +105,7 @@ impl Pair {
         self.pump();
     }
 
-    async fn connect(&self) {
+    pub(crate) async fn connect(&self) {
         self.negotiate().await;
         until("both connected", || {
             self.pump();
@@ -197,7 +197,7 @@ fn record_frames(t: &RemoteTrack) -> Frames {
     frames
 }
 
-fn remote_slot(peer: &Peer) -> Rc<RefCell<Vec<RemoteTrack>>> {
+pub(crate) fn remote_slot(peer: &Peer) -> Rc<RefCell<Vec<RemoteTrack>>> {
     let got: Rc<RefCell<Vec<RemoteTrack>>> = Rc::default();
     let g = got.clone();
     peer.on_track(move |t| g.borrow_mut().push(t));
@@ -933,9 +933,6 @@ async fn source_writers_keep_up_and_see_the_end() {
     sleep(3000).await;
     let (pushed, painted) = (pushes.get(), rinch_rtc::testing::video_frames_taken(&vw));
     let taken = rinch_rtc::testing::audio_samples_taken(&aw);
-    let w = web_sys::window().unwrap();
-    w.clear_interval_with_handle(vtimer);
-    w.clear_interval_with_handle(atimer);
     assert!(
         painted * 10 >= pushed * 7,
         "painted {painted} of {pushed} frames"
@@ -947,6 +944,26 @@ async fn source_writers_keep_up_and_see_the_end() {
     assert!(vw.is_ended());
     drop(at);
     assert!(aw.is_ended(), "dropping the track ends it for the writer");
+    // The writers keep pushing (an app that has not looked yet), but an
+    // ended track takes nothing more (#3288).
+    let (painted, taken) = (
+        rinch_rtc::testing::video_frames_taken(&vw),
+        rinch_rtc::testing::audio_samples_taken(&aw),
+    );
+    sleep(300).await;
+    let w = web_sys::window().unwrap();
+    w.clear_interval_with_handle(vtimer);
+    w.clear_interval_with_handle(atimer);
+    assert_eq!(
+        rinch_rtc::testing::video_frames_taken(&vw),
+        painted,
+        "a stopped video source painted a frame"
+    );
+    assert_eq!(
+        rinch_rtc::testing::audio_samples_taken(&aw),
+        taken,
+        "a dropped audio source took samples"
+    );
 }
 
 /// A camera request whose future is dropped while the prompt is open (its

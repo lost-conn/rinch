@@ -155,12 +155,26 @@ pub trait DomLayout {
 
     /// [`NodeHandle::bounds_signal`](crate::dom::NodeHandle::bounds_signal) was called for `node` (issue #1781) —
     /// on **every** call, so a backend must ignore a node it already watches.
+    /// [`NodeHandle::scroll_size_signal`](crate::dom::NodeHandle::scroll_size_signal)
+    /// asks for its node here too (#3675), and
+    /// [`NodeHandle::computed_rtl_signal`](crate::dom::NodeHandle::computed_rtl_signal)
+    /// (#3735): one watch refreshes all three kinds.
     /// A backend that does not refresh bounds after its own layout passes — the
     /// web, where the browser lays out — starts watching the element here.
     /// Called with the document mutably borrowed: it must not run app code.
     /// Default: nothing (rinch-dom refreshes every registered node after each
     /// layout).
     fn watch_bounds(&mut self, _node: NodeId) {}
+
+    /// [`NodeHandle::viewport_signal`](crate::dom::NodeHandle::viewport_signal)
+    /// was called for this document (issue #3662) — on every call, so a
+    /// backend must ignore a repeat. A backend that does not publish the
+    /// viewport after its own layout passes (the web) starts watching window
+    /// resizes here, and publishes with
+    /// [`update_viewport_signals`](crate::reactive::update_viewport_signals).
+    /// Called with the document mutably borrowed: it must not run app code.
+    /// Default: nothing (rinch's runtime publishes after each layout).
+    fn watch_viewport(&mut self) {}
 
     /// The `(left, top)` inset from a node's box origin (the origin
     /// [`query_node_layout`](Self::query_node_layout) reports against) to the origin an
@@ -213,6 +227,15 @@ pub trait DomLayout {
     /// read computed styles. Default: [`Self::node_font`]'s family.
     fn computed_font_family(&self, node_id: u64) -> Option<String> {
         self.node_font(node_id).map(|font| font.family)
+    }
+
+    /// Whether `node_id`'s computed `direction` is `rtl` (a text node answers
+    /// its parent's): the direction a horizontal control's arrow keys and
+    /// pointer read their axis in, as Chrome's range input does (#3666).
+    /// `None` for a node that is gone or not yet styled, or a host that cannot
+    /// read computed styles. Default `None`.
+    fn computed_rtl(&self, _node_id: u64) -> Option<bool> {
+        None
     }
 
     /// How many bytes a `<br>` element occupies in the flat byte offsets this

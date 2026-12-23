@@ -1,0 +1,44 @@
+name: Lint (fmt)
+description: >-
+  The steps of the `fmt` check, after the checkout. ci.yml (per PR)
+  and landing.yml (per landing) each run them in a job of that name
+  (docs/internals/ci.md, "One landing run").
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      id: rust
+      uses: ./.github/actions/rust-toolchain
+      with:
+        components: rustfmt
+
+    - name: Check formatting
+      shell: bash
+      run: cargo fmt --all -- --check
+
+    # base-changed.yml's script: its lists of required checks must match
+    # docs/internals/ci.md and the workflows' job names (seconds).
+    - name: Self-test the retarget checks
+      shell: bash
+      run: python3 .github/scripts/test_retarget_checks.py
+
+    # How the workflows use the 10 GB Actions cache (#3607): every saving
+    # cargo cache prunes its superseded entry, and no PR saves a .deb entry
+    # that no other run reads (seconds).
+    - name: Self-test the cache rules
+      shell: bash
+      run: python3 .github/scripts/test_ci_caches.py
+
+    # apt depends only on the sources rinch installs from (#3753): the
+    # apt-install action drops the image's unused ones, and no other step
+    # runs apt (seconds).
+    - name: Self-test the apt sources
+      shell: bash
+      run: python3 .github/scripts/test_apt_sources.py
+
+    # cargo-cache-prune's decision (#3610): the old entries go only once a
+    # newer one is stored (seconds; the runner image's Node).
+    - name: Self-test the cache prune
+      shell: bash
+      run: node --test .github/actions/cargo-cache-prune/prune.test.js

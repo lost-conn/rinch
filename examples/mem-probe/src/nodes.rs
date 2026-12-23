@@ -48,6 +48,30 @@ pub fn run(rows: usize) {
     let nodes_before = doc.tree.nodes.len();
     let (before, _) = heap::live_and_peak();
 
+    build_rows(&mut doc, list, rows);
+    let nodes = doc.tree.nodes.len() - nodes_before;
+    let (built, _) = heap::live_and_peak();
+    doc.resolve_layout(1280.0, 800.0);
+    let (laid_out, _) = heap::live_and_peak();
+    // The layout tree's box count, the whole tree's (`nodes` counts only the rows):
+    // a box per element, minus inline content an
+    // inline formatting context measures as one leaf, plus the leaves and
+    // anonymous boxes it adds (`docs/design/taffy-own-storage.md`).
+    let layout_boxes = doc.tree.taffy.box_count();
+    let per = |bytes: usize| bytes.saturating_sub(before) as f64 / nodes as f64;
+    println!(
+        "{{\"probe\":\"nodes\",\"rows\":{rows},\"size_of_node\":{},\"nodes\":{nodes},\"layout_boxes\":{layout_boxes},\
+         \"built_bytes_per_node\":{:.0},\"laid_out_bytes_per_node\":{:.0}}}",
+        std::mem::size_of::<rinch_dom::Node>(),
+        per(built),
+        per(laid_out),
+    );
+    drop(doc);
+}
+
+/// Append `rows` list rows to `list` (the module doc's shape; nine nodes a
+/// row). `--high-water` builds the same rows.
+pub fn build_rows(doc: &mut RinchDocument, list: rinch_core::dom::NodeId, rows: usize) {
     for i in 0..rows {
         let el = |doc: &mut RinchDocument, tag: &str, attrs: &[(&str, &str)]| {
             let n = doc.create_element(tag);
@@ -59,28 +83,28 @@ pub fn run(rows: usize) {
         let rid = i.to_string();
         let pad = format!("padding-left: {}px", 8 + (i % 6) * 16);
         let li = el(
-            &mut doc,
+            doc,
             "li",
             &[("class", "tree-row"), ("style", &pad), ("data-rid", &rid)],
         );
         let row = el(
-            &mut doc,
+            doc,
             "div",
             &[
                 ("class", "tree-row-inner rinch-group"),
                 ("style", "display: flex; align-items: center; gap: 4px"),
             ],
         );
-        let label = el(&mut doc, "span", &[("class", "tree-label")]);
+        let label = el(doc, "span", &[("class", "tree-label")]);
         let text = doc.create_text(&format!("Row {i}"));
         doc.append_child(label, text);
         let mut svg_attrs = ICON_ATTRS.to_vec();
         svg_attrs.push(("class", "tabler-icon tabler-icon-list-check"));
-        let svg = el(&mut doc, "svg", &svg_attrs);
-        let path = el(&mut doc, "path", &[("d", ICON_PATH)]);
+        let svg = el(doc, "svg", &svg_attrs);
+        let path = el(doc, "path", &[("d", ICON_PATH)]);
         doc.append_child(svg, path);
         let input = el(
-            &mut doc,
+            doc,
             "input",
             &[("type", "checkbox"), ("class", "tree-check")],
         );
@@ -90,22 +114,4 @@ pub fn run(rows: usize) {
         doc.append_child(li, row);
         doc.append_child(list, li);
     }
-    let nodes = doc.tree.nodes.len() - nodes_before;
-    let (built, _) = heap::live_and_peak();
-    doc.resolve_layout(1280.0, 800.0);
-    let (laid_out, _) = heap::live_and_peak();
-    // Taffy's own node count, the whole tree's (`nodes` counts only the rows):
-    // a box per element, minus inline content an
-    // inline formatting context measures as one leaf, plus the leaves and
-    // anonymous boxes it adds (`docs/design/taffy-own-storage.md`).
-    let taffy_nodes = doc.tree.taffy.total_node_count();
-    let per = |bytes: usize| bytes.saturating_sub(before) as f64 / nodes as f64;
-    println!(
-        "{{\"probe\":\"nodes\",\"rows\":{rows},\"size_of_node\":{},\"nodes\":{nodes},\"taffy_nodes\":{taffy_nodes},\
-         \"built_bytes_per_node\":{:.0},\"laid_out_bytes_per_node\":{:.0}}}",
-        std::mem::size_of::<rinch_dom::Node>(),
-        per(built),
-        per(laid_out),
-    );
-    drop(doc);
 }

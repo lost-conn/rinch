@@ -208,23 +208,10 @@ impl NodeTree {
 
     /// Whether a programmatic scroll of `id` animates: its computed
     /// `scroll-behavior` is `smooth` (#2291). The page scroller (`<body>`,
-    /// which stands for the viewport here) takes the root element's, as
-    /// Chrome's viewport does; `<body>`'s own value does not apply to it.
+    /// which stands for the viewport here) stores the root element's, as
+    /// Chrome's viewport uses it, unless it is a scroll container of its own
+    /// (`RinchDocument::apply_viewport_style`, #3512).
     pub fn scroll_behavior_smooth(&self, id: RawNodeId) -> bool {
-        if id == self.body_id {
-            // `<html>`'s `computed_style` is not kept current (it has no
-            // layout box of its own to sync), so read its Stylo style, as
-            // the root font size is read.
-            return self.get_live(self.html_id).is_some_and(|html| {
-                let data = html.stylo_element_data.borrow();
-                data.as_ref()
-                    .and_then(|d| d.styles.get_primary())
-                    .is_some_and(|cv| {
-                        cv.get_box().clone_scroll_behavior()
-                            == style::properties::longhands::scroll_behavior::computed_value::T::Smooth
-                    })
-            });
-        }
         self.nodes
             .get(id)
             .is_some_and(|n| n.computed_style.scroll_behavior_smooth)

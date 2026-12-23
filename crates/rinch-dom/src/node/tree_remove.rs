@@ -83,6 +83,9 @@ impl NodeTree {
             if !self.damage.painted_bars.is_empty() {
                 self.damage.painted_bars.remove(node_id);
             }
+            if !self.damage.painted_svg_ink.is_empty() {
+                self.damage.painted_svg_ink.remove(node_id);
+            }
             if !self.blocks.ifc_float_bands.is_empty() {
                 self.blocks.ifc_float_bands.remove(node_id);
             }
@@ -106,9 +109,7 @@ impl NodeTree {
             }
             // A measure leaf is a Taffy node of the root's own, standing for
             // no DOM node (#466).
-            if !self.ifc.ifc_measure_leaves.is_empty()
-                && let Some(leaf) = self.ifc.ifc_measure_leaves.remove(node_id)
-            {
+            if let Some(leaf) = self.taffy.measure_leaf_of(*node_id) {
                 let _ = self.taffy.remove(leaf);
             }
             // The interaction state names one node each.
@@ -219,16 +220,36 @@ impl NodeTree {
         self.invalidation.free_prune_steps += steps;
         for node_id in to_remove {
             let node = self.nodes.remove(node_id);
+            // The pictures it used may be used by no node now
+            // (`image_cache::retention`).
+            for src in crate::image_cache::sources_used_by(&node) {
+                self.image_cache.note_released(src);
+            }
             if node.style_isolated {
                 self.counts.isolated_nodes -= 1;
             }
             // Its Taffy node goes with it, context and all (#723:
             // `set_inner_html` leaked one Taffy node per freed node until
             // then). The root's was detached from its parent by the caller.
-            if let Some(taffy_id) = node.taffy_id {
+            if let Some(taffy_id) = self.taffy.taffy_of_node(node.id) {
                 let _ = self.taffy.remove(taffy_id);
             }
         }
+        // The slab drops vacant slots from its end (#3231): the tables the
+        // hit tester indexes by slot follow it down.
+        self.hit_cache.fit_to(self.nodes.slot_bound());
+    }
+
+    /// The bytes the node storage holds on the heap: the slab (its slots,
+    /// free list, generations and every node's box, not what a node points
+    /// to) and the tables indexed by slab slot, the hit tester's and the
+    /// scrollbar's kept walks'. A diagnostic: what a document keeps after
+    /// freeing a big tree (issue #3231, `examples/mem-probe --high-water`).
+    /// Taffy's storage and the layout tree's boxes are not in it.
+    pub fn node_storage_bytes(&self) -> usize {
+        self.nodes.heap_bytes()
+            + self.hit_cache.slot_table_bytes()
+            + self.out_of_flow.deep_overflow.heap_bytes()
     }
 
     /// `id` and everything below it, including the anonymous block boxes a

@@ -61,7 +61,7 @@ impl RinchDocument {
         let mut avoiders: Vec<RawNodeId> = Vec::new();
         let mut blank: Vec<RawNodeId> = Vec::new();
         for &id in &self.tree.blocks.floats {
-            let Some(t) = self.tree.nodes[id].taffy_id else {
+            let Some(t) = self.tree.taffy.taffy_of_node(id) else {
                 continue;
             };
             let Some(parent) = self.tree.taffy.parent(t) else {
@@ -139,7 +139,7 @@ impl RinchDocument {
     }
 
     fn set_display(&mut self, id: RawNodeId, display: taffy::Display) {
-        let Some(t) = self.tree.nodes.get(id).and_then(|n| n.taffy_id) else {
+        let Some(t) = self.tree.taffy.taffy_of_node(id) else {
             return;
         };
         if let Ok(old) = self.tree.taffy.style(t)
@@ -147,7 +147,10 @@ impl RinchDocument {
         {
             let mut st = old.clone();
             st.display = display;
-            let _ = self.tree.taffy.set_style(t, st);
+            let _ = self
+                .tree
+                .taffy
+                .override_style(t, crate::node::OverrideSource::Display, st);
             self.tree.invalidation.layout_dirty = true;
         }
     }
@@ -177,7 +180,7 @@ impl RinchDocument {
 
     /// Set `id`'s Taffy containment, if it still has a box.
     fn set_contain(&mut self, id: RawNodeId, contain: taffy::Contain) {
-        let Some(t) = self.tree.nodes.get(id).and_then(|n| n.taffy_id) else {
+        let Some(t) = self.tree.taffy.taffy_of_node(id) else {
             return;
         };
         if let Ok(old) = self.tree.taffy.style(t)
@@ -185,7 +188,10 @@ impl RinchDocument {
         {
             let mut st = old.clone();
             st.contain = contain;
-            let _ = self.tree.taffy.set_style(t, st);
+            let _ = self
+                .tree
+                .taffy
+                .override_style(t, crate::node::OverrideSource::Contain, st);
             self.tree.invalidation.layout_dirty = true;
         }
     }

@@ -79,13 +79,17 @@ mod caller_owner;
 #[cfg(test)]
 mod caller_owner_tests;
 mod counters;
+mod direction;
+mod doc_nodes;
 #[cfg(test)]
 mod drain_batching_tests;
 mod effect;
+mod host_thread;
 mod main_thread;
 mod memo;
 #[cfg(test)]
 mod memo_cutoff_tests;
+mod node_signals;
 #[cfg(test)]
 mod notify_tests;
 mod poll;
@@ -97,9 +101,11 @@ pub(crate) use scope::disposal_available;
 #[cfg(test)]
 mod scope_tests;
 mod scoped;
+mod scroll_size;
 mod signal;
 mod store;
 mod tracking;
+mod viewport;
 
 /// Ambient-owner hooks for the rest of the crate: `crate::events` attributes
 /// handlers to the scope currently rendering, and `crate::context` ties a
@@ -108,6 +114,9 @@ pub use bounds::{
     ElementBounds, register_bounds_signal, registered_bounds_nodes, update_bounds_signals,
 };
 pub use caller_owner::{CallerHandler, CreatorOwner};
+pub use direction::{
+    register_direction_signal, registered_direction_nodes, update_direction_signals,
+};
 pub use effect::Effect;
 pub use memo::Memo;
 pub use poll::{
@@ -122,8 +131,12 @@ pub use scoped::{
     DocScopedSlotMap, clear_doc_scoped_slot, clear_scoped_slot, install_doc_scoped_slot,
     install_scoped_slot, read_doc_scoped_slot, read_scoped_slot,
 };
+pub use scroll_size::{
+    register_scroll_size_signal, registered_scroll_size_nodes, update_scroll_size_signals,
+};
 pub use signal::Signal;
 pub use tracking::{TrackingSuspended, suspend_tracking, untracked, untracked_handler};
+pub use viewport::{has_viewport_signals, register_viewport_signal, update_viewport_signals};
 
 use batching::HOST_CHANGE_OWED;
 pub use batching::{
@@ -135,6 +148,7 @@ pub use counters::{
     reactive_counters, unattributed_reactive_counters,
 };
 pub(crate) use counters::{count_effect_run, count_signal_notify};
+pub use host_thread::HostThread;
 use main_thread::is_host_tag;
 pub(crate) use main_thread::{
     WriteRoute, WriteThread, dispatch_main_callback_for, dispatch_to_main_thread_for, route_write,

@@ -101,10 +101,11 @@ fn is_inside<'a>(
 
 /// Each outline [`paint_inline_outlines`] draws, as `(owner, fragment border
 /// boxes)`, in device px relative to the IFC root's content origin, for the
-/// elements `scope` shows. A fragment holding an atomic inline is as tall as
-/// the line's content area, so it holds the box (Chrome outlines the box and
-/// the element's own font box, review of #2986: the same where the box is
-/// alone in the element).
+/// elements `scope` shows: its fragments, each its own font's content area
+/// (#3790), and the border box of every atomic inline under it, which may
+/// stand above or below that (Chrome 158 outlines the union of the box and
+/// the element's own font box, review of #2986, also where the box is alone
+/// in the element; [`atomic_border_boxes`]).
 ///
 /// The fragments are found in the glyphs. An evicted layout has none
 /// (`text_residency`), and only paint shapes it again, so for one the walks
@@ -142,6 +143,73 @@ pub(in crate::paint) fn inline_outline_fragments<'a>(
             _ => out.push((owner, vec![frag.rect])),
         }
     });
+    if inline_layout.layout.inline_box_count() > 0 {
+        for (owner, rects) in &mut out {
+            rects.extend(atomic_border_boxes(
+                get,
+                inline_layout,
+                *owner,
+                scale,
+                window,
+            ));
+        }
+    }
+    out
+}
+
+/// The border box of each atomic inline under `owner` (an `<img>`, an
+/// `<svg>`, an inline-block) on the lines `window` covers, snapped as a
+/// fragment is, in device px relative to the IFC root's content origin. The
+/// line's box is the atomic's margin box on the block axis and its border
+/// box on the inline axis (`ifc::atomic_vertical_margins`, #1405), moved by
+/// the relative inline elements around it as `write_inline_positions` moves
+/// the box itself.
+fn atomic_border_boxes<'a>(
+    get: impl Fn(RawNodeId) -> Option<&'a Node> + Copy,
+    inline_layout: &crate::node::InlineLayout,
+    owner: RawNodeId,
+    scale: f64,
+    window: Option<(usize, usize)>,
+) -> Vec<Rect> {
+    let snap = |v: f64| crate::paint::pixel_snap::snap_edge(v * scale);
+    // Each atomic's byte (where it stands in the text), by its id: a
+    // positioned box does not carry it.
+    let bytes: std::collections::HashMap<u64, usize> = inline_layout
+        .layout
+        .inline_boxes()
+        .filter(|b| !crate::ifc::is_edge_box(b.id) && is_inside(get, b.id as RawNodeId, owner))
+        .map(|b| (b.id, b.index))
+        .collect();
+    let mut out = Vec::new();
+    if bytes.is_empty() {
+        return out;
+    }
+    for line in inline_layout.layout.lines() {
+        for item in line.items() {
+            let parley::layout::PositionedLayoutItem::InlineBox(b) = item else {
+                continue;
+            };
+            let Some(&byte) = bytes.get(&b.id) else {
+                continue;
+            };
+            if !super::layered::touches(window, byte, byte) {
+                continue;
+            }
+            let Some(node) = get(b.id as RawNodeId) else {
+                continue;
+            };
+            let (top, bottom) = crate::ifc::atomic_vertical_margins(&node.computed_style);
+            // Moved where it is drawn: by the offset of every relative
+            // inline element around it, its own nearest one included, not
+            // only `owner`'s (#3829; Chrome 159 rings an inline-block in a
+            // `left: 20px; top: 30px` span inside a `top: 10px` one 40px
+            // below where the line put it).
+            let (dx, dy) = inline_layout.inline_box_relative_offset(b.id, get);
+            let (x0, y0) = ((b.x + dx) as f64, (b.y + top + dy) as f64);
+            let (x1, y1) = (x0 + b.width as f64, (b.y + b.height - bottom + dy) as f64);
+            out.push(Rect::new(snap(x0), snap(y0), snap(x1), snap(y1.max(y0))));
+        }
+    }
     out
 }
 

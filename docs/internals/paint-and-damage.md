@@ -76,8 +76,8 @@ right after `request_adapter`, before the device, the surface configuration or V
 pipelines, and returns `GpuStartError::DeclinedCpuAdapter`; `start_gpu_renderer`
 presents with software and warns with `renderer::declined_adapter_warning`, which names
 the adapter, says that GPU frames will not run and `gpu_handle()` is `None`, and names
-`RINCH_RENDERER=gpu` / `Renderer::Gpu`. wgpu ranks `Cpu` adapters last, so being offered
-one means no hardware adapter can present to the surface. `examples/wayland-bar`
+`RINCH_RENDERER=gpu` / `Renderer::Gpu`. rinch's adapter choice ranks `Cpu` adapters last
+(below), so being offered one means no hardware adapter can present to the surface. `examples/wayland-bar`
 under headless sway (pixman), start to exit of a short scripted run: 33.6 G instructions
 on lavapipe before, 2.0 G after (1.9 G with `RINCH_RENDERER=software`). The `test-gpu (lavapipe)` fixtures
 build their own device and set `gpu_presenting` themselves, so they never pass through
@@ -85,6 +85,33 @@ this decision. `WgpuRenderer::try_new` / `try_new_transparent` (public) use any 
 as `Renderer::Gpu` does. **Android is excluded on purpose**: the rule needs a way to insist on
 the GPU, and Android has no renderer choice (`shell::renderer` is desktop-only), so its
 shell keeps any Vulkan adapter it gets, a `Cpu` one (an emulator's SwiftShader) included.
+
+**Which GPU: the system's, not the discrete one (#3364).** rinch's own desktop device
+goes on the adapter `gpu_preference::request_adapter` picks: every adapter the
+instance enumerates that can present to the window (all of them for a hidden window's
+`try_new_offscreen`), ranked by `gpu_preference::choose` under the resolved
+`GpuPreference` (`RINCH_GPU_PREFERENCE`, else `App::gpu_preference`, else `System`).
+`System` keeps the platform's order and takes the first hardware GPU (integrated or
+discrete), then `Other`, `VirtualGpu`, `Cpu`. The order is the policy: Mesa's
+`VK_LAYER_MESA_device_select` lists the compositor's (or X server's) GPU first and
+honours `DRI_PRIME` (a headless or nested compositor can change that order: the
+headless KWin of `memory-gpu.md` lists the iGPU first on a desktop whose session uses
+the discrete GPU); DXGI, and recent Vulkan loaders, usually follow Windows' per-app
+GPU setting.
+On macOS `System` is `LowPower`, because Metal's list has no such order. Before #3364
+rinch asked wgpu for `HighPerformance`, whose sort by device type put the discrete GPU
+first and overrode both: on a hybrid laptop every window woke the discrete GPU, held it
+awake, and drew each frame there to be copied to the integrated GPU that presents. On a
+desktop whose discrete GPU drives the display (RX 9070 XT + 9950X3D iGPU, Mesa 26.2)
+device-select lists it first, so `System` still picks it, where `LowPower` would have
+picked the iGPU. rinch does not use `request_adapter(PowerPreference::None)`, which
+also keeps the order, because without device-select Vulkan lists ICDs alphabetically
+and lavapipe (`lvp`) can come first. Neither the preference nor the variable counts as
+configuring the device (`GPU_INIT` stays unset), so `Auto`'s software fallback and
+`RINCH_RENDERER` still apply. An `external_gpu` device ignores it (the app chose the
+adapter). On the web, `web_gpu::set_gpu_preference` maps it to WebGPU's
+`powerPreference` (`System` sends none and the browser chooses); Android, with one GPU,
+keeps `HighPerformance`.
 
 **Present mode and vsync (#2095).** `WgpuRenderer` resolves its present mode
 itself (`choose_present_mode`, `shell/desktop.rs`) rather than passing wgpu's
@@ -149,11 +176,51 @@ it. Not paced: `Mailbox`/`Immediate` (they never wait, and pacing them would
 cap `set_vsync(false)`), a compositor offering `wp_fifo_v1` by default
 (see below), X11, Windows and macOS (`pre_present_notify` is a
 no-op there, so no callback is requested; presents as before), the software
-renderer (softbuffer never waits for a callback; unchanged), and #2633's
+renderer (paced separately, below), and #2633's
 prepare (no surface, so `present` returns before the gate). Pins:
 `frame_pacing::tests`. The stall itself was reproduced in a headless sway
 (two outputs at one position, a background layer surface on each, and a
 toplevel moved to a workspace not shown), see the PR for #2669.
+
+**The software renderer is paced to the display too (#3317,
+`shell/soft_pacing.rs`).** softbuffer has no vsync, so before this a running
+animation presented as fast as the loop could turn (about 194 fps and a whole
+core on a 144 Hz display). Two ways, the window's software renderer's
+(`SoftbufferRenderer::paced_by_interval`, false on Wayland; a window's first
+frame, before it has one, is not held), kept per OS window (`WindowPacing::of`,
+fresh for a new window id):
+- **Wayland: frame callbacks.** `Presenter::present_pixels` calls the
+  target's `request_frame_callback` (`SoftSurface`: `pre_present_notify`)
+  just before `present`, so winit holds the next `RedrawRequested` until the
+  compositor answers, exactly as for GPU presents above. A held redraw costs
+  winit at most one extra loop turn (its `request_redraw` pings only when no
+  redraw is pending), so nothing spins.
+- **X11, Windows, macOS: the monitor's refresh interval.** `pre_present_notify`
+  is a no-op there. Holding a frame inside `RedrawRequested` would spin, since
+  `AboutToWait` ticks the animations and asks again at once; so the gate holds
+  the frame *request*. `AppAction::RequestRedraw` and the app-wake path in
+  `app_handler.rs` go through `ShellWindow::request_frame`
+  (`rinch_runtime/frame_requests.rs`): a frame due later is remembered
+  (`FrameRequest::Later`), `tick_caret_blink` folds its due time into the
+  loop's `WaitUntil` and `release_due_frame` requests it then. Frames are due
+  on a grid one interval apart (`SoftPacing::presented`: a late present moves
+  the grid, an early one keeps it), the interval from
+  `current_monitor().current_video_mode().refresh_rate_millihertz()`, read
+  again each second (a window moved to another monitor), 60 Hz without one.
+- **Occlusion.** `WindowEvent::Occluded(true)` (macOS; X11 only from
+  `VisibilityNotify`, which a compositing window manager never sends as
+  obscured; win32 sends none)
+  drops app frame requests and remembers that one was missed;
+  `Occluded(false)` requests it.
+
+Not paced: the shell's own one-off redraws (a resize, an expose, a debug
+screenshot, a shortcut, DevTools hover), a `RenderSurface`'s own
+`request_repaint`, and the GPU renderer (its own pacing above). Pins:
+`soft_pacing::tests` (fake clock and a fake callback source). Measured on a
+144 Hz KDE Wayland display with `mem-probe keyframes` (release): Wayland
+560–620 fps at 100% CPU → 142.4–144.0 fps at 28–34%; X11 (XWayland) 338–502
+fps at 81–90% → 143.9–144.0 fps at 29–38%. The CPU left is the frame's own
+paint and style cost.
 
 **fifo-v1 (deskrinch's KWin measurement on #2674).** KWin 6.6 offers
 `wp_fifo_v1`; Mesa 26 then paces `Fifo` with `set_barrier`/`wait_barrier` and
@@ -225,7 +292,7 @@ ever alive at once) x (their peak sizes). Two things rinch controls:
   sway: `examples/wayland-bar` (1 Hz) 31.8-32.6 MiB before, 25.9-28.2 after;
   the rest needs wgpu (trimming the free list, or resetting pools with
   `RELEASE_RESOURCES`).
-Pins: `app/gpu_encoder_pool_2688_tests.rs` (`gpu_`: hal encoder counts through
+Pins: `app/tests/gpu_encoder_pool_2688_tests.rs` (`gpu_`: hal encoder counts through
 wgpu's `counters` feature, a dev-dependency, the window's and the overlay's
 pending frames against the limit, and a held partial frame drawn by the next
 present; `_probe_2688`: RADV GTT, by hand),
@@ -239,7 +306,7 @@ Both use the same `Painter` trait (`crates/rinch-dom/src/paint/painter.rs`):
 window or overlay scene reads `crate::gpu_antialiasing::scene_aa()` and every
 renderer is made with `scene_aa_support()` (`crates/rinch/src/gpu_antialiasing.rs`):
 `desktop.rs`'s window and offscreen renderers, `render_ui` and `render_partial`,
-`split_frame::render_slice`, `embed.rs`'s `RinchOverlayRenderer`, and the test
+`split_frame::render_slice`, `embed/overlay.rs`'s `RinchOverlayRenderer`, and the test
 oracles that stand in for them. The default is `AaConfig::Area`; it was `Msaa16`
 on the desktop and the embed overlay until #2286 (Android was already `Area`, and
 `android_runtime.rs` keeps its own constant and ignores the option). The mode is
@@ -262,7 +329,7 @@ tiny-skia, Msaa16 and Area. (#2286's probe: ≤ 81 pixels of abutting cells,
 borders and rounded grids differed from Msaa16 by more than 8/255, none by more
 than 32, at scales 1, 1.25 and 1.5.) The MSAA even-odd race below matters wherever
 MSAA renders: an app that selects it, and the exact-comparison fixtures. Pins: `gpu_the_window_draws_text_with_area_coverage_2286`
-(`app/gpu_text_aa_2286_tests.rs`, CI's `test-gpu`: more than 64 distinct partial
+(`app/tests/gpu_text_aa_2286_tests.rs`, CI's `test-gpu`: more than 64 distinct partial
 levels in a text window, where Msaa16 has at most 15), and
 `gpu_antialiasing::tests` (the env and request order, one mode's pipelines).
 `text_aa_cost_probe_2286` (same file, skipped by name in CI) times both modes.
@@ -297,7 +364,7 @@ called by `App::run`/`run_android`, resolves the app's choice against
 resolved against nothing (grayscale, hinted, darkening 0.10 px). Tests override
 it per thread with `set_thread_policy`/`reset_thread_policy`, so parallel
 tests do not see each other's. Both leaf painters read it in their glyph draw —
-`vello_painter::encode_glyphs` and `TinySkiaPainter::draw_glyphs` — so every
+`vello_painter::glyphs::encode_glyphs` and `TinySkiaPainter::draw_glyphs` — so every
 caller of `draw_text` (text, shadows, tooltips, the editor) gets it without a
 parameter:
 - **hinting**: the run's `hint` is ANDed with `policy.hint()` (off only for
@@ -333,7 +400,7 @@ parameter:
   device amount over the scale otherwise; tiny-skia rasterises at `font_size`
   and scales the image, so it always takes the amount over the scale. Before,
   both judged the unscaled size, and under `scale(2)` Vello grew 0.094 device px
-  and tiny-skia 0.19. **Blurred `text-shadow` masks** (`text_shadow::draw_masked`)
+  and tiny-skia 0.19. **Blurred `text-shadow` masks** (`text_shadow::masked::draw_masked`)
   rasterise their copy in the shadow's colour at full alpha, so a black shadow
   is not darkened and a light one is, as unblurred shadows and the kernel of
   copies already were (the copy used to be white, so every blurred shadow was
@@ -428,7 +495,7 @@ painter drew faux italics upright.
   `scale(2)` and a rotation; the software painter's under `scale(2)` on and off
   the grid; blurred and hard shadows; both painters' atlas keys),
   `glyph_atlas::tests::keys::synthesis_is_in_the_key`,
-  `text_shadow::call_hasher_synthesis_tests`, the kept-outline parity cases
+  `text_shadow::call_hasher::call_hasher_synthesis_tests`, the kept-outline parity cases
   with faux bold and skew, and `crates/rinch/tests/it/gpu_faux_bold_2296.rs` (GPU
   atlas against the software painter; Vello's outlines at 48px with the atlas
   off and at 80px grow by Chrome's amount, centred).
@@ -454,6 +521,23 @@ match applies). GNOME's GSettings/XSETTINGS values are not read. Windows reads
 prints the host's.
 
 The software renderer includes **dirty region caching**: when only a few nodes change, only the affected rectangular area is cleared and repainted. Subtrees outside the dirty region are skipped during paint traversal.
+
+**A software frame paints each damage rect in a pass of its own, and presents only them** (#3312, `app/software_frame.rs`, `paint::paint_document_damage`). A dashboard's steady frame changes a few small things far apart: a clock, a counter, a sparkline. Under the GPU's cap of 8 rects (`MAX_DAMAGE_RECTS`) they merged into boxes spanning the gaps, the merged area passed `FULL_REPAINT_FRACTION`, and every steady frame was a full repaint; painting them through one clip, their union, also gave that clip the bounds of the whole surface, so no clipped box inside a rect could take `push_clip`'s skip (#907) and each made a mask. The software frame now keeps up to `MAX_SOFTWARE_DAMAGE_RECTS` (32; `compute_damage_with_max_rects`, `DamageRegion::with_max_rects`), clears each, and paints the document once per rect, clipped to that rect alone (`DamageRegion::rect_region`), with `set_dirty_rects` naming only that rect so the prune drops everything else. The per-frame clocks (the raster cache's invalidate and sweep, the background tiles', SVG and image-minify frames, text residency) run once around the passes (`begin_frame` / `end_frame` in `paint/document.rs`), not per pass. A partial frame equals a full repaint pixel for pixel; the pin paints ten bars scattered across a grid of clipped rounded tiles (`app/software_frame_tests.rs`). The GPU keeps 8: Vello renders one target for all the rects, so more rects buy it nothing. `build_pixels` then logs what the frame changed (`app/pixels_log.rs`, `PixelsLog`, one entry per `pixels_generation`): the damage rects, the overlays' rects, and the strip past the document's edge when a damaged rect reaches the last covered column or row (`cover_surface_edges` copies those out), or `Full`. The present reads softbuffer's buffer age (0 is a new buffer, 1 the frame on screen, 2 the one before), looks up which generation that buffer was given (`SoftSurface::presented`), and copies only what changed since (`shell/softbuffer_damage.rs`, `rects_to_copy`); a new buffer, one past the history, a resize, or a `Full` entry copies the whole frame. On a surface that keeps its contents (Wayland) only those rects are damaged (`present_with_damage`); elsewhere the whole surface is, since a present there also repairs an expose. `present_pixels` (DevTools) has no generation and always copies everything.
+
+**A test reads the presented frame from the painter's own pixmap** (#3200,
+`rinch/src/testing/frame.rs`). `TestApp` paints through `build_pixels` into the
+persistent `TinySkiaPainter` and presents to a `NoSurface` presenter, so the
+pixmap after a turn's paint *is* the presented frame: `TestApp::frame()` copies
+it (`RinchApp::software_pixels`, testing only) into a `Frame` without painting
+again, so reading it changes no counter, damage or cache. It is `None` while the
+window is hidden or before the first present (`TestApp::presentation` is unset
+then, and a hide resets it), because a hidden window's pixmap holds the frame
+from before it was hidden. After a partial frame the pixmap still holds the whole
+frame (damage passes repaint into it in place). The bytes are premultiplied RGBA8,
+as painted; an opaque window's are plain. `frame_region` crops to the target's
+`bounds` times the scale, rounded outwards. Child windows a component opens are
+not painted by the harness, so there is no `TestWindow::frame`. Pins:
+`rinch/tests/it/test_app_frame_3200.rs`, `option_hover_selected_2727.rs`.
 
 **A software redraw that changed no pixel presents nothing on Wayland**
 (#2698). `RinchApp::pixels_generation` moves with every `build_pixels` that
@@ -485,9 +569,10 @@ pixman renderer keep the front buffer's pool mapped until the surface's next
 commit, so there only the spare's 32 MiB is freed system-wide; wlroots' GLES
 renderer (sway, labwc) has its own copy and both are freed. Nothing is lost for damage: the
 painter's pixmap is rinch's retained frame and its dirty-region history, and
-every present copies the whole pixmap and damages the whole surface (softbuffer's
-buffer age is not read), so the frame after a trim is complete however little
-the painter repainted. A redraw of the generation the surface still shows
+a new surface's buffers have softbuffer's age 0, so its presents copy the
+whole pixmap and damage the whole surface (#3312 copies less only into a
+buffer that holds an earlier frame), and the frame after a trim is complete
+however little the painter repainted. A redraw of the generation the surface still shows
 presents nothing and allocates nothing (`ShownFrame` survives the trim). Only
 a surface that keeps its contents (`ShownFrame::retains`, Wayland) is
 trimmed: an X11 `Expose` presents anyway, and on macOS dropping the surface
@@ -543,35 +628,62 @@ headless KWin): back at 1920x1080 `RssShmem` is 8.1 MB (was 46.8), at
 remake), at 800x600 1.9 MB; RSS at 1280x800 194 MB against 230 MB. Pins:
 `shell/softbuffer_shrink_tests.rs`.
 
-**The damage is named, and it is a short list of rects** (`paint::compute_damage` → `paint::DamageRegion`). A software frame repaints what its damage names: the paint-dirty nodes, removed nodes' rects, and the drag ghost's and inspect highlight's old *and* new rects (`last_ghost_rect`, `last_inspect_rect` — both translucent, so their rect is repainted every frame they are up). **A frame in which nothing was marked paints nothing** (`repaint_none`): an empty damage used to mean "repaint everything", which made every alt-tab, focus move, selection clear, IME preedit and scroll into view a full repaint and hid sites that forgot to name their node. So a change that reaches pixels without a `DomDocument` write — a shell-written attribute such as `data-text-sel`, `data-focused`, `data-preedit`, a `scroll_offset` — must call `NodeTree::mark_paint_dirty` on its node. **A marked node that names no rect of its own still damages something**: `compute_damage` falls back to the ancestor that paints it (`boxed_owner`: the `<select>` for an `<option>` or its text, else the nearest ancestor with a box), and names nothing only for a node that is detached or has a `display: none` *ancestor* (its own `display` is not asked: a span that has just become `display: none` still has last frame's glyphs on screen). An IFC root whose text layout is rebuilt, or that stops being a root, is pushed paint-dirty too: new glyphs are a paint change whether or not its box moved. "Stops being a root" is read from the root's IFC signature, not from its `text_layout`, which a move verb has usually dropped already — a block whose only span was moved to another parent kept its glyphs on screen until #1064. `<style>`, `<script>`, `<head>`, `<meta>`, `<link>` and `<title>` compute `display: none` (the UA sheet's value; `apply_stylo_styles_to_taffy` skips them and used to leave the default `Flex`, which made a `<style>`'s CSS text an IFC line that flipped its box every structural pass and dragged the fallback to the page root). A box-less element with children (a `display: contents` wrapper, a 0x0 positioned anchor) names its subtree's painted bounds now *and* where they were last painted, so a moved tooltip anchor takes its child's old pixels along. `RinchApp::request_repaint` schedules a frame whose damage is named; `RinchApp::mark_scene_dirty` says "something changed, I don't know what" and repaints in full when nothing else is damaged (`repaint_full_unattributed` — the framework's own caller is window re-creation; the software `GameViewport` frames were one until #361 painted them inline with the viewport's box as their damage). A whole-document restyle (`NodeTree::note_full_restyle`: stylesheet, viewport, DPR, root font-size, theme) sets `whole_document_damaged` and repaints in full (`repaint_full_restyle`). The rects are up to `MAX_DAMAGE_RECTS` (8), pairwise disjoint, merged only where they overlap or one rect wastes little; each is cleared on its own, paint prunes subtrees touching none of them, and draws through one clip — their union as a path, opened with `TinySkiaPainter::push_damage_clip`, not a plain `push_clip`. That clip is not a mask to what it contains (#1007): tiny-skia draws an opaque fill through a different pipeline with a mask than without one (`Source` + lerp against scale + `SourceOver`), and the two round an anti-aliased edge pixel one LSB apart, so while it is the only clip open, a fill or stroke lying inside one damage rect is drawn unmasked, as the full repaint draws it. Any clip pushed above it — one `push_clip` skips as covering the damage included — ends that until its pop; an opacity layer does not. A box that straddles a damage rect's edge is still masked, so its opaque edge pixels inside the damage can still be one LSB from a full repaint's. Pins: `crates/rinch-dom/tests/it/clip_damage_and_culling/damage_clip_pipeline_tests.rs`, `damage_clip_escape_tests.rs` (nothing drawn unmasked leaves the damage, miter spikes included), and `r2d-round` in `game_viewport_inline_tests::fresh_frames_match_the_reference_draw`. "Too big" is the **sum** of their areas against `FULL_REPAINT_FRACTION`. Pins: `crates/rinch/src/app/named_damage_tests.rs` (a local pixel oracle per converted site, each killed by removing that site's damage) and `rinch_dom::paint::damage`'s unit tests.
+**The damage is named, and it is a short list of rects** (`paint::compute_damage` → `paint::DamageRegion`). A software frame repaints what its damage names: the paint-dirty nodes, removed nodes' rects, and the drag ghost's and inspect highlight's old *and* new rects (`last_ghost_rect`, `last_inspect_rect` — both translucent, so their rect is repainted every frame they are up). **A frame in which nothing was marked paints nothing** (`repaint_none`): an empty damage used to mean "repaint everything", which made every alt-tab, focus move, selection clear, IME preedit and scroll into view a full repaint and hid sites that forgot to name their node. So a change that reaches pixels without a `DomDocument` write — a shell-written attribute such as `data-text-sel`, `data-focused`, `data-preedit`, a `scroll_offset` — must call `NodeTree::mark_paint_dirty` on its node. **A marked node that names no rect of its own still damages something**: `compute_damage` falls back to the ancestor that paints it (`boxed_owner`: the `<select>` for an `<option>` or its text, else the nearest ancestor with a box), and names nothing only for a node that is detached or has a `display: none` *ancestor* (its own `display` is not asked: a span that has just become `display: none` still has last frame's glyphs on screen). An IFC root whose text layout is rebuilt, or that stops being a root, is pushed paint-dirty too: new glyphs are a paint change whether or not its box moved. "Stops being a root" is read from the root's IFC signature, not from its `text_layout`, which a move verb has usually dropped already — a block whose only span was moved to another parent kept its glyphs on screen until #1064. `<style>`, `<script>`, `<head>`, `<meta>`, `<link>` and `<title>` compute `display: none` (the UA sheet's value; `apply_stylo_styles_to_taffy` skips them and used to leave the default `Flex`, which made a `<style>`'s CSS text an IFC line that flipped its box every structural pass and dragged the fallback to the page root). A box-less element with children (a `display: contents` wrapper, a 0x0 positioned anchor) names its subtree's painted bounds now *and* where they were last painted, so a moved tooltip anchor takes its child's old pixels along. `RinchApp::request_repaint` schedules a frame whose damage is named; `RinchApp::mark_scene_dirty` says "something changed, I don't know what" and repaints in full when nothing else is damaged (`repaint_full_unattributed` — the framework's own caller is window re-creation; the software `GameViewport` frames were one until #361 painted them inline with the viewport's box as their damage). A whole-document restyle (`NodeTree::note_full_restyle`: stylesheet, viewport, DPR, root font-size, theme) sets `whole_document_damaged` and repaints in full (`repaint_full_restyle`). The rects are up to `MAX_DAMAGE_RECTS` (8) on the GPU and `MAX_SOFTWARE_DAMAGE_RECTS` (32) in software, pairwise disjoint, merged only where they overlap or one rect wastes little; each is cleared on its own, and the software frame paints each in a pass of its own (#3312, above), whose prune drops subtrees not touching it and which draws through one clip — that rect, opened with `TinySkiaPainter::push_damage_clip`, not a plain `push_clip`. That clip is not a mask to what it contains (#1007): tiny-skia draws an opaque fill through a different pipeline with a mask than without one (`Source` + lerp against scale + `SourceOver`), and the two round an anti-aliased edge pixel one LSB apart, so while it is the only clip open, a fill or stroke lying inside one damage rect is drawn unmasked, as the full repaint draws it. Any clip pushed above it — one `push_clip` skips as covering the damage included — ends that until its pop; an opacity layer does not. A box that straddles a damage rect's edge is still masked, so its opaque edge pixels inside the damage can still be one LSB from a full repaint's. Pins: `crates/rinch-dom/tests/it/clip_damage_and_culling/damage_clip_pipeline_tests.rs`, `damage_clip_escape_tests.rs` (nothing drawn unmasked leaves the damage, miter spikes included), and `r2d-round` in `game_viewport_inline_tests::fresh_frames_match_the_reference_draw`. "Too big" is the **sum** of their areas against `FULL_REPAINT_FRACTION`. Pins: `crates/rinch/src/app/tests/named_damage_tests.rs` (a local pixel oracle per converted site, each killed by removing that site's damage) and `rinch_dom::paint::damage`'s unit tests.
 
-**A text child of an IFC root keeps the box its lines give it** (#2734). `write_inline_positions` writes a direct text child the root's width and its lines' height when the lines are shaped; Taffy lays the text out `0x0` (a measure leaf), and `read_layout_results` reads it as the lines would write it instead (the root's new width, the kept lines' height), not as Taffy does. It used to take Taffy's `0x0`, so the first layout after a paragraph was shaped that kept its lines changed the text's box and pushed it paint-dirty: a width change on one absolutely positioned box named every paragraph on the page, often a full repaint for the region, and invalidated a kept backdrop over text. Pins: `crates/rinch-dom/tests/it/clip_damage_and_culling/text_restyle_damage_2734_tests.rs` (no text pushed; partial repaints equal a fresh page's full paint for inherited colour and font, `currentcolor` decorations and shadows, theme changes and `:hover`) and `perf_regression_tests::a_relayout_beside_a_page_of_text_repaints_only_the_change`.
+**A text child of an IFC root keeps the box its lines give it** (#2734). `write_inline_positions` writes a direct text child the root's width and its lines' height when the lines are shaped; Taffy lays the text out `0x0` (a measure leaf), and `read_layout_results` reads it as the lines would write it instead (the root's new width, the kept lines' height), not as Taffy does. It used to take Taffy's `0x0`, so the first layout after a paragraph was shaped that kept its lines changed the text's box and pushed it paint-dirty: a width change on one absolutely positioned box named every paragraph on the page, often a full repaint for the region, and invalidated a kept backdrop over text. Pins: `crates/rinch-dom/tests/it/clip_damage_and_culling/text_restyle_damage_2734_tests.rs` (no text pushed; partial repaints equal a fresh page's full paint for inherited colour and font, `currentcolor` decorations and shadows, theme changes and `:hover`) and `perf_regression_tests::repaint::a_relayout_beside_a_page_of_text_repaints_only_the_change`.
 
-**The desktop GPU window repaints its damage too** (#1718). `RinchApp::build_gpu_frame` makes the same decision `build_pixels` does (`frame_damage`, shared) against the renderer's own state (`WgpuRenderer::ui_invalid_reason`: the UI texture has never been rendered, was resized, or was rendered over another base colour — composite layers came or went), and returns `GpuFrame::Full`, `Unchanged` (nothing rendered, the UI texture presented again) or `Partial`: a scene encoded with the damage's prune (`set_dirty_rects`, no clip) that `desktop::render_partial` renders **untranslated** into a target reaching from the surface origin to the damage's far corner and copies each damage rect from into the UI texture. Untranslated because Vello's output depends on where the target puts a pixel: a scene translated by 31px drew a glyph edge 7 levels off. Vello renders before the surface is acquired, so a skipped present loses no damage. Inline `RenderSurface` frames mark their nodes paint-dirty on GPU as on software. `build_scene` (embed, Android, DevTools) still encodes everything; after a partial frame it re-encodes (`scene_is_full`). Measured (1200x800, RADV 890M, a 170-row `Tree` beside a long document, hover sweep): full encode 0.3–0.7 ms + Vello 1.2–2.3 ms per frame, partial 0.17–0.32 ms + 0.54–0.92 ms; about 0.4–1 ms of Vello's cost is fixed per render whatever the target. Pins: `app/gpu_partial_frame_1718_tests.rs` (GPU-free frame decisions; `#[ignore]`d pixel identity with a full render over a hover and scroll sweep, and the probe).
+**The desktop GPU window repaints its damage too** (#1718). `RinchApp::build_gpu_frame` makes the same decision `build_pixels` does (`frame_damage`, shared) against the renderer's own state (`WgpuRenderer::ui_invalid_reason`: the UI texture has never been rendered, was resized, or was rendered over another base colour — composite layers came or went), and returns `GpuFrame::Full`, `Unchanged` (nothing rendered, the UI texture presented again) or `Partial`: a scene encoded with the damage's prune (`set_dirty_rects`, no clip) that `desktop::render_partial_into` renders **untranslated** into a target reaching from the surface origin to the damage's far corner and copies each damage rect from into the UI texture. That target grows in 128-px steps and is dropped after 120 painted frames (full or unchanged) that did not use it (`PARTIAL_TARGET_IDLE_FRAMES`, #3334); a window that stops painting keeps it until it paints that many: reaching from the origin, it is often the window's size, and the memory probe's `monitor` scene kept 4.4 MiB of VRAM for it after its first frames, the only partial ones. Untranslated because Vello's output depends on where the target puts a pixel: a scene translated by 31px drew a glyph edge 7 levels off. Vello renders before the surface is acquired, so a skipped present loses no damage. Inline `RenderSurface` frames mark their nodes paint-dirty on GPU as on software. `build_scene` (embed, Android, DevTools) still encodes everything; after a partial frame it re-encodes (`scene_is_full`). Measured (1200x800, RADV 890M, a 170-row `Tree` beside a long document, hover sweep): full encode 0.3–0.7 ms + Vello 1.2–2.3 ms per frame, partial 0.17–0.32 ms + 0.54–0.92 ms; about 0.4–1 ms of Vello's cost is fixed per render whatever the target. Pins: `app/tests/gpu_partial_frame_1718_tests.rs` (GPU-free frame decisions; `#[ignore]`d pixel identity with a full render over a hover and scroll sweep, and the probe).
 
-**The composited frame handed to the app** (#2215, `rinch::window::on_frame_composited`, `crates/rinch/src/composited_frame.rs`). `WgpuRenderer::present` has one tail for its three paths (layers, split surfaces, the plain UI texture): submit the frame's encoder, then, on the app's window only (`hands_over_frames`, set in `ShellWindow::renderer_started`; the DevTools renderer never), `hand_over_frame` with `desktop::presented_frame` — the texture the screenshot reads (`presented_texture` is its first half): the composited texture (`FrameAlpha::Premultiplied`, the surface's format) while there are layers or split surfaces, else the UI texture (`Straight`, `Rgba8Unorm`). Both are made `TEXTURE_BINDING | COPY_SRC` already, so **no intermediate texture or copy exists for the hook**: the swapchain texture (`RENDER_ATTACHMENT | COPY_DST` only, and not `TEXTURE_BINDING` on every backend) is never handed over. The UI texture holds the whole frame after a partial frame because `render_partial` copies its rects into it in place. With no handler registered `hand_over_frame` is one thread-local read; with one it creates one encoder, calls the handlers (batched, `untracked_handler`) and submits it before `queue.present`. A frame whose surface was not acquired (occluded, timeout) returns before the tail and hands nothing over. Handlers live in a thread-local list with the pointer-motion lifetime (component-owned through `on_cleanup`, else the `FrameSubscription`'s `Drop`). `present` is the surface acquire and present around `compose(target)` (composite, submit, hand over), which a test drives through `WgpuRenderer::offscreen` (cfg(test); `surface` is `None` only there) with a texture standing in for the swapchain's. The handed-over texture also carries rinch's own usages (`STORAGE_BINDING | COPY_DST`, `RENDER_ATTACHMENT`): the docs say read it only, since a write corrupts the next partial frame's base. A buffer that a copy in `frame.encoder` writes cannot be mapped inside the call (the copy is unsubmitted; `map_async` fails), so the documented readback records into the app's own encoder, submits it on `frame.queue` and maps; the callback runs at a `device.poll`, which rinch does once per presented frame. Pins: `app/gpu_composited_frame_2215_tests.rs` (`#[ignore]`d: the layered path through `compose` with the documented readback, equal to the stand-in's pixels, and the trap failing; a full then a partial frame, the handed-over texture read back by the handler's own copy through `frame.encoder` — left box from the full frame, right box in its new colour — and a cancelled handler not called), `composited_frame::tests` (lifetimes), `presented_texture_tests` (which texture and alpha).
+**The composited frame handed to the app** (#2215, `rinch::window::on_frame_composited`, `crates/rinch/src/composited_frame.rs`). `WgpuRenderer::present` has one tail for its three paths (layers, split surfaces, the plain UI texture): submit the frame's encoder, then, on the app's window only (`hands_over_frames`, set in `ShellWindow::renderer_started`; the DevTools renderer never), `hand_over_frame` with `desktop::presented_frame` — the texture the screenshot reads (`presented_texture` is its first half): the composited texture (`FrameAlpha::Premultiplied`, the surface's format) while there are layers or split surfaces, else the UI texture (`Straight`, `Rgba8Unorm`). Both are made `TEXTURE_BINDING | COPY_SRC` already, so **no intermediate texture or copy exists for the hook**: the swapchain texture (`RENDER_ATTACHMENT | COPY_DST` only, and not `TEXTURE_BINDING` on every backend) is never handed over. The UI texture holds the whole frame after a partial frame because `render_partial` copies its rects into it in place. With no handler registered `hand_over_frame` is one thread-local read; with one it creates one encoder, calls the handlers (batched, `untracked_handler`) and submits it before `queue.present`. A frame whose surface was not acquired (occluded, timeout) returns before the tail and hands nothing over. Handlers live in a thread-local list with the pointer-motion lifetime (component-owned through `on_cleanup`, else the `FrameSubscription`'s `Drop`). `present` is the surface acquire and present around `compose(target)` (composite, submit, hand over), which a test drives through `WgpuRenderer::offscreen` (cfg(test); `surface` is `None` only there) with a texture standing in for the swapchain's. The handed-over texture also carries rinch's own usages (`STORAGE_BINDING | COPY_DST`, `RENDER_ATTACHMENT`): the docs say read it only, since a write corrupts the next partial frame's base. A buffer that a copy in `frame.encoder` writes cannot be mapped inside the call (the copy is unsubmitted; `map_async` fails), so the documented readback records into the app's own encoder, submits it on `frame.queue` and maps; the callback runs at a `device.poll`, which rinch does once per presented frame. Pins: `app/tests/gpu_composited_frame_2215_tests.rs` (`#[ignore]`d: the layered path through `compose` with the documented readback, equal to the stand-in's pixels, and the trap failing; a full then a partial frame, the handed-over texture read back by the handler's own copy through `frame.encoder` — left box from the full frame, right box in its new colour — and a cancelled handler not called), `composited_frame::tests` (lifetimes), `presented_texture_tests` (which texture and alpha).
 
-**A dirty region clears what the last paint drew, not what the tree says now.** Each node keeps what it was last *painted* with — `prev_layout` (its box) and `Node::painted` (its own `box-shadow`/`outline`/`text-shadow` reach — the last is one and a half blur radii (three standard deviations, where the blurred mask of `paint/text_shadow.rs` stops) around its offset, measured from the border box, so text that overflows its box casts past it; an IFC root's reach also holds the `text-shadow` lists its inline elements declare, since it draws their text (#1048; on a line `text-overflow: ellipsis` cuts too, #1065), and what it draws past its unshifted line boxes — `vertical-align`-shifted text, its inline elements' backgrounds and borders (which reach past the line by their padding and border), wavy underlines, and glyphs where they leave the lines' room (`InlineLayout::glyph_overflow`, measured once per line build: a `nowrap` line or an unbreakable word wider than the box, #1632, and ascenders and descenders past a line box whose `line-height` is under the fonts' ascent plus descent, #1724 — by font metrics, not outlines, so a diacritic taller than the ascent is still not counted) — from `paint::text::inline_ink_past_lines`, the function the clip proof reads (#1815, #1817; a root that clips its overflow counts none of it, and shifted text casts its shadows from where it is drawn) — its own transform, and whether it clipped and how it was positioned — #909) — all **parent-relative**, and only the paint that consumes the region writes them (`NodeTree::consume_paint_dirty`, O(1) per dirty node — O(text runs) for an IFC root, and a box-less inline's consumption re-reads its root's ink — always, not only while an inline element casts its own `text-shadow`, since a transition writes an inline's padding with no re-shape and the root would keep a pill's old reach (#1815) — once per root per consume, however many of its members were dirty, and not when the root was dirty itself; each span walks only the lines its byte range is on (`inline_span_line_visits`, pinned in `perf_regression_scenarios`); the software dirty-region frame, a full software repaint and `build_scene` all call it). `paint::previous_painted_rect` sums them up the box-tree chain, so a node's old rect is exact however many resolves ran since, when an *ancestor* moved rather than the node, and when its ink or transform changed in the same frame. `compute_dirty_region` takes, per dirty node, that painted rect and its current box grown by its current own ink (a box-less inline names its IFC root's rect, grown by that root's ink, where it is and where it was painted); a box whose position changed is also grown by its subtree's reach (`opacity_layer_bounds`), which is what carries an untouched overflowing child along with a dragged panel, a reflow-shifted `relative` row or a static box moved by a margin change (a subtree that walk cannot bound repaints in full). Until #2222 only **positioned** boxes were walked (walking every row a reflow shifts was thought too dear), so a static box moved by its own or a sibling's margin left its overflowing child, a contained absolute badge, a child's shadow (#880's probe J2) and overflowing text at their old place. Since #2948's review the walk is not repeated for a box that only moved: the paint that consumes a frame records the subtree reach of each box it painted for the first time or that moved on `PaintedState::subtree_reach` (`layer_bounds::measure_subtree_reach`, in CSS px from the border box, deepest first, reading the children's recorded reaches, so linear in the tree on a first paint); a box keeps it while it only moves, and loses it when a node under it changes (every ancestor of a consumed dirty node, and a parent a subtree left), or its own size, scroll offset or clip changes, or on a whole-document restyle. A moved box with a reach and nothing paint-dirty under it is damaged from that reach where it was and where it is; otherwise it is walked (`moved_subtree_bounds`). That walk, and the recorded reach, leave a viewport-`fixed` descendant out (it does not move with the box; before, it made the walk give up and the frame repaint in full). A box changed in place is not measured until it moves (a text edit does not pay for it). And any dirty box whose rect now and as painted, each grown by its ink and reach, both lie off the surface is skipped before its clip chains are walked, which is most of what a reflow's off-window rows cost. Removing a row near the top of a 2000-row list is benchmarked as `row_shift_damage` (14.30M instructions on main, 12.08M with these). A static box that clips on both axes, now and as painted, is still not walked: its own rect holds its in-flow content, and a moved scroller of more rows than the walk's 512-node budget would otherwise repaint the window. A box whose clip axes differ from how it was painted (it started or stopped clipping, moved or not) is walked with its own clip left out (`layer_bounds::unclipped_root_bounds`), so the overflow it painted unclipped is cleared and the overflow it now draws unclipped is painted (#2222; before, starting to clip left the child's old overflow on screen). Pins: `moved_static_subtree_damage_2222_tests.rs`. **a box whose place in the paint order changed is walked whatever its `position`** (#1384): `PaintedState::order` keeps a `stacking::PaintOrderKey` — whether the box was an entry of an ancestor's sequence (`paints_at_stacking_root`), the `z-index` that entry sorted by, and whether it was a stacking context — and `paint::reorders_subtree` compares it with the node's answer now, which is how a restyle and a transition or animation tick (which writes `computed_style` with no cascade) are caught alike. **Any** difference owes the subtree's reach, now and where it was painted. There is deliberately no shortcut for a positioned `z-index: auto` box that becomes a context at `z` 0 with its own entry staying put: besides trapping descendants that sort away from 0, becoming a context starts group opacity over everything under it and puts its entry's clip chain around absolute descendants that otherwise escape it (a fixed one escapes it either way, #549) — a shortcut on "no `z-index` descendant" left all of that stale (review of #1399). The rects are clipped by the box's own clip chain, unless something under it is absolute or fixed against a box above it (`subtree_has_escaping_absolute`; skipped when the box is and was a containing block) — wherever that descendant sits, inside the box's own rect included: then they take the chain an absolute box at the node would have, so the clippers such a descendant escapes are dropped and the ones above its containing block still clip. A flip scrolled wholly out of a clipper repaints nothing unless it holds such a descendant. **Three things repaint the whole window on a flip frame.** A subtree the reach walk cannot bound: a `position: fixed` descendant, `sticky`, or **more than its 512-node budget** — so a flip (a fade crossing opacity 1, a transform starting) on a box holding more than 512 nodes repaints in full, where `main` repainted the box's rect (a 200x200 clipped list of 300 two-node rows: 240000 px against 41616; the first and last frame of a transition, not the ones between). An absolute with a clipper between it and its containing block, that clipper being under the flipping box (`subtree_has_partially_escaping_absolute`): the reach walk narrows it at that clipper (#550), so the reach does not hold it. And a flipping box that itself clips, or clipped when painted, is not a containing block both now and then, and has an absolute under it with no containing block in between (#1408: the box started or stopped clipping that descendant in). The two escape walks are linear in the subtree and **not** bounded by the 512-node budget: the reach walk answers for an `opacity: 0` or collapsed (`estimated_height`) child without entering it, and the escape walks skip only `display: none` (20000 rows under an `opacity: 0` child: 4.1 ms against 1.0 ms for a colour change, debug build). A node whose order held pays one compare and no walk. Before it, opacity crossing 1, a `z-index` or `position` change, or a transform starting left a `z-index` descendant that overflows the box in its old order over a sibling (10000 of 10000 px). A `transform` **value** change on a box that stays a stacking context (every frame of a translate transition) moves its subtree as a layout move does: the box counts as moved when its composed transform as painted differs from now, asked only of a box with a transform of its own (a sortable item's `::before` slot past the box was left at its old place while the item slid; `transformed_subtree_damage_tests.rs`). Not covered: an `opacity` or `filter` **value** change on a box that stays a stacking context still damages only the box's own rect, so in-flow content overflowing it keeps its old pixels (#1395, pre-existing); and the region stops being measured once it reaches `paint::FULL_REPAINT_FRACTION` of the surface. A removal records each removed node's painted rect, children before the parent's state is forgotten. This is what let the editor overlays (caret, selection, node outline) and the inset fast path (#280) stop forcing a full repaint per keystroke and per drag move: a second resolve used to overwrite the old rect, and the forced full repaint also hid a move and an ink change landing in one frame (#880's review). An IFC's direct write of an atomic inline's position pushes the box paint-dirty when it moves, so a chip moved by the text before it is repainted, overflowing children and all. `build_scene` also sets `has_previous_frame = false`, so a software frame after a GPU one is full. The paint prune (`paint_node`, `paints_nothing_without_visit`) tests each box grown by the same own ink, so damage over a shadow's or an outline's bleed and not its box repaints it there (#889 item 1) — except an atomic inline's (`inline-block`/`-flex`/`-grid`): it is drawn by its IFC root, which is culled by its own box, so damage over only an inline-block's shadow bleed below its line is still not repainted (pre-existing; #889). A `filter` that moves pixels is covered since #2719 (a filtered box's own ink, the subtree's extent when the box itself is damaged, and an ancestor's reach for a change inside it: *Filters that move pixels* below); a filtered **inline span** (#2869), which has no box, damages its IFC root's rect and ink grown by the span's reach now and as painted (`PaintedState::filter_reach`, `inline_filter_damage_2869_tests.rs`). Not covered: the #550 partial escape of an absolute from an `overflow` box inside a subtree that **moved** without changing its paint order (a flip repaints in full for it, above). Pins: `crates/rinch/src/app/repaint_old_rect_tests.rs` (and `build_scene_consume_tests.rs`, `--features embed`), `stacking_flip_damage_1384_tests.rs`, `stacking_flip_damage_1384_review_tests.rs`, `glyph_ink_damage_tests.rs` (#1724, #1632).
+**A dirty region clears what the last paint drew, not what the tree says now.** Each node keeps what it was last *painted* with — `prev_layout` (its box) and `Node::painted` (its own `box-shadow`/`outline`/`text-shadow` reach — the last is one and a half blur radii (three standard deviations, where the blurred mask of `paint/text_shadow/masked.rs` stops) around its offset, measured from the border box, so text that overflows its box casts past it; an IFC root's reach also holds the `text-shadow` lists its inline elements declare, since it draws their text (#1048; on a line `text-overflow: ellipsis` cuts too, #1065), and what it draws past its unshifted line boxes — `vertical-align`-shifted text, its inline elements' backgrounds and borders (which reach past the line by their padding and border), wavy underlines, and glyphs where they leave the lines' room (`InlineLayout::glyph_overflow`, measured once per line build: a `nowrap` line or an unbreakable word wider than the box, #1632, and ascenders and descenders past a line box whose `line-height` is under the fonts' ascent plus descent, #1724 — by font metrics, not outlines, so a diacritic taller than the ascent is still not counted) — from `paint::text::inline_ink_past_lines`, the function the clip proof reads (#1815, #1817; a root that clips its overflow counts none of it, and shifted text casts its shadows from where it is drawn) — its own transform, and whether it clipped and how it was positioned — #909) — all **parent-relative**, and only the paint that consumes the region writes them (`NodeTree::consume_paint_dirty`, O(1) per dirty node — O(text runs) for an IFC root, and a box-less inline's consumption re-reads its root's ink — always, not only while an inline element casts its own `text-shadow`, since a transition writes an inline's padding with no re-shape and the root would keep a pill's old reach (#1815) — once per root per consume, however many of its members were dirty, and not when the root was dirty itself; each span walks only the lines its byte range is on (`inline_span_line_visits`, pinned in `perf_regression_scenarios`); the software dirty-region frame, a full software repaint and `build_scene` all call it). `paint::previous_painted_rect` sums them up the box-tree chain, so a node's old rect is exact however many resolves ran since, when an *ancestor* moved rather than the node, and when its ink or transform changed in the same frame. `compute_dirty_region` takes, per dirty node, that painted rect and its current box grown by its current own ink (a box-less inline names its IFC root's rect, grown by that root's ink, where it is and where it was painted); a box whose position changed is also grown by its subtree's reach (`opacity_layer_bounds`), which is what carries an untouched overflowing child along with a dragged panel, a reflow-shifted `relative` row or a static box moved by a margin change (a subtree that walk cannot bound repaints in full). Until #2222 only **positioned** boxes were walked (walking every row a reflow shifts was thought too dear), so a static box moved by its own or a sibling's margin left its overflowing child, a contained absolute badge, a child's shadow (#880's probe J2) and overflowing text at their old place. Since #2948's review the walk is not repeated for a box that only moved: the paint that consumes a frame records the subtree reach of each box it painted for the first time or that moved on `PaintedState::subtree_reach` (`layer_bounds::measure_subtree_reach`, in CSS px from the border box, deepest first, reading the children's recorded reaches, so linear in the tree on a first paint); a box keeps it while it only moves, and loses it when a node under it changes (every ancestor of a consumed dirty node, and a parent a subtree left), or its own size, scroll offset or clip changes, or on a whole-document restyle. A moved box with a reach and nothing paint-dirty under it is damaged from that reach where it was and where it is; otherwise it is walked (`moved_subtree_bounds`). That walk, and the recorded reach, leave a viewport-`fixed` descendant out (it does not move with the box; before, it made the walk give up and the frame repaint in full). A box changed in place is not measured until it moves (a text edit does not pay for it). And any dirty box whose rect now and as painted, each grown by its ink and reach, both lie off the surface is skipped before its clip chains are walked, which is most of what a reflow's off-window rows cost. Removing a row near the top of a 2000-row list is benchmarked as `row_shift_damage` (14.30M instructions on main, 12.08M with these). A static box that clips on both axes, now and as painted, is still not walked: its own rect holds its in-flow content, and a moved scroller of more rows than the walk's 512-node budget would otherwise repaint the window. A box whose clip axes differ from how it was painted (it started or stopped clipping, moved or not) is walked with its own clip left out (`layer_bounds::unclipped_root_bounds`), so the overflow it painted unclipped is cleared and the overflow it now draws unclipped is painted (#2222; before, starting to clip left the child's old overflow on screen). Pins: `moved_static_subtree_damage_2222_tests.rs`. **a box whose place in the paint order changed is walked whatever its `position`** (#1384): `PaintedState::order` keeps a `stacking::PaintOrderKey` — whether the box was an entry of an ancestor's sequence (`paints_at_stacking_root`), the `z-index` that entry sorted by, and whether it was a stacking context — and `paint::reorders_subtree` compares it with the node's answer now, which is how a restyle and a transition or animation tick (which writes `computed_style` with no cascade) are caught alike. **Any** difference owes the subtree's reach, now and where it was painted. There is deliberately no shortcut for a positioned `z-index: auto` box that becomes a context at `z` 0 with its own entry staying put: besides trapping descendants that sort away from 0, becoming a context starts group opacity over everything under it and puts its entry's clip chain around absolute descendants that otherwise escape it (a fixed one escapes it either way, #549) — a shortcut on "no `z-index` descendant" left all of that stale (review of #1399). The rects are clipped by the box's own clip chain, unless something under it is absolute or fixed against a box above it (`subtree_has_escaping_absolute`; skipped when the box is and was a containing block) — wherever that descendant sits, inside the box's own rect included: then they take the chain an absolute box at the node would have, so the clippers such a descendant escapes are dropped and the ones above its containing block still clip. A flip scrolled wholly out of a clipper repaints nothing unless it holds such a descendant. **Three things repaint the whole window on a flip frame.** A subtree the reach walk cannot bound: a `position: fixed` descendant, `sticky`, or **more than its 512-node budget** — so a flip (a fade crossing opacity 1, a transform starting) on a box holding more than 512 nodes repaints in full, where `main` repainted the box's rect (a 200x200 clipped list of 300 two-node rows: 240000 px against 41616; the first and last frame of a transition, not the ones between). An absolute with a clipper between it and its containing block, that clipper being under the flipping box (`subtree_has_partially_escaping_absolute`): the reach walk narrows it at that clipper (#550), so the reach does not hold it. And a flipping box that itself clips, or clipped when painted, is not a containing block both now and then, and has an absolute under it with no containing block in between (#1408: the box started or stopped clipping that descendant in). The two escape walks are linear in the subtree and **not** bounded by the 512-node budget: the reach walk answers for an `opacity: 0` or collapsed (`estimated_height`) child without entering it, and the escape walks skip only `display: none` (20000 rows under an `opacity: 0` child: 4.1 ms against 1.0 ms for a colour change, debug build). A node whose order held pays one compare and no walk. Before it, opacity crossing 1, a `z-index` or `position` change, or a transform starting left a `z-index` descendant that overflows the box in its old order over a sibling (10000 of 10000 px). A `transform` **value** change on a box that stays a stacking context (every frame of a translate transition) moves its subtree as a layout move does: the box counts as moved when its composed transform as painted differs from now, asked only of a box with a transform of its own (a sortable item's `::before` slot past the box was left at its old place while the item slid; `transformed_subtree_damage_tests.rs`). Not covered: an `opacity` or `filter` **value** change on a box that stays a stacking context still damages only the box's own rect, so in-flow content overflowing it keeps its old pixels (#1395, pre-existing); and the region stops being measured once it reaches `paint::FULL_REPAINT_FRACTION` of the surface. A removal records each removed node's painted rect, children before the parent's state is forgotten. This is what let the editor overlays (caret, selection, node outline) and the inset fast path (#280) stop forcing a full repaint per keystroke and per drag move: a second resolve used to overwrite the old rect, and the forced full repaint also hid a move and an ink change landing in one frame (#880's review). An IFC's direct write of an atomic inline's position pushes the box paint-dirty when it moves, so a chip moved by the text before it is repainted, overflowing children and all. `build_scene` also sets `has_previous_frame = false`, so a software frame after a GPU one is full. The paint prune (`paint_node`, `paints_nothing_without_visit`) tests each box grown by the same own ink, so damage over a shadow's or an outline's bleed and not its box repaints it there (#889 item 1) — except an atomic inline's (`inline-block`/`-flex`/`-grid`): it is drawn by its IFC root, which is culled by its own box, so damage over only an inline-block's shadow bleed below its line is still not repainted (pre-existing; #889). A `filter` that moves pixels is covered since #2719 (a filtered box's own ink, the subtree's extent when the box itself is damaged, and an ancestor's reach for a change inside it: *Filters that move pixels* below); a filtered **inline span** (#2869), which has no box, damages its IFC root's rect and ink grown by the span's reach now and as painted (`PaintedState::filter_reach`, `inline_filter_damage_2869_tests.rs`). Not covered: the #550 partial escape of an absolute from an `overflow` box inside a subtree that **moved** without changing its paint order (a flip repaints in full for it, above). Pins: `crates/rinch/src/app/tests/repaint_old_rect_tests.rs` (and `build_scene_consume_tests.rs`, `--features embed`), `stacking_flip_damage_1384_tests.rs`, `stacking_flip_damage_1384_review_tests.rs`, `glyph_ink_damage_tests.rs` (#1724, #1632).
 
-**Damage is clipped by what clips the damaged box** (#909). Every rect `compute_damage` names for a node — where it paints now, where it was painted, its IFC root's or owner's box — is intersected with that node's clip chain (`paint::clip_chain_bounds`) before it joins the region, and a removed node's rect is intersected when it is recorded; so a row a scroller moved below its viewport names nothing, and a keyed `for` change in a 300x400 scroller repaints 304 x 404, not the column down to the window's edge. The walk mirrors what clips a box in paint and errs wide in three places: a `position: fixed` box takes no clip above it (paint still applies the ones above a transformed, filtered or masked ancestor, and a transformed or filtered one's own, #549), an `absolute` box skips every clipper below its containing block (whose own clip it takes, as `Collector::span` does), and a `display: contents` or degenerate clipper is not taken. The **current** chain answers for where a box paints now — it is exactly what the next paint clips with. The **painted** chain answers for its old pixels from each node's `PaintedState` (`clips`, `position`, transform) and `prev_layout`, walked along the **current** parents. Two things make that true. Every style change pushes its node, so a painted state holds between two consumptions; and the paint consuming a whole-document restyle, which pushes nothing, re-reads **every** painted node's state (`NodeTree::consume_paint_dirty` — O(n) on a frame that has just restyled and repainted all n, and it also stops ink and transform going stale after a theme change). And a move to another parent (`append_child`, `insert_before`, `insert_child`, `replace_node`'s incoming node) records the subtree's old rects under the old chain and forgets its painted state first (`record_pixels_left_by_move`), exactly as a removal does, so a moved node is not placed along parents it was not painted under; a reorder within one parent and a never-painted or parentless node pay nothing. A node never painted gives no clip. Every detach does the same before the subtree leaves (#966): `remove_node`, `remove_child`, `replace_node`'s displaced node, `set_text_content`'s orphans, and what `set_inner_html` and the pseudo-element pruning free — they used to repaint only the parent's box, leaving an overflowing child or a shadow on screen, and an orphan appended elsewhere had its old rect placed (and clipped) along its new parents. `Frame::Painted` places a box by the `position` it was **painted** with (`PaintedState::position`, #961), so a box that goes static↔fixed in one frame clears where it was — except that the painted frame still reads the **current** IFC content-box offset (`ifc_content_box_offset`), so an atomic inline that goes out of flow in a padded IFC root keeps its old pixels (#1621); a box that becomes or stops being a containing block changes its paint order, which the #1384 rules above already answer (in full when it clips, #1408). A rect clipped away entirely still counts as *named*, so the `boxed_owner` fallback does not repaint the clipper's box in its place. The contents-wrapper subtree rects are not clipped (one chain cannot speak for a subtree whose boxes may escape it). Pins: `crates/rinch/src/app/damage_clip_chain_tests.rs`, `damage_position_change_961_tests.rs`, `detach_damage_966_tests.rs`.
+**Damage is clipped by what clips the damaged box** (#909). Every rect `compute_damage` names for a node — where it paints now, where it was painted, its IFC root's or owner's box — is intersected with that node's clip chain (`paint::clip_chain_bounds`) before it joins the region, and a removed node's rect is intersected when it is recorded; so a row a scroller moved below its viewport names nothing, and a keyed `for` change in a 300x400 scroller repaints 304 x 404, not the column down to the window's edge. The walk mirrors what clips a box in paint and errs wide in three places: a `position: fixed` box takes no clip above it (paint still applies the ones above a transformed, filtered or masked ancestor, and a transformed or filtered one's own, #549), an `absolute` box skips every clipper below its containing block (whose own clip it takes, as `Collector::span` does), and a `display: contents` or degenerate clipper is not taken. The **current** chain answers for where a box paints now — it is exactly what the next paint clips with. The **painted** chain answers for its old pixels from each node's `PaintedState` (`clips`, `position`, transform) and `prev_layout`, walked along the **current** parents. Two things make that true. Every style change pushes its node, so a painted state holds between two consumptions; and the paint consuming a whole-document restyle, which pushes nothing, re-reads **every** painted node's state (`NodeTree::consume_paint_dirty` — O(n) on a frame that has just restyled and repainted all n, and it also stops ink and transform going stale after a theme change). And a move to another parent (`append_child`, `insert_before`, `insert_child`, `replace_node`'s incoming node) records the subtree's old rects under the old chain and forgets its painted state first (`record_pixels_left_by_move`), exactly as a removal does, so a moved node is not placed along parents it was not painted under; a reorder within one parent and a never-painted or parentless node pay nothing. A node never painted gives no clip. Every detach does the same before the subtree leaves (#966): `remove_node`, `remove_child`, `replace_node`'s displaced node, `set_text_content`'s orphans, and what `set_inner_html` and the pseudo-element pruning free — they used to repaint only the parent's box, leaving an overflowing child or a shadow on screen, and an orphan appended elsewhere had its old rect placed (and clipped) along its new parents. `Frame::Painted` places a box by the `position` it was **painted** with (`PaintedState::position`, #961), so a box that goes static↔fixed in one frame clears where it was — except that the painted frame still reads the **current** IFC content-box offset (`ifc_content_box_offset`), so an atomic inline that goes out of flow in a padded IFC root keeps its old pixels (#1621); a box that becomes or stops being a containing block changes its paint order, which the #1384 rules above already answer (in full when it clips, #1408). A rect clipped away entirely still counts as *named*, so the `boxed_owner` fallback does not repaint the clipper's box in its place. The contents-wrapper subtree rects are not clipped (one chain cannot speak for a subtree whose boxes may escape it). Pins: `crates/rinch/src/app/tests/damage_clip_chain_tests.rs`, `damage_position_change_961_tests.rs`, `detach_damage_966_tests.rs`.
 
 **The software buffer is the surface** (#2786). `build_pixels` sizes the pixmap, and through it the softbuffer surface (`SoftbufferRenderer::present_frame` resizes to the pixmap), at the window's surface size as the shell set it (`RinchApp::set_surface_size`, what `window_physical_size()` answers and the GPU renderer configures at) whenever the logical size it paints at is that surface's (`to_logical(surface, scale) == size`, which is how the desktop, Android and DevTools shells call it); otherwise (no surface, a hidden window prepared at its show's size, a test calling it with its own size) at round(size × scale) as before. That product was the buffer everywhere until #2786, and it can be a pixel off the surface: 1000 px at 1.75 is laid out 571 wide and 571 × 1.75 rounds to 999. Layout stays at the logical size, so the document covers size × scale device pixels, and the logical size is the surface over the scale, rounded, so that can fall short of the surface by up to half the scale in device pixels, at any scale: 0.75 px at 1.75 (999.25 of 1000), 0.25 px at 0.75 (1333 logical, 999.75 device), a whole column at 3 (1000 px is laid out 333 wide, 999 device px). After each frame that paints the document (full or damaged), before the overlays, `RinchApp::cover_surface_edges` copies the last column and row the document covers whole (`document_cover`, floor(size × scale)) out to the surface's edge: a browser's viewport is the surface over the scale, unrounded, so its root background and any box at the viewport's edge cover those pixels, where here they showed the white (or transparent) base, or a blend of it with the edge. One cost is accepted: content whose edge falls inside the last whole device column (or row) is duplicated outward by a device pixel, where a browser would show the background past it; that happens only off Wayland, where a surface need not be the logical size times the scale (at a fractional scale, or an integer one such as 3), and the difference is cosmetic. The whole strip is recopied every painted frame (at most ceil(scale / 2) columns and rows; no counter); damage is in the buffer's pixels already (`DamageRegion::new(w, h)` and the overlay rects clip to it), so a damage rect at the edge reaches the surface's last column. `surface_px` and a full repaint's `repainted_px` are the surface's area, which they were already wherever the surface is round(size × scale) (every test harness, and the baselines). The GPU path renders the same scene into a surface-sized texture and does not copy the edge: its partly covered column shows Vello's base colour blended in. Pins: `shell/rinch_runtime/physical_size_tests.rs` (1000 × 601 at 1.75, 1000 × 751 at 0.75, a partial repaint at the edge).
 
-**The software painter's caches.** `TinySkiaPainter` keeps three things across draws and frames (`paint/skia_painter.rs`). **Rasterised glyphs** now come from the glyph-mask atlas both painters share (#2286, below): keyed by font blob id, face index, exact device size, hinting and stem darkening as the thread's text-rasterization policy gives them (#2286 stage 1; on the grid the device amount, off it the amount over the transform's scale), variation coords and a quarter-pixel x bucket. On the atlas's grid (no rotation, skew or uneven scale) a glyph is blitted at a whole device pixel, so tiny-skia's `draw_pixmap` never sees a fractional translation; left to it, a translation of exactly `k + 0.5` covers pixels from `k + 1` but samples the image's row (column) 1 there, so the glyph lost its first row and its first column and drew its last twice. Layout puts a line on a half pixel wherever centring splits odd space (a table cell's `vertical-align: middle`), and since parley 0.12 snaps baselines inside the layout, the sum is often exactly `k + 0.5`: text there read with flat-cut tops and a sliver off a line's first glyph. Pinned by `half_pixel_glyph_blit_tests` (vertically the same pixels one row down; horizontally, since #2286, the half-pixel mask with the same ink). Under any other transform the painter draws the bucket-0 mask at the run's size through it, placed by `glyph_placement` (an axis-aligned one with its edges on whole pixels since #2254, below). swash gets one stable `CacheKey` per font file, where `FontRef::from_index` minted a fresh one per call and defeated swash's own scaler cache. A colour **bitmap** glyph (CBDT/CBLC — Noto Color Emoji, Android's emoji — or sbix) is kept the same way (#804; it painted nothing before): read at its strike's own ppem (the smallest at least the font size, else the largest), premultiplied, then area-averaged to the font size (`glyph_atlas::color_bitmap_glyph`, `scale_strike`) — premultiplied first because swash's own resize filters straight alpha and drags the colour under transparent pixels into the edge; a face with no colour strikes takes the one swash `Render` it always did. The GPU path (Vello) draws colour glyphs itself. **Clip masks and layer pixmaps** stay surface-sized (tiny-skia takes a mask only at the pixmap's size) but come from a pool and carry the rect that can be non-zero: a clip is filled, intersected and later zeroed over its own bounds — and not at all when its shape (a rect or rounded rect, kept axis-aligned by its transform) covers every pixel the enclosing clip can let through, since the intersection would be the enclosing mask byte for byte, and filled but not intersected when the enclosing clip is 255 wherever it can be non-zero: a partial repaint inside a scroller no longer fills the scroller's whole box, and one around a scroller no longer intersects it (#907; the painter tracks each mask's fully covered rect, and debug builds check every such claim against the mask itself) — and a layer composites back — and is cleared — only over the area its draws touched (the painter's own bookkeeping, `Touched`: up to four disjoint rects, a draw far from the rest kept apart and one overlapping a kept rect cut to its parts outside it while joining would add more than the smaller covers, so two draws at opposite corners composite two small rects and not the window, #2057; it still ignores `push_layer`'s bounds, so tiny-skia stays blind to `layer_bounds` bugs). Clips under a `position: fixed` box are lifted in place (`Painter::lift_clips`, `clipping-stacking-hit-testing.md`), with no mask rasterised again. **Premultiplied images** live on `DecodedImage::premultiplied()`, made on the first software paint; a live frame source is still premultiplied per draw — unless `SurfaceWriter::submit_frame` found every pixel opaque (checked on the submitting thread, `SurfacePixelData::opaque` / `PaintImage::opaque`), in which case it is never premultiplied, and a draw with no rotation or skew, a positive scale (scaled draws included), whole-pixel destination edges and no clip partial where it lands is a row copy (`TinySkiaPainter::copy_opaque_image`, #361; byte-identical to `draw_pixmap`, pinned by `opaque_image_copy_tests` and the randomized `opaque_image_copy_differential_tests`; counter `opaque_image_copies`). The frame's pixels are an `Arc` shared between the surface and paint (`SurfacePixelData::data`), so collecting a frame for a paint copies nothing. **What stays resident:** the glyph atlas (above, shared with the GPU painter); each translucent cached image's premultiplied copy, beside its straight-alpha pixels for as long as the image is cached (an opaque image keeps none); and the pooled surface buffers — at most 8 masks (1 byte/px: 8.3 MB each at 4K, 2.6 MB at 1080x2460) and 8 layer pixmaps (4 bytes/px: 33 MB each at 4K, 10.6 MB at 1080x2460). The pool is trimmed at the end of every software frame (`TinySkiaPainter::end_frame`, called by `build_pixels`) to the most either kind had open at once in the last 8 frames, so a deep nesting is given back 8 frames later; an app that goes idle straight after one keeps what that frame needed until it paints again, is resized, or is dropped (`paint_surface_trims` counts releases). `TinySkiaPainter::resize` (`skia_painter/resize.rs`) drops every surface-sized buffer — the clip mask, saved layers, both pools and the surface itself — before it allocates the new surface; assigning the new pixmap over the old held both sizes at once (the heap's high-water rose 14.4 MB above the 4K steady state on the step to it; now 1.4 MB, `mem-probe` scene `resize`). Measured at 1200x800, release, `skia_painter_perf_tests` (before → after): a 40-paragraph text page 116 → 5.4 ms, 40 rounded scrollers 112 → 6.1 ms, 30 opacity layers 205 → 7.9 ms, 60 images 5.6 → 2.4 ms, a 200x40 partial repaint 5.6 → 0.23 ms. What remains of a text frame is the per-glyph `draw_pixmap` (about 0.85 µs a glyph). `TinySkiaPainter::set_reference_mode` turns all of it off, and `skia_painter_oracle_tests` demands byte-identical pixels against it, cold and warm; counters `glyph_atlas_*`, `clip_mask*`, `paint_layers`/`layer_px`, `paint_surface_allocs`/`paint_surface_trims`, `image_premultiplies`.
+**The software painter's caches.** `TinySkiaPainter` keeps three things across draws and frames (`paint/skia_painter/`). **Rasterised glyphs** now come from the glyph-mask atlas both painters share (#2286, below): keyed by font blob id, face index, exact device size, hinting and stem darkening as the thread's text-rasterization policy gives them (#2286 stage 1; on the grid the device amount, off it the amount over the transform's scale), variation coords and a quarter-pixel x bucket. On the atlas's grid (no rotation, skew or uneven scale) a glyph is blitted at a whole device pixel, so tiny-skia's `draw_pixmap` never sees a fractional translation; left to it, a translation of exactly `k + 0.5` covers pixels from `k + 1` but samples the image's row (column) 1 there, so the glyph lost its first row and its first column and drew its last twice. Layout puts a line on a half pixel wherever centring splits odd space (a table cell's `vertical-align: middle`), and since parley 0.12 snaps baselines inside the layout, the sum is often exactly `k + 0.5`: text there read with flat-cut tops and a sliver off a line's first glyph. Pinned by `half_pixel_glyph_blit_tests` (vertically the same pixels one row down; horizontally, since #2286, the half-pixel mask with the same ink). Under any other transform the painter draws the bucket-0 mask at the run's size through it, placed by `glyph_placement` (an axis-aligned one with its edges on whole pixels since #2254, below). swash gets one stable `CacheKey` per font file, where `FontRef::from_index` minted a fresh one per call and defeated swash's own scaler cache. A colour **bitmap** glyph (CBDT/CBLC — Noto Color Emoji, Android's emoji — or sbix) is kept the same way (#804; it painted nothing before): read at its strike's own ppem (the smallest at least the font size, else the largest), premultiplied, then area-averaged to the font size (`glyph_atlas::color_bitmap_glyph`, `scale_strike`) — premultiplied first because swash's own resize filters straight alpha and drags the colour under transparent pixels into the edge; a face with no colour strikes takes the one swash `Render` it always did. The GPU path (Vello) draws colour glyphs itself. **Clip masks** cover only their clip (#3314): each is allocated at its clip's device bounds within the enclosing mask's bounds, so under a damage clip (one paint pass per damage rect since #3312) no mask is bigger than the damage. This needs the tiny-skia fork (`dependencies.md` "tiny-skia Fork"): a fork `Mask` has an origin and reads coverage 0 outside its rect, so drawing through it is byte-identical to drawing through the surface-sized mask it stands for. Each mask's bytes are indexed in its own coordinates; the painter's hand-written reads (the subpixel glyph blit, the opaque image copy, the whole-pixel alpha-mask path, the debug check of a full rect) all go through `skia_painter::mask_view` (`MaskView::at`/`row`/`row_slice`, 0 outside the mask, and `mask_row_mut`), never `data()` with surface strides. A clip that misses the enclosing clip is a 1x1 zero mask with empty bounds. A clip whose path, transformed, is an axis-aligned rect with whole-pixel corners is a **full mask** (#3660): the fork's `Mask::new_full_at`, coverage 255 over its rect and none outside, holding no bytes, so nothing is filled, multiplied or pooled for it and `clip_mask_px` adds 0. The test is on the path tiny-skia rasterises, not on the shape (#3737, `skia_painter/exact_rect.rs`): one contour of at most 32 points, every point a corner of its bounds, visiting all four along the sides (a curve only where it goes nowhere, as a zero-radius corner arc does), so a `Rect`, a `RoundedRect` with no radius and a `BezPath` tracing a rect all qualify, under a flip or a turn by a right angle as much as upright; debug builds check each answer against the rasteriser (`exact_rect::debug_assert_exact`). It is one when there is no enclosing mask, or when its part inside the enclosing mask's bounds lies in that mask's fully covered rect (for a full enclosing mask, always: their intersection); a one-rect damage clip is one too. A mask of bytes whose rect lies in the enclosing mask's fully covered rect (under a full mask, always) is filled and not intersected. `MaskView` reads 255 inside a full mask and `row_slice` gives no slice for one. Reference mode never makes one. A page-sized scroller cost a byte a pixel each frame before (`memory.md`, "A scroller's clip holds no mask"). Every mask is given `set_pixmap_size(surface)`, without which tiny-skia's `fill_path`/`intersect_path` reject a mask smaller than the pixmap. The pool holds byte buffers, not masks: a mask takes the closest pooled buffer that fits, else grows the largest one, and capacities round up to a power of two (at least 4 KiB, at most the surface) so masks that change size a little from frame to frame do not reallocate each time (`paint_surface_allocs` counts each growth). `clip_mask_px` counts each mask's own area, once for its fill and once more for its intersection. **Layer pixmaps** stay surface-sized and pooled as before. A clip is filled, intersected and later zeroed over its own bounds — and not at all when its shape (a rect or rounded rect, kept axis-aligned by its transform) covers every pixel the enclosing clip can let through, since the intersection would be the enclosing mask byte for byte, and filled but not intersected when the enclosing clip is 255 wherever it can be non-zero: a partial repaint inside a scroller no longer fills the scroller's whole box, and one around a scroller no longer intersects it (#907; the painter tracks each mask's fully covered rect, and debug builds check every such claim against the mask itself) — and a layer composites back — and is cleared — only over the area its draws touched (the painter's own bookkeeping, `Touched`: up to four disjoint rects, a draw far from the rest kept apart and one overlapping a kept rect cut to its parts outside it while joining would add more than the smaller covers, so two draws at opposite corners composite two small rects and not the window, #2057; it still ignores `push_layer`'s bounds, so tiny-skia stays blind to `layer_bounds` bugs). Clips under a `position: fixed` box are lifted in place (`Painter::lift_clips`, `clipping-stacking-hit-testing.md`), with no mask rasterised again. **Premultiplied images** live on `DecodedImage::premultiplied()`, made on the first software paint; a live frame source is still premultiplied per draw — unless `SurfaceWriter::submit_frame` found every pixel opaque (checked on the submitting thread, `SurfacePixelData::opaque` / `PaintImage::opaque`), in which case it is never premultiplied, and a draw with no rotation or skew, a positive scale (scaled draws included), whole-pixel destination edges and no clip partial where it lands is a row copy (`TinySkiaPainter::copy_opaque_image`, #361; byte-identical to `draw_pixmap`, pinned by `opaque_image_copy_tests` and the randomized `opaque_image_copy_differential_tests`; counter `opaque_image_copies`). The frame's pixels are an `Arc` shared between the surface and paint (`SurfacePixelData::data`), so collecting a frame for a paint copies nothing. **What stays resident:** the glyph atlas (above, shared with the GPU painter); each translucent cached image's premultiplied copy, beside its straight-alpha pixels for as long as the image is cached (an opaque image keeps none); and the pooled buffers — mask bytes up to 8 surfaces' worth (1 byte/px: 8.3 MB a surface at 4K, 2.6 MB at 1080x2460; in practice far less, the masks being clip-sized) and 8 layer pixmaps (4 bytes/px: 33 MB each at 4K, 10.6 MB at 1080x2460). The pool is trimmed at the end of every software frame (`TinySkiaPainter::end_frame`, called by `build_pixels`): the mask pool to the most mask bytes (buffer capacity) open at once in the last 8 frames, keeping its largest buffers that fit and none larger than any one mask of those frames needed (so a small clip that kept reusing a surface-sized buffer lets it go and allocates its own size once), the layer pool to the most layers open at once, so a deep nesting is given back 8 frames later; an app that goes idle straight after one keeps what that frame needed until it paints again, is resized, or is dropped (`paint_surface_trims` counts releases). `TinySkiaPainter::resize` (`skia_painter/resize.rs`) drops every surface-sized buffer — the clip mask, saved layers, both pools and the surface itself — before it allocates the new surface; assigning the new pixmap over the old held both sizes at once (the heap's high-water rose 14.4 MB above the 4K steady state on the step to it; now 1.4 MB, `mem-probe` scene `resize`). Measured at 1200x800, release, `skia_painter_perf_tests` (before → after): a 40-paragraph text page 116 → 5.4 ms, 40 rounded scrollers 112 → 6.1 ms, 30 opacity layers 205 → 7.9 ms, 60 images 5.6 → 2.4 ms, a 200x40 partial repaint 5.6 → 0.23 ms. What remains of a text frame is the per-glyph `draw_pixmap` (about 0.85 µs a glyph). `TinySkiaPainter::set_reference_mode` turns all of it off, and `skia_painter_oracle_tests` demands byte-identical pixels against it, cold and warm; counters `glyph_atlas_*`, `clip_mask*`, `paint_layers`/`layer_px`, `paint_surface_allocs`/`paint_surface_trims`, `image_premultiplies`.
 
 **A thin software stroke closes its contour explicitly (#2344).** A stroke at most one device pixel wide is a *hairline* to tiny-skia's `stroke_path` (`treat_as_hairline`), as it is to Chrome's Skia, whose coverage is not the stroke's area. tiny-skia's anti-aliased hairline scan converter smears a contour's *implicit* closing segment over two pixels, so a uniform `border: 1px solid` (the fast path in `paint_borders` strokes the border's closed centre-line rect) and a square `outline: 1px` drew their **left** edge half in the page at scale 1, where Chrome 156 and Vello draw a solid line on every side. `TinySkiaPainter::stroke` now gives such a stroke a path whose closing edge is an explicit `line_to` the contour's start: a `Rect` is built that way directly (`explicit_rect`), and any other shape is rebuilt only when a contour closes away from its start (`close_explicitly`); everything else is drawn as before. The hairline itself stays: filling the stroke's outline instead (the first version of this fix) moved a 1px SVG circle's edge from Chrome's 152/103 to 128/127, lost a 0.1px line to tiny-skia's quarter-pixel vertical supersampling, and made a table of 1px borders much slower. Pins: `crates/rinch-dom/tests/it/paint_and_effects/border_edges_2344_tests.rs` and `gpu_border_edges_2344` (one scene, `tests/support/border_edges_2344.rs`: odd positions, a dashed box whose dashes and gaps are sampled, and an outline, at 1x and 2x), `svg_thin_strokes_2344_tests` (a 1px circle and a 0.1px line at 1x, 0.5px lines at 1.5x, against Chrome 156), and the 1px border pixels of `img_content_box_2311_tests`. The 1px dotted border and the dash phase at corners were fixed after it (#2371, #2372; next paragraph).
 
-**Dashed and dotted borders are laid out as Chrome lays them out (#2371, #2372).** `paint/border_dashes.rs` ports Blink's geometry: `DashEffectFromStrokeStyle`/`SelectBestDashGap` (`styled_stroke_data.cc`), and `DrawLineWithStyle`/`EnforceDotsAtEndpoints`/`DrawCurvedDashedDottedBoxSide` (`box_border_painter.cc`), all in device pixels. A dash is `3w` long with a `2w` gap under 3 device px wide, and `2w` with a `w` gap from 3 px. A straight side is an open line from outer corner to outer corner, with its gap fitted so that whole dashes start and end it (a side too short for two dashes and a gap gets two scaled dashes, and one too short for two dashes is solid). Dotted is square `w` dots up to 3 device px, so a 1px dotted border at 2x is square, and its end dots are drawn whole by Blink's remainder rules (a 1px side of even length doubles its first dot). Over 3 px the dots are round, diameter `w`, with the first and last touching the side's ends. **Corners, sides that differ (`paint_straight_sides`):** the sides paint in Blink's `kStylePriority` order (dashed, dotted and double first, then the 3D styles, then solid), and `blink_cuts` is Blink's `ComputeMiter`. A side is cut on the outer-to-inner diagonal where its neighbour differs in colour or style, unless the neighbour is still to paint and fills its whole band. A solid side beside a dashed or dotted one is mitred there too (`solid_cuts`, filled as a polygon), so an `8px dotted` side keeps the area outside its round dot clear. When a side is dashed or dotted, the sides of each alpha below 1 paint opaque into one layer of that alpha, lowest opacity first (Blink's opacity groups, here one after another where Blink nests them), so a shared corner is not darkened twice (126 as Chrome, not 64). Opaque sides paint last with no layer. **Rounded:** Blink's `BorderWillArcInnerEdge` decides per side. A side whose padding-box corners are both square (a radius no larger than the width) is drawn straight, with its own fitted dashes, under the outer ring clip. A side whose inner edge arcs takes the closed centre line dashed over its perimeter (`n` dashes, `n` gaps), starting at the **left end of the top edge, clockwise** (`centre_line`). Measured: of the eight starts and two directions, only that start (or its mirror image) reproduces Chrome on both a 1px and a 2px rounded border. The path is measured and dashed as Skia measures it (`Measure`): each corner (one cubic, as Skia keeps one conic) is split at its middle until the curve's midpoint is within half a pixel of the chord's, and distances map linearly within a chord. That polyline is shorter than the arc. With true arc length, a 2x `2px dashed; border-radius: 12px` on a 180px box got 76 dashes where Chrome has 75, and drifted a pixel along its edges. A thin pattern is stroked `2.2w` wide under a clip to the ring (`push_clip`). Round dots are filled. A side of a mixed rounded border is clipped to its 45° quad as well. A uniform rounded border with both kinds of side paints them into one layer of its alpha when it is translucent, because they overlap where they meet (`6px dashed rgba(0,0,0,.5); border-radius: 20px 0 0 0`: Chrome's top-right corner is 127, and without the layer it was 64). No dash pattern reaches a painter. Straight sides are filled rects and dots in one non-zero fill per side, or one for a whole uniform border. A dot no cut crosses is kurbo's four-cubic circle, and only a cut dot is flattened: flattening every dot at 0.05 px tripled Vello's path tags on 500 boxes (review of #2391). Before this, dotted was a `[w, w]` dash with round caps, so the caps closed every gap. At 1px tiny-skia drew it as a near-solid line (levels 24 to 28) and Vello as a flat grey one, and every dashed border's phase was fixed at the path's start. Outlines take the same code on their own box. `make_border_stroke` no longer returns dashes. Cost: `dom::full_paint.dashed_borders_500` and `dom::vello_paint.dashed_borders_500` in `rinch-bench`, and `dom::full_paint.dashed_translucent_500` for the opacity layer. Pins: `crates/rinch-dom/tests/it/paint_and_effects/border_dashes_2371_tests.rs` and `gpu_border_dashes_2371` share one scene (`tests/support/border_dashes_2371.rs`, Chrome's rows in `border_dashes_2371_chrome.rs`). It covers widths 1, 2, 3, 5 and 8px, dashed and dotted, odd and even sides, per-side styles and colours, a same-colour mixed-style corner, a translucent dashed/solid border, one whose dashed and solid sides have different alphas (no shared layer then), an `8px dotted` side against solid ones, and rounded borders: radius larger than the width, smaller than it (`8px; 4px`), one corner only, and a long box at 2x. Each box's top-border middle row and left-border middle column must agree with Chrome on every pixel Chrome draws dark (under 64) or light (over 192), and the translucent and dotted-against-solid corners are checked by level. A rounded box may miss 3 per row (antialiasing on the arcs, measured on tiny-skia). Not modelled: Blink's nesting of the opacity groups (where two groups overlap at a corner the blend can differ slightly), a solid side's mitre against a 3D or double neighbour (it keeps its whole-band stroke), and the exact clip polygon Blink uses for a curved side (`ClipBorderSidePolygonCloseToEdges`; this uses the 45° quad). A rounded border with unequal widths still takes the straight path without its outer clip (pre-existing). **Inline elements (#2396):** each fragment of an inline element's box (`paint_inline_backgrounds`, the rects of `inline_background_rects`) draws its border through the same painter as a block (`borders::paint_border_sides`, which `paint_borders` calls with the box's own sides), with `box-decoration-break: slice`: a fragment that does not close the element's left or right edge passes that side at width 0, so the dash layout runs over the fragment's own sides. Before, the fragment's four edges were filled as solid strips whatever the style. The fragment's border is square (the inline background's `border-radius` is not applied to it). Pins: `crates/rinch-dom/tests/it/paint_decorations_2396_tests.rs` and `gpu_paint_decorations_2396` (Chrome's rows of a dashed and a dotted top side, a groove's colours down its top side, and a border wrapped onto two lines whose first fragment has only its left side and second only its right, exact to Chrome 157's pixels since #2607).
+**Dashed and dotted borders are laid out as Chrome lays them out (#2371, #2372).** `paint/border_dashes/` ports Blink's geometry: `DashEffectFromStrokeStyle`/`SelectBestDashGap` (`styled_stroke_data.cc`), and `DrawLineWithStyle`/`EnforceDotsAtEndpoints`/`DrawCurvedDashedDottedBoxSide` (`box_border_painter.cc`), all in device pixels. A dash is `3w` long with a `2w` gap under 3 device px wide, and `2w` with a `w` gap from 3 px. A straight side is an open line from outer corner to outer corner, with its gap fitted so that whole dashes start and end it (a side too short for two dashes and a gap gets two scaled dashes, and one too short for two dashes is solid). Dotted is square `w` dots up to 3 device px, so a 1px dotted border at 2x is square, and its end dots are drawn whole by Blink's remainder rules (a 1px side of even length doubles its first dot). Over 3 px the dots are round, diameter `w`, with the first and last touching the side's ends. **Corners, sides that differ (`paint_straight_sides`):** the sides paint in Blink's `kStylePriority` order (dashed, dotted and double first, then the 3D styles, then solid), and `blink_cuts` is Blink's `ComputeMiter`. A side is cut on the outer-to-inner diagonal where its neighbour differs in colour or style, unless the neighbour is still to paint and fills its whole band. A solid side beside a dashed or dotted one is mitred there too (`solid_cuts`, filled as a polygon), so an `8px dotted` side keeps the area outside its round dot clear. When a side is dashed or dotted, the sides of each alpha below 1 paint opaque into one layer of that alpha, lowest opacity first (Blink's opacity groups, here one after another where Blink nests them), so a shared corner is not darkened twice (126 as Chrome, not 64). Opaque sides paint last with no layer. **Rounded:** Blink's `BorderWillArcInnerEdge` decides per side. A side whose padding-box corners are both square (a radius no larger than the width) is drawn straight, with its own fitted dashes, under the outer ring clip. A side whose inner edge arcs takes the closed centre line dashed over its perimeter (`n` dashes, `n` gaps), starting at the **left end of the top edge, clockwise** (`centre_line`). Measured: of the eight starts and two directions, only that start (or its mirror image) reproduces Chrome on both a 1px and a 2px rounded border. The path is measured and dashed as Skia measures it (`Measure`): each corner (one cubic, as Skia keeps one conic) is split at its middle until the curve's midpoint is within half a pixel of the chord's, and distances map linearly within a chord. That polyline is shorter than the arc. With true arc length, a 2x `2px dashed; border-radius: 12px` on a 180px box got 76 dashes where Chrome has 75, and drifted a pixel along its edges. A thin pattern is stroked `2.2w` wide under a clip to the ring (`push_clip`). Round dots are filled. A side of a mixed rounded border is clipped to its 45° quad as well. A uniform rounded border with both kinds of side paints them into one layer of its alpha when it is translucent, because they overlap where they meet (`6px dashed rgba(0,0,0,.5); border-radius: 20px 0 0 0`: Chrome's top-right corner is 127, and without the layer it was 64). No dash pattern reaches a painter. Straight sides are filled rects and dots in one non-zero fill per side, or one for a whole uniform border. A dot no cut crosses is kurbo's four-cubic circle, and only a cut dot is flattened: flattening every dot at 0.05 px tripled Vello's path tags on 500 boxes (review of #2391). Before this, dotted was a `[w, w]` dash with round caps, so the caps closed every gap. At 1px tiny-skia drew it as a near-solid line (levels 24 to 28) and Vello as a flat grey one, and every dashed border's phase was fixed at the path's start. Outlines take the same code on their own box. `make_border_stroke` no longer returns dashes. Cost: `dom::full_paint.dashed_borders_500` and `dom::vello_paint.dashed_borders_500` in `rinch-bench`, and `dom::full_paint.dashed_translucent_500` for the opacity layer. Pins: `crates/rinch-dom/tests/it/paint_and_effects/border_dashes_2371_tests.rs` and `gpu_border_dashes_2371` share one scene (`tests/support/border_dashes_2371.rs`, Chrome's rows in `border_dashes_2371_chrome.rs`). It covers widths 1, 2, 3, 5 and 8px, dashed and dotted, odd and even sides, per-side styles and colours, a same-colour mixed-style corner, a translucent dashed/solid border, one whose dashed and solid sides have different alphas (no shared layer then), an `8px dotted` side against solid ones, and rounded borders: radius larger than the width, smaller than it (`8px; 4px`), one corner only, and a long box at 2x. Each box's top-border middle row and left-border middle column must agree with Chrome on every pixel Chrome draws dark (under 64) or light (over 192), and the translucent and dotted-against-solid corners are checked by level. A rounded box may miss 3 per row (antialiasing on the arcs, measured on tiny-skia). Not modelled: Blink's nesting of the opacity groups (where two groups overlap at a corner the blend can differ slightly), a solid side's mitre against a 3D or double neighbour (it keeps its whole-band stroke), and the exact clip polygon Blink uses for a curved side (`ClipBorderSidePolygonCloseToEdges`; this uses the 45° quad). A rounded border with unequal widths still takes the straight path without its outer clip (pre-existing). **Inline elements (#2396):** each fragment of an inline element's box (`paint_inline_backgrounds`, the rects of `inline_background_rects`) draws its border through the same painter as a block (`borders::paint_border_sides`, which `paint_borders` calls with the box's own sides), with `box-decoration-break: slice`: a fragment that does not close the element's left or right edge passes that side at width 0, so the dash layout runs over the fragment's own sides. Before, the fragment's four edges were filled as solid strips whatever the style. The fragment's border is square (the inline background's `border-radius` is not applied to it). Pins: `crates/rinch-dom/tests/it/paint_decorations_2396_tests.rs` and `gpu_paint_decorations_2396` (Chrome's rows of a dashed and a dotted top side, a groove's colours down its top side, and a border wrapped onto two lines whose first fragment has only its left side and second only its right, exact to Chrome 157's pixels since #2607).
 
 **An inline element's image layers (#2884).** A gradient or `url()` on a `display: inline` element is recorded as an `InlineBackgroundSpan` (`ifc::has_inline_background` / `has_inline_image`; the span's colour is transparent, the colour under the layers is `background_underlay`), and `paint_inline_backgrounds` draws each fragment of such an element through the block painter (`background::paint_background`, which also takes its `background-clip: text` mask): the fragment is the painting area and the positioning area is the fragments laid side by side on one line in line order, the fragment at its place in that strip (`box-decoration-break: slice`, Chrome's default), so a wrapped `linear-gradient(to right, …)` continues on the next line where the first stopped. The fragments' widths are measured in a first pass over `inline_background_rects`, only when an element in the paint's window has an image layer. Before, only `background-color` was recorded and a gradient alone drew nothing. Whether an element has an image layer is part of `same_inline_background_inputs` (a change rebuilds the lines). Pins: `crates/rinch-dom/tests/it/paint_and_effects/inline_filter_gradient_2869_tests.rs` (Chrome 158 pixels, both clip routes, scale 1 and 2). Not modelled: a right-to-left element's slice order (fragments are laid in line order, left to right), `box-decoration-break: clone`, and the fragment's own height for a gradient that runs vertically (each fragment takes its own height, as Chrome's slice does for one line).
 
-**What an inline element's fragment holds (#2597, #2607).** A fragment's horizontal extent is the union of the element's glyphs on the line, the **atomic inlines it holds** on the line (any depth of inline elements down), and its edge boxes there less their margins. Each line's content is read once per paint (`ifc::LineContent::of`, through `paint::text::backgrounds::FragmentLines`): its edge boxes, its atomic inlines, and its clusters in byte order. Three things were missing before: (1) a line holding no text (only atomic inlines) has parley's text range `usize::MAX..0`, which `lines_of_span`'s binary search never matched, so `<span style="border; background"><img></span>` drew nothing; the range is now the empty one where the text before it ends; (2) an element with no text and no edge boxes (a background, no padding or border) recorded no `InlineBackgroundSpan` at all (`walk_inline_children` now records one when it holds an atomic inline, `IfcText::holds_inline_box_since`); (3) the atomic inlines were not in the extent, so a wrapped element's middle line holding only an inline-block had no fragment. **The collapsible spaces a line ends with are no part of a fragment**: CSS Text 3 §4.1.3 removes them, parley hangs them past the line's visual end (the right of a left-to-right line, the left of a right-to-left one or of a left-to-right word set in one), and Chrome 157 ends the fragment at the glyph before them, moving an end edge box that follows them back against that glyph (`MMMM </span>` at a wrap: the right border abuts the M). Not removed: an NBSP, and a preserved space (`pre-wrap`, `break-spaces`); an IFC that preserves spaces anywhere (`InlineLayout::preserves_spaces`, contenteditable roots included) takes nothing out (`ifc::collapsible_space_at`), as Chrome keeps `pre-wrap`'s hanging space in the fragment. Spaces are at the line's end only where they stand visually past all its other content, atomic inlines included: an atomic inline has no byte, so the spaces that end a line in byte order can sit on both sides of one (`<i></i> </span>` at a wrap removes the space after the box, not the one before it), and a space with an inline-block after it on its line is not removed. An element holding nothing but the space its line ends with is its padding and border alone (Chrome: 4px for a 2px border). The same rule takes them out of `getClientRects` (`out_of_flow::measure_span_fragments`' first and last fragment, so `bounding_rect`) and out of hit testing (`text_query::glyph_cluster_in_inline` finds no text over them, so a press there is the block's, as `elementFromPoint` answers). **Each fragment's edges are on whole device pixels** (rounded, as Blink pixel-snaps a fragment's rect; the IFC root's content origin is on the device grid), and a **solid side beside an absent one ends at the box's edge**: the per-side painter (`paint_border_side`) stroked a solid side with kurbo's default round cap, which reached half the width past each end, so an open end's top and bottom sides were a pixel too long; it is `Cap::Butt` now, as the 3D styles' sides already were (a block with only a `border-top` drew the same overhang), and its two ends are on whole device pixels (`snap_side_ends`, under a transform with no rotation or skew), as Chrome snaps box edges: the round caps had hidden that two boxes meeting at a fractional device pixel (a collapsed table's cells, `flex: 1` siblings in 100.4px, at 1.5x) each covered part of the pixel they share, which left a lighter seam (lum 165 in a 136 line; 64 in a black one) once the caps were butt (review of #2623). Pins: `crates/rinch-dom/tests/it/bidi_caret_and_selection/inline_fragments_2597_tests.rs` and `gpu_inline_fragments_2597`, one scene (`tests/support/inline_fragments_2597.rs`) in Inter: an element holding only an inline-block (border and padding, background only, right-to-left with uneven padding), three inline-blocks wrapped onto three lines, text wrapped onto two and three lines and onto three right-to-left, an element ending in its line's space, a `pre-wrap` and an NBSP line; every fragment's ink box and sides against Chrome 157 at 1x and (horizontally) 2x, each element's `bounding_rect` against its `getBoundingClientRect`, and `elementFromPoint` over the removed spaces. Not matched: at 2x Chrome takes the font's ascent and descent rounded at the device size (a fragment is 47 device px tall, rinch's 48); at 1.5x a fractional border width (3px is 4 device px in Chrome, 4.5 here) and Chrome's text advances at the zoomed size differ by a pixel; a fragment's height is the line's content area, which takes in an atomic inline taller than the font where Chrome keeps the element's own font's; (fixed since: a wrapped right-to-left element's `bounding_rect` took its border on the wrong side, #2616; an inline element's padding and border were not hit, #2618, see `clipping-stacking-hit-testing.md`). A `double` side is one thin stroke on a block and an inline alike (#1079).
+**What an inline element's fragment holds (#2597, #2607).** A fragment's horizontal extent is the union of the element's glyphs on the line, the **atomic inlines it holds** on the line (any depth of inline elements down), and its edge boxes there less their margins. Each line's content is read once per paint (`ifc::LineContent::of`, through `paint::text::backgrounds::FragmentLines`): its edge boxes, its atomic inlines, and its clusters in byte order. Three things were missing before: (1) a line holding no text (only atomic inlines) has parley's text range `usize::MAX..0`, which `lines_of_span`'s binary search never matched, so `<span style="border; background"><img></span>` drew nothing; the range is now the empty one where the text before it ends; (2) an element with no text and no edge boxes (a background, no padding or border) recorded no `InlineBackgroundSpan` at all (`walk_inline_children` now records one when it holds an atomic inline, `IfcText::holds_inline_box_since`); (3) the atomic inlines were not in the extent, so a wrapped element's middle line holding only an inline-block had no fragment. **The collapsible spaces a line ends with are no part of a fragment**: CSS Text 3 §4.1.3 removes them, parley hangs them past the line's visual end (the right of a left-to-right line, the left of a right-to-left one or of a left-to-right word set in one), and Chrome 157 ends the fragment at the glyph before them, moving an end edge box that follows them back against that glyph (`MMMM </span>` at a wrap: the right border abuts the M). Not removed: an NBSP, and a preserved space (`pre-wrap`, `break-spaces`); an IFC that preserves spaces anywhere (`InlineLayout::preserves_spaces`, contenteditable roots included) takes nothing out (`ifc::collapsible_space_at`), as Chrome keeps `pre-wrap`'s hanging space in the fragment. Spaces are at the line's end only where they stand visually past all its other content, atomic inlines included: an atomic inline has no byte, so the spaces that end a line in byte order can sit on both sides of one (`<i></i> </span>` at a wrap removes the space after the box, not the one before it), and a space with an inline-block after it on its line is not removed. An element holding nothing but the space its line ends with is its padding and border alone (Chrome: 4px for a 2px border). The same rule takes them out of `getClientRects` (`out_of_flow::measure_span_fragments`' first and last fragment, so `bounding_rect`) and out of hit testing (`text_query::glyph_cluster_in_inline` finds no text over them, so a press there is the block's, as `elementFromPoint` answers). **Each fragment's edges are on whole device pixels** (rounded, as Blink pixel-snaps a fragment's rect; the IFC root's content origin is on the device grid), and a **solid side beside an absent one ends at the box's edge**: the per-side painter (`paint_border_side`) stroked a solid side with kurbo's default round cap, which reached half the width past each end, so an open end's top and bottom sides were a pixel too long; it is `Cap::Butt` now, as the 3D styles' sides already were (a block with only a `border-top` drew the same overhang), and its two ends are on whole device pixels (`snap_side_ends`, under a transform with no rotation or skew), as Chrome snaps box edges: the round caps had hidden that two boxes meeting at a fractional device pixel (a collapsed table's cells, `flex: 1` siblings in 100.4px, at 1.5x) each covered part of the pixel they share, which left a lighter seam (lum 165 in a 136 line; 64 in a black one) once the caps were butt (review of #2623). Pins: `crates/rinch-dom/tests/it/bidi_caret_and_selection/inline_fragments_2597_tests.rs` and `gpu_inline_fragments_2597`, one scene (`tests/support/inline_fragments_2597.rs`) in Inter: an element holding only an inline-block (border and padding, background only, right-to-left with uneven padding), three inline-blocks wrapped onto three lines, text wrapped onto two and three lines and onto three right-to-left, an element ending in its line's space, a `pre-wrap` and an NBSP line; every fragment's ink box and sides against Chrome 157 at 1x and (horizontally) 2x, each element's `bounding_rect` against its `getBoundingClientRect`, and `elementFromPoint` over the removed spaces. Not matched: at 2x Chrome takes the font's ascent and descent rounded at the device size (a fragment is 47 device px tall, rinch's 48); at 1.5x a fractional border width (3px is 4 device px in Chrome, 4.5 here) and Chrome's text advances at the zoomed size differ by a pixel; (fixed since: a fragment's height was the line's content area, which took in an atomic inline taller than the font where Chrome keeps the element's own font's, #3790, below; a wrapped right-to-left element's `bounding_rect` took its border on the wrong side, #2616; an inline element's padding and border were not hit, #2618, see `clipping-stacking-hit-testing.md`). A `double` side is one thin stroke on a block and an inline alike (#1079).
+
+**An inline element's fragment is its primary font's content area (#3790).** Vertically a fragment (its background, its border box, what a point over its padding finds) is the ascent and descent of the element's **primary** font, each rounded (`ComputedStyle::content_area_px`), around its baseline: the line's, or, for an element `vertical-align` moved, its text's where parley put it (`ifc::span_baseline`; `paint::text::backgrounds::span_fragment_rects`). It used to be the line's extent (`ifc::line_ascent`/`line_descent`), and for a moved element its first glyph run's font (`ifc::span_content_box`). Chrome 159 at 20px Inter, its text 19 + 5: a span in `"Rinch Axis Test", Inter` holding a `y` (the face has none, so the glyph is Inter's) is 3..23 from the line top, the axis face's 16 + 4, raised by 10px too; a 12px span is 7..22; a span holding a 40px inline-block is 21..45 in its 45px line; an Inter span in an axis-face line 0..24. It is the box `getClientRects` already answered (`out_of_flow::measure_span_fragments`). An element whose style has no font's metrics read keeps the old answer. **A selection** over a line is cut into pieces where the content area of its text changes (#3826): each piece covers the line box and, where its text stands out of that box (a `line-height` smaller than the font), the content area of the primary font of the element that text is in, around that text's own baseline (one a `vertical-align` moved included). `ifc::line_text_extents` lists a line's text, a glyph run each, with its content area (`IfcTextRange::content_area`, read when the lines are built); `text_query::selection::line_pieces` cuts the range at each change and joins neighbours of one height. What lies between two pieces of text (an inline element's padding, an atomic inline) goes with the piece before it, where Chrome leaves a gap (#3839); a stretch holding no text is the line box. A line box's top is its own block-start and its bottom the next line's top when lines overlap under positive leading (`ifc::line_top_over`). Chrome 159 at `font: 20px/10px`, rows from the line top: Inter then Space Grotesk `-7..17`, `-8..18`; a `y` in `"Rinch Axis Test", Inter` between Inter text `-7..17`, `-4..16`, `-7..17`; a 12px span `0..15` between; a `vertical-align: 10px` span `-7..20` with the rest `0..27`. A layout with no IFC takes its node's primary font (#3829): a text leaf laid out on its own (`text_query::selection_rects_for_leaf`, its parent's style, from `query_selection_rects` and the paint of a leaf's selection) and a text control's value (`paint::field_value`, which scales the content area around the device baseline, and grows the textarea's clip and an input's overflow test for it, as for its caret). A 20px/10px `<textarea>` in `"Rinch Axis Test", Inter` holding `xyy` selects `0..15`, cut at its top, where it selected the line box, `0..10`. **An element that holds no text on a line** (only an atomic inline) and that `vertical-align` moved has its fragment around the baseline it was moved to (#3829): the inline-block's own baseline on the line, where every element between it and the moved one is at `baseline` (`node::inline_shift::element_baseline_by_boxes`), else the line's moved by the shift. That needs the element's vertical-align span, which `ifc::inline_spans::push_inline_spans` now records for an element without text too (an empty byte range, which `span_shift` reads as no shift). Chrome 159, `a` then a span holding a 10x10 inline-block at 20px Inter: `vertical-align: 10px` gives `0..24` (it was `10..34`), `sub` `5..29`, `middle` `2..26`. Pins: `crates/rinch-dom/tests/it/text_and_fonts/span_primary_font_3790_tests.rs`, `selection_pieces_3826_tests.rs`, `primary_font_paths_3829_tests.rs`.
 
 **Rounded clip corners differ between the painters (#2321, open).** Measured against Chrome 156 (headless, software raster) with a black box in one to three nested `overflow: hidden; border-radius: 5px` boxes: all three **multiply** nested clip coverages (Chrome 73 → 21 → 6, tiny-skia 80 → 25 → 8, Vello 65 → 16 → 4 at one corner pixel at 1x), so compounding is right and a difference in one clip's coverage grows with depth. One clip's coverage is where they part: tiny-skia (supersampled, the curve from kurbo at 0.1 px) is near the true area at every scale; Vello flattens every curve at a fixed 0.25 device px (`let tol = 0.25` in the fork's `flatten.wgsl`), so its polygon lies inside the arc and a corner pixel is up to 52 levels short of the area at 1x; Chrome is within about 16 levels of the area at 1x and, at 2x, matches Vello to within 15 levels (its own flattening). At a fractional scale Chrome also snaps the clip box and the box it clips to whole device pixels; rinch drew both at their fractional edges (an edge column 143 against Chrome's 255 at 1.25x on both painters) until #2368, below.
 
 **Box edges on device pixels (#2368).** At a fractional scale factor a box's edges fall between device pixels (a box at `left: 13px` is at 16.25 at 125%), and Chrome draws it from whole ones (`ToPixelSnappedRect`): measured in Chrome 158 at 1.25x and 1.5x, a background, a 1px and a 3px border, an `overflow: hidden` clip (square, rounded, inside a border, nested in another) all have hard edges where rinch drew a one-pixel blend. `paint/pixel_snap.rs` holds the one rule, `snap_edge`: each edge to the nearest device pixel, a tie (19.5 at 150%) up, as `LayoutUnit::Round` (so `-1.5` goes to `-1`), with a millionth of a pixel of slack. It is arithmetic, not `f64::floor`/`round`: on the x86-64 baseline (no SSE4.1) those are libm calls, which were over half of the 9.5% the first version added to `row_shift_damage`; adding and subtracting `1.5 * 2^52` rounds without one, branch-free, so `snapped_rect`/`reach_of` compile to vector code (exact below 2^51 device px, where an `f64` still holds a half pixel; past it within two ulps; an infinity or a NaN comes back as it is). Three things about *where* it applies, each measured: **each edge rounds on its own** (a box is `round(x)..round(x + w)`, so boxes that touch still touch); **from the box's accumulated position**, not its parent's snapped one (a box 1px inside a box at 13px is at 17.5 and starts at 18, not 16 + 1.25 → 17), so `paint_node_unmasked` snaps `device_box` for what the box draws itself (background, borders, box shadows, outline, table-cell fills, backdrop, replaced content: `<img>`, `<svg>`, viewports, surfaces, host textures) and hands its children, its text and its transform origin the unsnapped `x`/`y`; and **in the box's own space, before its transform**, which is never snapped (under `translateX(0.4px)` at 125% the box is snapped to 16 and moved to 16.5, and blends there as in Chrome). `clip_shape` and the damage walk's clip chain cut with the same edges (`clip::padding_edges`: the padding box inset from the border box, each edge snapped). Border widths need nothing: Stylo already rounds a computed border width down to whole device pixels (3px is 3 device px at 125%, as in Chrome), so a padding box inset from a snapped border box is on the grid. The inline-fragment backgrounds (#2607) round by `snap_edge` too. **What must hold the snapped box** — it is up to half a device pixel past the layout box — reads `pixel_snap::box_reach` (the box and its snapped self): the paint cull's `ink_rect`, the damage rects of `compute_damage` and `painted_rect_with`, and the layer-bounds walk (`Walk::node`'s own rect, in the box's own space before its transform, so a transform that scales the box scales its half pixel too). **The recorded subtree reach (#2222) is measured unsnapped**, because it is read back at a scale and a position its measurement does not know: `measure_subtree_reach` walks every box and clip as laid out (`clip::unsnapped_clip_shape`) and records with the rect a per-axis **snap gain** (`SubtreeReach::Within { rect, snap_gain }`): `[0, 0]` when no transform inside moves a box, else the largest factor any transformed box's transforms carry a pixel of its own space by (`pixel_snap::snap_gain_through`, `|a| + |c|` and `|b| + |d|` of the linear part, folded up through each recorded child reach). `layer_bounds::placed_subtree_reach` places it for the damage: the rect scaled, snapped out (`reach_of`: the untransformed boxes are snapped on its grid, and rounding is monotonic), and grown by half a device pixel times the gain. Before PR #2995's review the reach was snapped at scale 1 and grown by half a pixel after the descendants' transforms, so a child under `scale(12)` moved with its parent at 1.25x left 338 stale pixels (`moved_static_subtree_damage_2222_tests.rs`, `a_scaled_up_childs_snapped_edges_…`). In device space a damage rect is rounded out to whole pixels, which already holds a snapped edge, so nothing changes there without a transform; Vello clips a group layer to its bounds, anti-aliased, so an `opacity` group from unsnapped bounds would cut the snapped background back to a blend. Not snapped: text (glyph placement has its own rules, #1543, #2251), scrollbars (drawn from the unsnapped box), hit testing (CSS px, unsnapped, as in Chrome). Pins: `rinch-dom/tests/it/scroll_and_transforms/fractional_scale_box_snap_2368_tests.rs` (software) and `rinch/tests/it/gpu_box_snap_2368.rs` (lavapipe), one scene (`rinch-dom/tests/support/box_snap_2368.rs`) against Chrome 158's pixels at both scales; `pixel_snap`'s unit tests for the rule.
 
-**Images, shadow masks and nearest tiles on whole device pixels (#2254).** What #2251 fixed for glyphs held for everything else the software painter places with `draw_pixmap` and nearest sampling: at an image edge of exactly `k + 0.5` the fill starts at pixel `k + 1`, whose centre is the boundary between texels 0 and 1 and takes texel 1, so an `<img>` (or a blurred `text-shadow` mask drawn through a non-translation transform, `text_shadow::draw_masked`) lost its first row and column and drew its last twice; under `scale(2)` the first texel was drawn once and the last three times. `skia_painter::snap_image_placement` now rounds each edge of the image's device rect to a whole pixel, half up, and stretches the image to that rect whenever the transform is axis-aligned (any scale, flips included; a rotated or skewed one is drawn as it is, and a rect that would round to nothing keeps its transform). `draw_image` and `draw_alpha_mask` take it, so a half-pixel opaque image is the row copy again (`copy_opaque_image`) and a half-pixel mask the whole-pixel mask fill; `glyph_placement` is the same function, so a glyph mask drawn off the atlas's grid under an uneven scale keeps every texel's share too. A nearest repeating tile (`fill_repeating` with `RepeatTile::smooth` false: `image-rendering: pixelated`/`crisp-edges`, or a whole-pixel tile on the grid) has its phase rounded the same way (`snap_pattern_phase`). Chrome rounds a replaced element's layout position to device pixels: Chrome 156 draws a 4x4 `<img>` at `left: 100.5px; top: 70.5px` at (101, 71), at (100.3, 100.7) at (100, 101), and at `left: -0.5px` from 0, each texel once. It does not snap a CSS transform's own translation: under `translate(0.5px, 0.5px)` Chrome blends the edge pixels, where this painter (nearest, with no blend to give) rounds the edges as for any other axis-aligned placement — a known difference, left as it is. The GPU painter is unchanged (Vello's own sampling at the fractional rect). Not snapped: the element's own background and border, which both painters still draw at their fractional edges, anti-aliased, where Chrome snaps the box. Pins: `half_pixel_image_blit_2254_tests` (half up below zero too, each edge rounded where it falls rather than the width rounded; each texel's pixel count driven through `draw_image`/`draw_alpha_mask` at half pixels and under `scale(2)`; Chrome's pixels for half and other fractional `<img>`s; the issue's logo centred in a cell; rotated and unevenly scaled text keeping its transform, which #2251's translation-only guard had no fixture for).
+**Images, shadow masks and nearest tiles on whole device pixels (#2254).** What #2251 fixed for glyphs held for everything else the software painter places with `draw_pixmap` and nearest sampling: at an image edge of exactly `k + 0.5` the fill starts at pixel `k + 1`, whose centre is the boundary between texels 0 and 1 and takes texel 1, so an `<img>` (or a blurred `text-shadow` mask drawn through a non-translation transform, `text_shadow::masked::draw_masked`) lost its first row and column and drew its last twice; under `scale(2)` the first texel was drawn once and the last three times. `skia_painter::snap_image_placement` now rounds each edge of the image's device rect to a whole pixel, half up, and stretches the image to that rect whenever the transform is axis-aligned (any scale, flips included; a rotated or skewed one is drawn as it is, and a rect that would round to nothing keeps its transform). `draw_image` and `draw_alpha_mask` take it, so a half-pixel opaque image is the row copy again (`copy_opaque_image`) and a half-pixel mask the whole-pixel mask fill; `glyph_placement` is the same function, so a glyph mask drawn off the atlas's grid under an uneven scale keeps every texel's share too. A nearest repeating tile (`fill_repeating` with `RepeatTile::smooth` false: `image-rendering: pixelated`/`crisp-edges`, or a whole-pixel tile on the grid) has its phase rounded the same way (`snap_pattern_phase`). Chrome rounds a replaced element's layout position to device pixels: Chrome 156 draws a 4x4 `<img>` at `left: 100.5px; top: 70.5px` at (101, 71), at (100.3, 100.7) at (100, 101), and at `left: -0.5px` from 0, each texel once. It does not snap a CSS transform's own translation: under `translate(0.5px, 0.5px)` Chrome blends the edge pixels, where this painter (nearest, with no blend to give) rounds the edges as for any other axis-aligned placement — a known difference, left as it is. The GPU painter is unchanged (Vello's own sampling at the fractional rect). Not snapped: the element's own background and border, which both painters still draw at their fractional edges, anti-aliased, where Chrome snaps the box. Pins: `half_pixel_image_blit_2254_tests` (half up below zero too, each edge rounded where it falls rather than the width rounded; each texel's pixel count driven through `draw_image`/`draw_alpha_mask` at half pixels and under `scale(2)`; Chrome's pixels for half and other fractional `<img>`s; the issue's logo centred in a cell; rotated and unevenly scaled text keeping its transform, which #2251's translation-only guard had no fixture for).
+
+**The viewport's overflow is `<html>`'s, on the page scroller** (#3501, CSS
+Overflow 3 §3.3). rinch has no viewport box: `<body>` stands for it as the page
+scroller, and the UA sheet's `body { overflow-y: auto }` for the viewport's
+default. When `<html>` is rendered and its `overflow` is not `visible` on both
+axes, `<body>` takes `<html>`'s values (`visible` read as `auto`, `clip` as
+`hidden`, as on any viewport), and `<html>` stores `visible` as its own used
+value, so no ancestor walk (the wheel's chain, scroll into view, the scroll
+offset sums) meets it as a scroller or a clip; the computed values are kept in
+`ScrollState::root_overflow`. A body that is a scroll container of its own in
+Chrome keeps its own: one the **author** gives a non-`visible` overflow (the UA
+sheet's value is not the author's) keeps its horizontal overflow, being as
+wide as the viewport, and its vertical one only under an author `height` or
+`max-height`, since otherwise it grows to its content and cuts nothing. So
+`html { overflow: hidden }` stops the page scrolling whatever the body says
+(`body { overflow-x: hidden }` or `overflow-y: auto` included), and `html {
+overflow: hidden } body { overflow: auto; height: 100% }` scrolls the body, as
+in Chrome. `html { overflow: auto } body { overflow: hidden }` scrolls the
+page, as in Chrome, whose body grows to its content and so clips nothing. A restyle of
+`<html>` that moves these values syncs `<body>` again after the pass
+(`style_resolution/taffy_sync/root_element.rs`). With `<html>` `visible`,
+`<body>`'s own overflow applies, as before. It used to be that `<html>`'s stored
+`overflow-y: auto` (since #3498) made the wheel scroll `<html>`, whose offset
+nothing paints. Pins: `rinch-dom/tests/it/style_and_selectors/root_element_viewport_3500_3501_tests.rs`,
+`rinch/tests/it/html_root_viewport_3500_3501.rs`.
 
 **Scrollbars.** A scroll container paints an overlay thumb on each axis that is scrollable (`overflow-{x,y}: scroll | auto`) *and* overflowing — 6px thick, 2px margin, 20px minimum thumb (but never longer than its track: a track shorter than 20px is filled by a thumb that cannot travel, #1141), fully rounded, and a neutral 40% that follows the container's palette (see **Styling the bar** below). Both bars are hit-tested over a wider 16px strip along their edge and can be dragged (issue #178). A press on the **thumb** grabs it where it is and only the motion after it scrolls; a press on the empty **track** jumps, mapping its position along the track linearly onto the scroll range (#443 — it used to jump on the thumb too, so grabbing a thumb moved it before the drag began). `ScrollbarTrack::thumb_contains` is the one "is this on the thumb" question, asked by the press and by the resize-zone rule below. Where both are present the bottom-right **corner belongs to neither**: a 16px square (`scrollbar::HIT_THICKNESS`, the hit strip's width) that each painted track gives up at its far end and each hit strip stops at (`Scrollbars::hit_strip`), so nothing paints there, clicking it falls through to the container, and every thumb pixel is grabbable, a short track's included (#1141: the minimum thumb used to be drawn past a track shorter than 20px — into the corner on a box under about 38px with both bars up). Paint used to give up only the other bar's 8px drawn footprint, which left the last ~6px of a thumb at full scroll painted in the square no strip claims (#444). A press that computes no new offset — a grab, or a track press whose jump clamps to where it already is — writes, dirties and fires nothing. **The bars are drawn above the scroller's own positioned descendants** (#1717): a scroller that is no stacking context has its `relative`/`z-index`/contained-absolute rows hoisted to the enclosing stacking context's sequence, so `stacking_paint_order` records it in `PaintOrder::bars` (`DeferredBars`: after the last entry at `z >= 0` whose clip chain runs through the scroller) and `paint_children_with_stacking` draws its bars there, under the scroller's own clip chain, while its `paint_node` skips them (`bars_deferred`). Chrome 155's order, measured with overlay scrollbars: a later positioned sibling, a box above every row's `z-index`, and an absolute that escapes the scroller still cover the bar. **A press takes the bar only where the bar is the topmost thing painted** (#1727), as in Chrome. `find_scrollbar_hit`, asked before any click, is the hit test's own walk (`hit_test_node` under a `Probe`, here `BarSearch`) that also tries each scroller's bars where paint draws them: a scroller's own bars before its children (paint draws them after everything the scroller draws itself, a stacking context's whole sequence included), and a deferred scroller's bars in the enclosing sequence right after its `DeferredBars::after` entry, under its clip chain and the root's clip. That walk reads the sequence with `PaintOrder::bars` (`stacking_paint_order`), cached in the hit cache apart from the plain hit test's copy (`HitCache::order`'s `bars` flag). So a modal backdrop, a popover, a fixed header or a later positioned sibling over a bar takes the press, while a positioned or `z-index` child under it (an `Editor`, whose sheet makes it `relative; z-index: 0`) does not, nor does a positioned box earlier in the sequence than the scroller's last contained entry, which the deferred bar is drawn over. Being the hit test's walk, the search agrees with `hit_test` on what reaches the point (#2684): a scroller past an ancestor's box that does not clip, such as one wider than its parent or under a `display: contents` wrapper (a 0x0 box), is grabbed (#2678, #1441); a clip applies only on the containing-block chain, so an absolute scroller escaping a static `overflow: hidden` box, or a fixed one inside an `overflow: hidden; z-index` panel, is grabbed too; a masked ancestor's box, `visibility: hidden` and `pointer-events: none` (on the scroller; a `pointer-events: none` overlay lets the press through) offer no bar. It costs what a hit test at the point costs, and counts its nodes in `scroll_probe_nodes_visited`. The wheel's geometric fallback (`find_scroll_container_at_point` and its horizontal twin) is the same walk with `ScrollerSearch`: the topmost scroller painted under the point that overflows on the axis, passing over boxes painted above it. Desktop only — on the web the browser draws its own.
 
@@ -646,10 +758,18 @@ it as of any child, walking its DOM ancestors up to the host: under a
 content, so the box counts when the scroller **is** the block holding the
 span's line (#1049), at the span's fragment (#631); with another block between
 the scroller and the line it is measured through `overflow_absolutes` (#770, below).
-`DomScroll::scroll_height` /
-`scroll_width` — what the wheel and `scroll_into_view` clamp to — **are**
+The range the wheel and `scroll_into_view` clamp to is
 `content_extents` for a scroll container (`scrollbar::scroll_extents`; a box
-that does not scroll joins its descendants' overflow to it, below), and so is layout's own clamp of a scrolled container
+that does not scroll joins its descendants' overflow to it, below), less
+`visible_extents`; `DomScroll::scroll_height` / `scroll_width` answer it in the
+browser's padding-box frame (`max(extent, visible) + padding`, #3212), so
+`scroll_* - client_*` is that same range. That holds for a scroll container
+only: css-overflow-3 §2.2 extends a scroll container's *in-flow* content by
+its end padding and nothing else, so a box that is no scroll container
+measures its drawn boxes (absolute, offset, transformed, deep) as they are
+(`PaddingAdded::StartOnly`) and gains only its inline-start and top padding;
+an `overflow: hidden` box takes the end padding off its deep boxes as the
+bars' measure does (Chrome 156 rows in `client_box_3212_tests.rs`). So is layout's own clamp of a scrolled container
 (`clamp_scroll_offsets`, which runs after `copy_cached_text_layouts`, since the
 range reads this pass's `text_layout`s); each used to be a copy of the walk over `children`
 alone, and the clamp copy took back on every layout pass the range the others
@@ -767,7 +887,7 @@ out N rows that each held a scroller cost O(N² · depth) (329 ms for 2000
 rows). The element walk also reaches an out-of-flow box hoisted past the
 subtree's root to a host above it, which the box tree under the root does
 not hold: its walk and records go too. A freed node drops its own (`forget_freed`, from
-`NodeTree::remove_subtree` and the anonymous-box frees in `ifc.rs`); and a
+`NodeTree::remove_subtree` and the anonymous-box frees in `ifc/`); and a
 walk dropped to be taken again drops the records it made. The parent of
 the subtree's top box is noted, at the next check, as one that lost a child,
 and so is a scroll container in the subtree whose walk is kept — only a box
@@ -839,7 +959,7 @@ its walk and measure counts; one child resized among 51).
 
 **A box that does not scroll (#2223).** It has no range for a bar or the
 wheel to agree with, so `DomScroll::scroll_width` / `scroll_height` on it
-answer `scrollbar::scroll_extents`: `content_extents` joined with every
+answer `scrollbar::scroll_extents` (plus its start padding, #3212): its own measure with drawn boxes counted as they are, joined with every
 descendant that overflows its own parent, as Chrome 158 counts them — each
 box's border box (no margins), at its offsets down the chain, transformed
 where it is drawn (and not entered), its own lines (a `nowrap` line wider
@@ -877,7 +997,7 @@ descendant, #1717). The two strips share one rounded edge, so they stay two
 rects instead of merging into the container's box. `consume_paint_dirty`
 records the same set, and after a whole-document restyle (which pushes
 nothing) re-reads every scroll container, so a container with no record
-painted no bar. Pins: `crates/rinch/src/app/scrollbar_range_damage_tests.rs`.
+painted no bar. Pins: `crates/rinch/src/app/tests/scrollbar_range_damage_tests.rs`.
 
 Limits, all pre-existing. **#769 is fixed**:
 the wheel's finders — `find_scroll_container` / `find_horizontal_scroll_container` (test-only since #2084's review; the wheel now walks with `wheel_scroll_target` over `scrollbar::can_scroll_toward`, itself on `overflows`),
@@ -890,7 +1010,8 @@ which is why it was rarely seen — not because components avoided it: the
 `Drawer` body, `FloatingPanel` body, `Select` dropdown, the menu-bar dropdowns
 and `Code` are all padded or bordered scroll regions, and had the bug.
 `paint::scrollbar::visible_extents` is now the one content-box computation:
-`scrollbars`, `DomScroll::client_height`/`client_width`, layout's
+`scrollbars`, `DomScroll::client_height`/`client_width` (which add the
+padding to it: they answer the padding box, as a browser's do, #3212), layout's
 `clamp_scroll_offsets` and the four wheel-routing walks all call it, the walks
 through `paint::scrollbar::overflows` — the same move #400 made for
 `content_extents`. `overflows` is the scrollable-and-overflowing half of
@@ -971,7 +1092,7 @@ element's; they differ only when `<body>` sets its own `direction`. Not
 clamped on layout, as on ltr: layout's clamp is vertical-only. Pins:
 `rinch-dom/tests/it/scroll_and_transforms/rtl_scroll_container_tests.rs` (Chrome 157: block, flex,
 grid, padding, margins, absolute and relative boxes, an IFC's lines, an rtl
-page), `rinch/src/app/rtl_scroll_2546_tests.rs` (wheel, bar, reveal,
+page), `rinch/src/app/tests/rtl_scroll_2546_tests.rs` (wheel, bar, reveal,
 `onscroll`).
 
 **Cost.** Only the in-flow boxes' margin boxes are read unrounded (the walk
@@ -997,8 +1118,8 @@ or which is measured with the rounded walk's other contributions) and an
 inline one placed by its line are still read at their rounded rects, against
 the unrounded client box, so their sub-pixel overflow can still decide a
 pixel the wrong way. And only the *difference* is Chrome's:
-`scrollHeight`/`clientHeight` (`content_extents`/`visible_extents`) are the
-content-box measures, each of which can be a pixel off Chrome's rounded value
+`content_extents`/`visible_extents` (from which `scrollHeight`/`clientHeight`
+are made, adding the padding) can each be a pixel off Chrome's rounded value
 while the range between them is right.
 
 **A sub-pixel change that moves the range damages the bar.** The range is
@@ -1042,19 +1163,124 @@ the border box, as before #776, under-counts only where a margin grows an
 a margin that collapses through a child's end (a `height: auto` child whose
 last child has `margin-bottom: 80px`: Chrome 30px of travel, rinch 0).
 
-**Styling the bar (#416).** Two inherited custom properties:
+**Styling the bar (#416, #3512).** The real `scrollbar-color` (inherited) and
+`scrollbar-width` (not inherited), and two inherited custom properties,
 `--rinch-scrollbar-color: <thumb> [<track>]` and `--rinch-scrollbar-width: auto
-| thin | none`. One declaration on `:root` restyles every scroll region.
+| thin | none`: a real value that is not `auto` wins, and the custom property
+decides where it is `auto` (`computed_style/from_stylo/scrollbar.rs`). One
+custom declaration on `:root` restyles every scroll region.
 `thin` is a 4px thumb; **`none` removes the bar from paint *and* from hit
 testing**, so an app drawing its own can switch rinch's off rather than cover
 it up. A track is painted only when a second colour is given.
 
-They are `--rinch-` custom properties rather than the real `scrollbar-color` /
-`scrollbar-width` because both real properties are **gecko-only in Stylo** — a
-codegen-time filter, not a `#[cfg]`, so the servo build rinch uses emits no
-parser entry and drops the declaration (grep this repo's generated
-`properties.rs` for `scrollbar_color`: nothing). Custom properties cascade and
-inherit normally in that build, which is what makes the root declaration work.
+The custom properties came first: until stylo 0.21 both real properties were
+**gecko-only in Stylo**, a codegen-time filter that made the servo build drop
+the declaration. Stylo 0.21 parses them behind `layout.unimplemented` (which
+rinch turns on), and #3512 started reading them.
+
+**The page's bar takes `<html>`'s real values** (css-scrollbars-1 §2, §3), and
+the page scroller's programmatic scrolls take `<html>`'s `scroll-behavior`
+(CSSOM View §12.1); `<body>`'s own real values of the three reach neither, as in
+Chrome. `<html>`'s are kept in `ScrollState::root_scroll_style` and stored into
+`<body>`'s style (`RinchDocument::apply_viewport_style`), unless `<body>` keeps
+its own vertical overflow (a scroll container of its own, above), whose bar and
+scrolls are then its own. One style per box: a `<body>` that keeps only its
+horizontal overflow draws both bars with `<html>`'s values. `<body>`'s
+`--rinch-scrollbar-*` still apply where `<html>`'s real value is `auto` (it
+inherits them from `<html>` unless it declares its own). A restyle of `<html>`
+that moves these values syncs `<body>` again after the pass, with no layout.
+`scroll-padding` belongs to the viewport too (css-scroll-snap-1 §5.1): `<body>`
+stores `<html>`'s (`RootScrollStyle::scroll_padding`) on the same terms, and a
+scroll into view reads it (`rinch/src/app/scroll_into_view.rs`).
+`scroll-snap-type`, `scroll-padding`, `scroll-margin` and `scrollbar-gutter`
+were gecko-only in Stylo 0.22 and dropped at parse; rinch's Stylo fork parses
+them (`dependencies.md`, "Stylo Fork"). The snap properties drive scroll
+snapping ("Scroll snapping", below), and rinch's bars are overlays, so
+`scrollbar-gutter` reserves nothing, as for overlay bars in a browser. Pins:
+`rinch-dom/tests/it/style_and_selectors/root_element_scroll_style_3512_tests.rs`,
+`scroll_snap_properties_tests.rs` beside it, and
+`rinch/src/app/tests/scroll_padding_tests.rs`.
+
+
+### Scroll snapping
+
+css-scroll-snap-1 on the desktop (#3630); the design, with every Chrome number
+the tests pin, is `docs/design/scroll-snap.md`. The web backend gets it from
+the browser.
+
+- **Registry.** `assign_shared_style` lists each scroll container whose
+  `scroll-snap-type` is not `none` in `ScrollState::snap` (one field test per
+  assignment; nothing is listed in a document without snapping, and every entry
+  point returns at once on an empty list). A change to a snap property
+  (`snap_style_eq`: type, align, stop, margin, padding) sets
+  `ScrollState::snap_owed`, so the layout pass re-snaps even when the layout
+  epoch did not move.
+- **Choice** (`rinch_dom::scroll_snap`). `geometry.rs` measures a container's
+  areas (border box plus `scroll-margin`, aligned in the snapport, which is the
+  scrollport less `scroll-padding`; rtl swaps start and end on x) on each call,
+  uncached. `choose.rs` picks per axis by `SnapStrategy`: `End` (nearest the
+  intended offset, `scroll-snap-stop` ignored, as Chrome does for a pixel
+  scroll), `Wheel` (nearest the notch's end among the positions ahead; a
+  covering area's edges are not stops), `LineKey` (the next position ahead,
+  covering edges included) and `PageKey` (nearest the page's end among those
+  ahead, held at the first `always` area it would pass). Inside an area that
+  covers the snapport a notch or arrow moves a line. Proximity snaps only
+  within a third of the snapport.
+- **Programmatic writes** (`dom_impl::scroll`) snap as written with `End`,
+  unless a layout is owed (`layout_is_current`), in which case the write stands
+  and the re-snap after the layout settles it. A smooth write glides to the
+  snapped offset.
+- **Re-snap after a layout** (`resnap.rs`): each container returns to the area
+  it last rested on (`SnapRecord`) if that area is still there, else chooses
+  `End` from where it is. A container mid-gesture (`snap_gesture_began` until
+  `snap_gesture_ended`, `snap_busy`) is skipped; its gesture settles it.
+- **Gestures** (`rinch/src/app/scroll_snap.rs`, `SnapGestures`). A line wheel
+  counts whole lines (fractions add up; a turn of direction resets) and moves
+  to the `Wheel` choice from where the running glide is headed. Keys choose
+  `LineKey`/`PageKey`; Home and End go to the edges. A pixel wheel, a scrollbar
+  drag, a drag auto-scroll and a page scroll owe a settle (`Wait`): a pixel
+  wheel's comes `WHEEL_SETTLE_MS` (150) after its last event; with
+  `PlatformEvent::ScrollGesture` phases (winit's touchpad phases on macOS and
+  Wayland) it waits while fingers rest, `MOMENTUM_GRACE_MS` (100) after the
+  lift for a coast, and for the coast's end. A lost end is made up after
+  `LOST_END_MS` (500, Chromium's wheel latching timeout), even for resting
+  fingers; a press, the pointer leaving the window and a focus loss end the
+  fingers' gesture at once (#3658). A fling (a momentum cycle) chooses `PageKey`
+  from where its decaying deltas predict it ends and glides there on
+  Chromium's snap-fling curve (`scroll_snap_fling.rs`, `CurveKind::Fling`).
+  The settle glides on the wheel curve (`CurveKind::Wheel`) to the `End`
+  choice, exempt from a `lock_scroll` (`WheelAnimation::settle`); it is skipped
+  within `max(0.5, 1 / scale)` px. A line or key glide that stops short of its
+  target settles from where it stopped. Windows touchpads come through
+  DirectManipulation (`shell/rinch_runtime/windows_touchpad.rs`, untested on
+  Windows, linted by `check-windows`); a window whose setup failed keeps wheel
+  messages until the shell drops it, when `WinitWindow`'s `Drop` forgets it,
+  so a later window with the same handle is set up afresh (#3686:
+  `touchpad_failures.rs`). `animation_deadline` includes the next settle, so
+  the loop wakes for it. A scroll into view aligns the target, then snaps with
+  `End`.
+- **Events** (#3694, design §5). `SnapRecord` keeps `reported`, `heading`
+  and `fresh`; `scroll_snap/events.rs` queues `SnapEventRecord`s in
+  `ScrollState::snap_events` as a rest names its areas (`rest`, from
+  `snap_gesture_ended` and `resnap_one`) and as a gesture heads somewhere new
+  (`snap_heading_to` where the target is chosen, `snap_track` after a pixel
+  move; both only for a container with `data-onscrollsnapchanging`). An event
+  is queued only for a container with its handler's attribute (`snap_hears`);
+  the record follows either way. The re-snap reports `scroll-snap-type: none`
+  as a change naming nothing and drops a container without a box (its own or
+  an ancestor's `display: none`, `lacks_box`) silently. The shell drains the queue with the
+  `onscroll` clamps (`dispatch_scroll_clamp_events`): `changing`s, then
+  `onscroll`s, then `change`s (`app/scroll_snap_events.rs`); a non-empty queue
+  is owed work (`has_owed_scroll`). The web hands the browser's own events to
+  the handlers (`rinch-web/src/event_delegation/scroll_snap.rs`).
+- **Not done**: scroll anchoring, touchscreen flings, writing modes (design
+  §6).
+
+Pins: `rinch-dom/src/scroll_snap/choose_tests.rs`,
+`rinch-dom/tests/it/scroll_and_transforms/scroll_snap_{,events_}tests.rs`, and
+`rinch/src/app/tests/scroll_snap_{wheel,keys,gesture_end,events}_tests.rs` on the
+shared fixture `scroll_snap_fixture.rs`; the web's in
+`rinch-web/tests/it/document/scroll_snap_events_3694.rs`.
 
 The `auto` default is **not a fixed colour**: the thumb is 40% black or 40%
 white, chosen by the luminance of the container's computed `color`. A light
@@ -1068,7 +1294,7 @@ whole of #416, with no opt-in. Only the polarity follows the palette, so a
 punching `data-viewport` node in paint order shows inside its box (its border box, rounded by
 its own `border-radius`); what paints after it (its border and children, later siblings, a
 higher `z-index`, popups) draws over it as usual. Where paint reaches the node (in the element
-arm of `crates/rinch-dom/src/paint/mod.rs`, after its own background and inset shadow, before
+arm of `crates/rinch-dom/src/paint/node_paint/element.rs`, after its own background and inset shadow, before
 its border), one of two things happens:
 
 - **The GPU window and the embed overlay split it** (`offer_base_split`): the node is offered to
@@ -1156,7 +1382,7 @@ and the element: a **group effect** on the viewport or an ancestor (`opacity < 1
 composited over what is beneath it; and, for a compositor layer only, a **transform other
 than a translation**, where the erase turns or scales while the layer is blitted axis-aligned.
 Pins: `crates/rinch-dom/tests/it/game_viewport_base_layer_1866_tests.rs` (software painter),
-`crates/rinch/src/app/game_viewport_base_layer_1866_tests.rs` (desktop GPU window, `#[ignore]`d
+`crates/rinch/src/app/tests/game_viewport_base_layer_1866_tests.rs` (desktop GPU window, `#[ignore]`d
 `gpu_…`), `crates/rinch/tests/main_thread/embed_game_viewport_base_layer_1866.rs` (`RinchOverlayRenderer`,
 `#[ignore]`d `gpu_…`), `game_viewport_inline_tests::a_game_letterbox_clears_a_non_clipping_ancestors_background`.
 On a **transparent** window a hole nothing fills is
@@ -1180,9 +1406,9 @@ damage, the node's box. **A new frame under a not-ready node is no damage** (#14
 node (the rule paint reads), and requests a repaint only if it marked one, so a loading or
 paused `GameViewport` whose renderer keeps submitting costs nothing (it used to repaint its
 box every frame to draw the same placeholder); the write that makes it ready again names
-the box, and paint draws the newest frame. Pins: `crates/rinch/src/app/viewport_ready_348_tests.rs`
+the box, and paint draws the newest frame. Pins: `crates/rinch/src/app/tests/viewport_ready_348_tests.rs`
 (software pixels and `viewport_ready`), `viewport_frames_1387_tests.rs` (#1400, and
-`viewport_ready`'s connectivity walk), `perf_regression_tests::a_not_ready_viewports_fresh_frames_repaint_nothing`;
+`viewport_ready`'s connectivity walk), `perf_regression_tests::idle::a_not_ready_viewports_fresh_frames_repaint_nothing`;
 the two `paint_gpu` call sites have no fixture.
 
 **Rings are filled non-zero, not even-odd (#1865 D9).** Every shape rinch cuts a hole
@@ -1190,7 +1416,7 @@ out of where the hole lies inside the outline — a rounded solid border, an ell
 solid outline, an outer shadow's layers when the border box fits inside them and the
 clip round the border box when it does not, an unblurred inset shadow — is one path
 filled `Fill::NonZero`, the hole's contours appended wound against the outline
-(`punched` in `paint/borders.rs`). They used to be `Fill::EvenOdd` with both contours
+(`punched` in `paint/borders/mod.rs`). They used to be `Fill::EvenOdd` with both contours
 wound the same way. Vello 0.7's MSAA even-odd fill (`fill_path_ms_evenodd`,
 `vello_shaders/shader/fine.wgsl`, unchanged on upstream `main` as of 2026-10-23) clears
 its workgroup winding words before its first barrier, and nothing orders that after the
@@ -1240,87 +1466,222 @@ taking the slot is a change too (an id, not the pixel `Arc`: a second owner woul
 the CPU-frame ids and the texture-drawn ids together) remember the `data-render-surface`
 ids the last paint drew and mark the nodes whose id joined or left, so a surface that
 unregisters, or empties its buffer, while its node stays gives the node's box back. The
-embed context (`RinchContext`) has none of this memory. Pins: `crates/rinch/src/app/viewport_inputs_349_tests.rs`,
+embed context (`RinchContext`) has none of this memory. Pins: `crates/rinch/src/app/tests/viewport_inputs_349_tests.rs`,
 `viewport_inputs_349_more_tests.rs` (membership swaps at a constant count, among others)
 and `viewport_frames_1387_tests.rs` (#1387, #1388);
-`perf_regression_tests::idle_viewports_repaint_nothing` is the exact-frame pin that an
+`perf_regression_tests::idle::idle_viewports_repaint_nothing` is the exact-frame pin that an
 unchanged set costs nothing. The GPU shell's own call site
 (`paint` in `shell/rinch_runtime/paint.rs`) has no fixture: it needs a window and a device.
 
-**SVG paint.** `paint/svg.rs` draws an `<svg>`'s shapes (`path`, `rect`,
+**SVG paint.** `paint/svg/` draws an `<svg>`'s shapes (`path`, `rect`,
 `circle`, `ellipse`, `line`, `polyline`, `polygon`) itself, walking `<g>`
-groups to any depth (#1539) iteratively, in document order. Each element
-derives an `SvgInherited` from its parent's: `fill`/`stroke`
-(`InheritedPaint`; `currentcolor` stays symbolic, as CSS inherits the
-keyword, and resolves against each shape's own `color`), the inherited
-stroke properties (see **SVG strokes** below; a usable declaration replaces
-the inherited value), and
-the transform: the parent's times the element's own `transform` attribute
-(`parse_svg_transform`, SVG's grammar — `translate(10-5)` is two numbers —
-and an unparsable list is ignored whole, as Chrome does; the `<svg>`'s own
-`transform` attribute and a CSS `transform` on a shape are not read). The
-painters stroke in the transform's space, so a `scale` scales the stroke, as
-in a browser. `<rect rx/ry>` and `<ellipse rx/ry>` follow SVG 2's `auto`
-rule (an absent, `auto` or negative radius takes the other; one that is no
-number is `0`, as in Chrome 156, which also reads the attribute keyword
-`auto` as `0` where rinch keeps SVG 2's `auto`; #1538); a rect's
-radii are clamped to half its width and height separately, equal radii are a
-`RoundedRect` and unequal ones a path of quarter ellipses
+groups to any depth (#1539) iteratively, in document order (`mod.rs`; the
+shapes are `geometry.rs`, the stroke `stroke.rs`, an element's own
+transform `transform.rs`, the properties read from the element `attrs.rs`,
+the damage ink `ink.rs`). Each element derives an `Inherited` from its
+parent's: the transform, the parent's times the element's own computed CSS
+`transform` (below; the `<svg>`'s own is its box's, applied by
+`paint_node`), and `paint-order`. The painters stroke in the transform's space, so a `scale`
+scales the stroke, as in a browser. `<rect rx/ry>` and `<ellipse rx/ry>`
+follow SVG 2's `auto` rule (an absent, `auto` or negative radius takes the
+other; an attribute that is no length is `0`, as in Chrome 156, which also
+reads the attribute keyword `auto` as `0` where rinch keeps SVG 2's `auto`;
+#1538); a
+rect's radii are clamped to half its width and height separately, equal radii
+are a `RoundedRect` and unequal ones a path of quarter ellipses
 (`elliptical_rounded_rect`); a zero-size rect, circle or ellipse draws
-nothing, stroke included. The `<svg>` box is what culls and damages its
-content: a transform that moves a shape outside it paints unclipped where a
-browser clips (`overflow: hidden` on a non-root `<svg>`) and is not damaged
-there, as for coordinates outside the `viewBox` before (#1990). Pins:
+nothing, stroke included. The `<svg>` box is what culls its content: a
+transform that moves a shape outside it paints unclipped where a browser
+clips (`overflow: hidden` on a non-root `<svg>`), as for coordinates outside
+the `viewBox` before (#1990). Pins:
 `crates/rinch-dom/tests/it/images_and_svg/svg_groups_transforms_shapes_1538_1539_tests.rs`
 (Chrome 156 `elementFromPoint` answers), the parser's unit tests in
-`paint/svg.rs`. rinch's Stylo build
-has no `fill`/`stroke` property (Gecko-only in Stylo), so `declared_paint`
-reads each shape's own: its inline `style` declaration, which beats the
-presentation attribute, else the attribute, with every `var()` substituted
-from the element's computed custom properties (#1800,
-`substitute_vars`; a fallback may hold a `var()`). A missing variable with no
-fallback is invalid at computed-value time, so the shape takes the `<svg>`'s
-paint; a literal `style` value that is no paint is dropped and the attribute
-applies, as Chrome 155 does. Not read: a `fill`/`stroke` in a stylesheet
-rule. Pins: `crates/rinch-dom/tests/it/images_and_svg/svg_paint_var_1800_tests.rs`.
+`paint/svg/tests.rs`.
 
-**SVG strokes.** Every stroke property of the SVG 2 painting chapter is read
-by `SvgInherited::derive` through `declared` (the same rule as
-`declared_paint`: the inline `style` declaration, then the presentation
-attribute, `var()` substituted; a bad attribute is ignored and the parent's
-value applies; a bad literal `style` value is dropped so the attribute
-applies; `initial` reads as `inherit`). None of them is a property in
-rinch's Stylo build (Gecko-only there), so a **stylesheet rule is not read**
-for any of them; `opacity` is the exception, below. All inherit through `<g>`
-except `opacity` and `vector-effect`. Initial values are SVG's: `stroke-width`
-**1** (it was 2 before; every built-in icon sets its width), butt, miter,
-miter limit 4, no dashes, opacities 1.
+**SVG transforms are CSS's (#3308, part 3).** A shape's or a group's
+`transform` is the CSS property, as in browsers:
+
+- **The attribute is a hint.** `svg_hints/transform.rs` parses the
+  `transform` attribute in SVG's grammar (unitless numbers and angles,
+  commas or spaces, `translate(10-5)` two numbers, `rotate(a cx cy)`) and
+  writes it as a CSS function list (`rotate(a cx cy)` as
+  `translate(cx, cy) rotate(a) translate(-cx, -cy)`), so a transition from
+  it interpolates function by function. An unparsable list, or one with a
+  number past `f64`, is dropped whole, as Chrome does. A rule or the `style`
+  attribute beats it; there the CSS grammar holds (`translate(5, 0)` is
+  invalid, a length needs a unit). The `<svg>`'s own attribute is not mapped.
+  `opacity` is a content hint too (it used to be read off the attribute
+  beneath any CSS value but `1`, so a rule's `opacity: 1` lost to it); the
+  `<svg>`'s own `opacity` attribute is still the painter's.
+- **`transform-origin`** is `0 0` on SVG content: a UA-sheet rule naming the
+  SVG elements a transform applies to (`ua_stylesheet.css`; rinch has no
+  namespaces, so it names tags, and a nested `<svg>` is left out).
+- **`transform-box`** is Gecko-only in Stylo's servo build, so it is carried
+  through the cascade as the custom property `--rinch-transform-box`
+  (`webkit_box/rewrite.rs`, as `field-sizing` is) and read back off the
+  element's own winning declaration (`transform_box.rs`) into
+  `ComputedStyle::transform_box`. `content-box` is `fill-box` and
+  `border-box` `stroke-box`, as CSS Transforms 1 says for SVG.
+- **Resolving** (`paint/svg/transform.rs`, `own_transform`): the reference
+  box is the viewBox's size at the user space's origin (`view-box`), the
+  object bounding box in the element's own space (`fill-box`: a shape's
+  geometry, a group's children's boxes under their own transforms), or that
+  with each stroke's outline (`stroke-box`, `kurbo::stroke`). Percentage
+  translates take the box's size (`TransformValue::pct_translate_*`), the
+  origin resolves against it, and the matrix is `T(origin) M T(-origin)`,
+  composed after the parent's.
+- **No box effects.** SVG content is `display: inline` here, so
+  `Node::transform_applies` is false and a transformed shape makes no
+  stacking context or containing block; the painter reads
+  `computed_style.transform` itself. A `transform` change is paint-only
+  (`TransitionProperty::affects_layout`). rinch does not hit-test inside an
+  `<svg>` (its box is one hit target), so there is nothing to transform there.
+
+Pins: `crates/rinch-dom/tests/it/images_and_svg/svg_transform_3308_tests.rs`
+(the cascade in both grammars, origin and reference boxes, a percentage
+translate per box, a group's fill box, a rotate transition on both painters,
+`@keyframes`, `opacity` transitions, the damage) and
+`svg_hints/transform_tests.rs` (the attribute grammar against the computed
+matrix).
+
+**SVG paint properties are cascaded (#3308).** `fill`, `fill-opacity`,
+`fill-rule`, `stroke`, `stroke-width`, `stroke-dasharray`,
+`stroke-dashoffset`, `stroke-linecap`, `stroke-linejoin`,
+`stroke-miterlimit` and `stroke-opacity` are properties in rinch's Stylo
+build (struct `inherited_svg`; until #3308 this page said they were
+Gecko-only, which was wrong). They reach the painter through the cascade:
+
+- A presentation attribute is a presentational hint (`svg_hints.rs`, read by
+  `sync_presentational_hints` like the HTML legacy hints), parsed as its
+  property with unitless lengths allowed; one that does not parse is
+  dropped, so the inherited value applies. A stylesheet rule beats it, the
+  `style` attribute beats both, `var()` works wherever CSS takes it, and
+  `initial`/`inherit`/`unset` mean what CSS says. Changing a mapped
+  attribute restyles the element (`attribute_invalidation.rs`). On SVG
+  content the block is built from the attributes, not parsed from CSS text,
+  and found again by the attributes' own text
+  (`DeclarationBlocks::get_or_build_hints`, #3527).
+- `ComputedStyle::svg` (`computed_style/svg.rs`, `from_stylo/svg.rs`) holds
+  the computed values, for SVG elements only (`None` elsewhere), behind an
+  `Arc` a child shares with its parent while they are equal.
+  `currentcolor` stays symbolic (`SvgPaintValue::CurrentColor`) and resolves
+  against each shape's own `color`; a paint server, which rinch does not
+  draw, is its fallback colour or `none`; the `context-*` values are `none`.
+- Not cascaded, read from the element by `attrs.rs` (`declared`: the inline
+  `style` declaration, then the attribute, `var()` substituted):
+  `paint-order` and `vector-effect` (Gecko-only in Stylo), and `opacity` as
+  an attribute (below).
+- Transitions and `@keyframes` move `fill`, `stroke` (a colour against a
+  colour interpolates; `none` and `currentcolor` are discrete),
+  `fill-opacity`, `stroke-opacity`, `stroke-width`, `stroke-dashoffset`, and
+  `stroke-dasharray` item by item when both lists are the same length
+  (discrete otherwise). They are `TransitionProperty::is_svg`, written into
+  `ComputedStyle::svg` by `apply_svg`; none affects layout. They inherit,
+  so a `<g>`'s sample goes through the cascade, as `color`'s does, when the
+  group has an element child (`animated_cascade.rs`), and its shapes paint
+  the animated value. A changed `inherited_svg` struct re-cascades the
+  children (`child_cascade.rs`; before #3308 it did not, and a class change
+  on a `<g>` left its shapes on the old paint).
+
+Pins: `crates/rinch-dom/tests/it/images_and_svg/svg_stroke_cascade_3308_tests.rs`
+(a rule's offset, the precedence of attribute, rule and `style`, a
+transition at half its duration, colour, width and `@keyframes`, on
+tiny-skia and Vello) and `svg_paint_var_1800_tests.rs` (`var()`).
+
+**SVG geometry is cascaded too (#3308, part 2).** `cx`, `cy`, `r`, `rx`,
+`ry`, `x`, `y` and `d` are servo longhands in Stylo's `svg` struct, not
+inherited; a `<rect>`'s `width` and `height` are the CSS `width` and
+`height`. The painter reads them from the cascade, never the attributes:
+
+- Each attribute is a presentational hint on the elements it applies to only
+  (`svg_hints::GEOMETRY`: `r` on a circle, `x`/`y`/`width`/`height` on a
+  rect, `d` on a path, …; an `<svg>`'s own `width`/`height` stay
+  `replaced.rs`'s). It parses as its property, so units, percentages,
+  `calc()` and `var()` work and a bad value is dropped (initial: `0`, or
+  `auto` for `rx`/`ry`, or `none` for `d`). Two exceptions: `d="…"` is the
+  `d` property's string, `path("…")` (escaped with
+  `cssparser::serialize_string`, so the data cannot add a declaration),
+  and path data with a syntax error is the path up to the error (SVG 2
+  §9.5.4, Chrome's answer, #3321): Stylo's `SVGPathData::parse_bytes` keeps
+  the valid prefix, which is serialized back as the value; and
+  an `rx`/`ry` that is no length at all is `0` where a negative one is
+  dropped, keeping #1538's Chrome 156 answers.
+- `ComputedStyle::svg_geometry` (`computed_style/svg.rs`'s `SvgGeometry`,
+  set by `set_svg_from_stylo` beside `svg`) holds them, one shared `Arc` for
+  the all-initial case, so a shape's paint `Arc` stays shared with its
+  group's. `d` is an `SvgPath` (`computed_style/svg_path.rs`): Stylo's own
+  `SVGPathData` and the kurbo outline built once from it (normalized to
+  absolute `M`/`L`/`C`/`A`/`Z`, arcs to cubics at kurbo's `from_svg`
+  tolerance), so the painter never re-parses a path.
+- Percentages are of the viewBox (`geometry::ViewportSize`): `x`, `cx`, `rx`
+  and `width` of its width, the `y` ones of its height, `r` of its
+  normalized diagonal, as the stroke lengths are.
+- **A `<rect>`'s `width`/`height` are no box size.** Mapping them onto CSS
+  `width`/`height` is what a browser does, and it is clean for layout here
+  because nothing lays a shape out (its `<svg>` is a hollow replaced box
+  that paints it): `taffy_style_from_computed` gives a rect `size: auto`
+  (`svg_hints::sizes_by_geometry`), so a change of them changes no Taffy
+  style and runs no compute, and `TransitionProperty::affects_layout_of`
+  answers `false` for `Width`/`Height` on a rect, so an animation frame of
+  them only repaints. The alternative, reading the attributes, would have
+  left a rule, `style` and transitions without effect on the rect's size.
+- Transitions and `@keyframes` move all eight (`TransitionProperty::Cx` …
+  `D`, `is_svg_geometry`; `diff_svg_geometry`, `apply_svg_geometry`, which
+  clamps an overshooting radius at `0`, and `svg_stop_values.rs` for a
+  keyframe's declaration). `rx`/`ry` against `auto` is discrete. `d`
+  interpolates through Stylo's own `Animate` for `SVGPathData`, which makes
+  both paths absolute and pairs their commands; a pair it rejects (a
+  different command list) answers `None`, so an animation switches at 50%
+  and a transition jumps at once (no `transition-behavior:
+  allow-discrete`): such a pair is not *transitionable*, so
+  `start_transitions` starts none, delay or not, and cancels a running one
+  retargeted to it (#3320; it used to hold the old path through the delay
+  and the duration). None affects layout, and none inherits, so
+  `animated_cascade.rs` writes no sample for them: the node's own style is
+  the whole effect.
+
+Pins: `crates/rinch-dom/tests/it/images_and_svg/svg_geometry_3308_tests.rs`
+(attribute < rule < `style` and a dropped value, a rect from a rule with a
+percentage radius, `r` and `cx` half-way on tiny-skia and Vello, a rect's
+`width` transition running no layout, `@keyframes` on `cx`, `d` between
+paths of the same and of different commands, and a moving circle's damage),
+`svg_path_errors_discrete_3320_3321_tests.rs` (a path drawn up to its error,
+a delayed or retargeted `d` transition that cannot interpolate) and
+`svg_hints.rs`'s unit tests.
+
+**Reading them (#3333).** `ComputedStyle::svg` and `svg_geometry` are
+flattened into the style's JSON (`computed_style/svg_serde.rs`), one key per
+property in its CSS spelling (`stroke_dashoffset: "40px"`, `fill:
+"#008000"`, `d: "path(\"M 0 5 H 10\")"`), so the MCP
+`get_computed_styles` tool and `TestApp::computed_style` read them, a
+running transition's value included.
+
+**SVG strokes.** Values are SVG's: initial `stroke-width` **1**, butt, miter,
+miter limit 4, no dashes, opacities 1. A stroke follows the shape's computed
+geometry (above), so a moving or growing shape carries its stroke, dashes
+and `pathLength` scaling with it.
 - `stroke-width`, `stroke-dasharray`, `stroke-dashoffset` are
-  `<length-percentage>`s (`parse_svg_length`: a number, `px`, `em` of the
-  element's font size, the absolute units; a percentage is of the viewport's
-  normalized diagonal, `sqrt((vbw² + vbh²) / 2)` of the viewBox), resolved to
-  user units where declared. A negative width is ignored; a zero width
-  strokes nothing (tiny-skia would draw a hairline).
+  `<length-percentage>`s; a percentage is of the viewport's normalized
+  diagonal, `sqrt((vbw² + vbh²) / 2)` of the viewBox, resolved by
+  `ShapeStroke::new`. A zero width strokes nothing (tiny-skia would draw a
+  hairline).
 - `stroke-dasharray`: an odd list is repeated (tiny-skia's `StrokeDash`
-  takes only even ones); all zero, or `none`, is solid; a negative or
-  unparsable value makes the declaration invalid, so the parent's applies
-  (Chrome 152: alone it is solid, under a dashed `<g>` it is the group's
-  dashes). The offset is brought into the first period (`rem_euclid`) so
-  kurbo (Vello) and tiny-skia agree on a negative one.
-- `stroke-miterlimit` below 1 is ignored. `stroke-linejoin` `miter-clip` and
-  `arcs`, and any unknown cap or join keyword, are ignored (Chrome 152 does
-  not implement the two SVG 2 joins; an unknown keyword used to *replace*
-  the inherited join with miter).
-- `stroke-opacity`/`fill-opacity` (number or percentage, clamped) multiply
-  the paint's alpha.
+  takes only even ones); all zero, or `none`, is solid. The offset is
+  brought into the first period (`rem_euclid`) so kurbo (Vello) and
+  tiny-skia agree on a negative one.
+- `pathLength` scales the dash lengths and the offset by the shape's real
+  length over the author's (`path_length_scale`; Blink's rule: a negative
+  value is ignored, a zero-length shape scales them to 0). The real length
+  is exact for a circle and a line, the perimeter for a rect, and each
+  segment's arc length for a path.
+- `stroke-opacity`/`fill-opacity` multiply the paint's alpha.
 - `opacity` (not inherited) on a shape or `<g>` is a layer, so a stroke over
   its own fill, or overlapping children, are composited whole. It is read
   from `computed_style.opacity` (Stylo resolves it from a rule or `style`),
   else the attribute; a rule saying exactly `1` cannot be told from none, so
   there the attribute wins. A shape's layer is its ink box; a group's is the
-  `<svg>` box (its content is not measured first), which a browser clips to
-  anyway. The `<svg>`'s own CSS opacity is `paint_node`'s; its `opacity`
-  attribute is a layer here.
+  `<svg>` box, which a browser clips to anyway. The `<svg>`'s own CSS opacity
+  is `paint_node`'s; its `opacity` attribute is a layer here.
 - `paint-order` (inherited): only whether the stroke precedes the fill
   matters (no markers are drawn).
 - `vector-effect: non-scaling-stroke` (not inherited): the outline is
@@ -1334,14 +1695,50 @@ miter limit 4, no dashes, opacities 1.
 Both painters take the `kurbo::Stroke` (`to_skia_stroke` already carried
 dashes and the miter limit into tiny-skia). Ink bounds: tiny-skia's draw and
 damage-mask bounds already grow by `width / 2 * max(miter_limit, 1.5)`;
-Vello's routing bounds used `width` times the transform's stretch, which a
-miter limit above 4 outgrew, and now use `stroke_outset` (half width times
-the miter limit at a miter join, `√2` at a square cap). The `<svg>` box is
-still what damages SVG content, so a thick stroke past it is unclipped and
-undamaged as before. Pins:
+Vello's routing bounds use `stroke_outset` (half width times the miter limit
+at a miter join, `√2` at a square cap). Pins:
 `crates/rinch-dom/tests/it/svg_stroke_properties_tests.rs`, one table of
 Chrome 152 pixel answers (canvas `getImageData`) run on tiny-skia and, in
 the `#[ignore]`d `gpu_*` test, on Vello.
+
+**SVG damage (#3308).** A shape or a `<g>` has no box (its `<svg>` is a
+replaced element that paints it), so a changed one used to fall to
+`boxed_owner` and damage the whole `<svg>`: an easing gauge repainted its
+box every frame. `compute_damage_impl` now asks `svg::content_ink` first:
+for SVG content it answers the `<svg>` and the ink of what the element
+draws (a shape's `DrawnShape::ink`, a group's drawn shapes' union), in the
+`<svg>`'s border-box space in CSS px, measured by the painter's own
+geometry. `svg::content_damage` places it where the `<svg>` is now, and the
+ink recorded when it was painted (`PaintDamage::painted_svg_ink`) where
+the `<svg>` was painted, both under the
+`<svg>`'s clip chain; the change is attributed to the `<svg>`. The record is renewed for the
+whole `<svg>` whenever anything in it (or the `<svg>` itself) is consumed
+by a paint (`record_content_inks`, one walk), not per changed node: a
+shape's ink depends on its groups' transforms and the `<svg>`'s viewBox and
+size, and a group's on its shapes, so a per-node record went stale and the
+next change left pixels behind (#3308 review). It lives beside
+`PaintedState` rather than in it, which every `Node` holds inline. A node with
+no recorded SVG ink damages its `<svg>`'s painted box, as before. The ink
+grows the outline by `shape_stroke_outset`: half the width, `√2` of it at a
+square cap or a rect's mitered corner, the miter limit only for a general
+path (a line, a circle or a rounded rect has no corner to spike). A
+geometry change (#3308, part 2) takes the same path: the ink is measured by
+`DrawnShape::new` from the computed geometry, so the damage is the recorded
+old ink and the new one, and the node is only paint-dirty, no relayout
+(`affects_layout_of`, above). Pins:
+`svg_stroke_cascade_3308_tests::a_transitioning_stroke_damages_only_its_stroke_bounds`
+(each frame's rects inside the stroke's ink box, and the partial repaint
+equal to the full one) and
+`svg_geometry_3308_tests::a_moving_circle_damages_only_its_old_and_new_ink`
+(each frame's rects inside the old and the new ink, no Taffy compute, the
+partial repaint the full one's). A transform change takes it too (the ink
+is measured under the computed transform). One more case: a group whose
+transform resolves against its content (`fill-box`/`stroke-box`,
+`transform::depends_on_content`) moves every child when any one changes, so
+`content_ink` names that group (the outermost such) as the change's
+*subject*, and its old and new ink are damaged. Pins:
+`svg_transform_3308_tests::a_transform_transition_damages_only_its_old_and_new_ink`
+and `a_child_moving_a_fill_box_group_damages_the_group`.
 
 ### Filters that move pixels (#2719)
 
@@ -1351,7 +1748,7 @@ the `#[ignore]`d `gpu_*` test, on Vello.
 - **The cull inside the raster** (`CullScope`): `DIRTY_REGION`, the `VIEWPORT` target and cull, and the top of `CLIP_CULL` are grown by the reach for as long as the raster is painted and put back after, because a pixel outside them is blurred into them. Every cull that reads them — the node prune, the clip elision, the blurred `text-shadow`'s mask crop, and #2314's per-line text cull (`visible_paint_rect`) — sees the grown rects inside the filter, so a line or a node whose ink misses the visible area but whose blur reaches it is drawn. `paints_nothing_within` answers `false` for a filtered box: its subtree's spread is not measured there, and the raster's own test decides.
 - **Damage.** `own_ink_outsets` includes the list's reach, so the box's own rect and the paint cull's `ink_rect` cover it. A paint-dirty box with such a filter, now or as painted (`PaintedState::filter_reach`), damages its subtree's extent (`opacity_layer_bounds`, which includes the new reach) grown by the old reach, as a moved layer does: a filter change spreads every overflowing child's pixels. A change inside a filtered box is grown, with the clip it is cut to, by `filter::ancestor_reach` (the largest side of each filtered ancestor's reach, scaled by its transform, summed), and so is a removed node's recorded rect (`dom_impl`'s removal path). The ancestor walk runs only once some element has had such a filter (`PaintFeatures::raster_filters`, sticky). Pins: `crates/rinch-dom/tests/it/paint_and_effects/filter_blur_2719_tests.rs` (partial repaints byte-compared with full ones).
 - **Stacking and containing blocks.** Any non-`none` filter (`ComputedStyle::has_filter`, cached in `Node::filter_creates_stacking_context`) is a stacking context and an absolute and fixed containing block (`establishes_abs_containing_block`, `establishes_fixed_containing_block`); `was_abs_containing_block` is captured before the cascade writes that bit, so a filter flip re-syncs the absolute descendants. It used to be four colour scalars, which missed `brightness(1)` and a `blur()`-only list.
-- **The kept raster** (#2719 review; `paint/raster_cache.rs`). `Node::raster_cache` holds the last raster (`RasterImage`, a shared blob, so Vello keeps its atlas entry and uploads nothing on a hit) with a `CacheKey`: the raster's device rect, the box's painted origin, its transform, the scale, its size, the list and whether it is shadows-only. A paint with the same key draws it (`filter_cache_hits`). **Invalidation runs where the change lists are drained**: `raster_cache::invalidate` at the start of `NodeTree::consume_paint_dirty`, which every shell path (`build_scene_with`, the desktop `frame_damage`) calls *before* it paints, and again at the start of `paint_document` for a caller that paints first. `note_fonts_registered` (a late registration, a system-font refresh) drops every kept raster (`raster_cache::clear_all`): text in one may now shape with another face, and the embed path pushes no node for it. It clears the filter raster of every paint-dirty node and its ancestors, everything on a whole-document restyle, and both rasters of a box that has no box (`display: none`). Ids are looked up with `NodeTree::get`, never `get_live`: the holder list and `paint_dirty_nodes` outlive freed nodes. All kept images of one document may hold `BUDGET_BYTES` (48 MiB; the budget is per `NodeTree`, so each window has its own), least recently drawn evicted first (`raster_serial`) — filtered content needing more than that on screen thrashes, re-rasterising every full repaint — and `raster_cache::sweep`, at the end of a windowed `paint_document`, drops the rasters of boxes more than one window away. A miss rasterises all that shows (clips and window, not the damage) and keeps it, unless a partial repaint shows less than a quarter of that (`KEEP_RATIO`): then it rasterises the damage grown by the reach and keeps nothing. Pins: `tests/it/paint_and_effects/filter_kept_raster_2719_tests.rs` (the review's probes in the shell's order, freed slots, a late font and image load, the budget, the sweep) and `crates/rinch/src/app/kept_raster_2719_tests.rs` (through `RinchApp`: `build_scene` and a desktop frame).
+- **The kept raster** (#2719 review; `paint/raster_cache.rs`). `Node::raster_cache` holds the last raster (`RasterImage`, a shared blob, so Vello keeps its atlas entry and uploads nothing on a hit) with a `CacheKey`: the raster's device rect, the box's painted origin, its transform, the scale, its size, the list and whether it is shadows-only. A paint with the same key draws it (`filter_cache_hits`). **Invalidation runs where the change lists are drained**: `raster_cache::invalidate` at the start of `NodeTree::consume_paint_dirty`, which every shell path (`build_scene_with`, the desktop `frame_damage`) calls *before* it paints, and again at the start of `paint_document` for a caller that paints first. `note_fonts_registered` (a late registration, a system-font refresh) drops every kept raster (`raster_cache::clear_all`): text in one may now shape with another face, and the embed path pushes no node for it. It clears the filter raster of every paint-dirty node and its ancestors, everything on a whole-document restyle, and both rasters of a box that has no box (`display: none`). Ids are looked up with `NodeTree::get`, never `get_live`: the holder list and `paint_dirty_nodes` outlive freed nodes. All kept images of one document may hold `BUDGET_BYTES` (48 MiB; the budget is per `NodeTree`, so each window has its own), least recently drawn evicted first (`raster_serial`) — filtered content needing more than that on screen thrashes, re-rasterising every full repaint — and `raster_cache::sweep`, at the end of a windowed `paint_document`, drops the rasters of boxes more than one window away. A miss rasterises all that shows (clips and window, not the damage) and keeps it, unless a partial repaint shows less than a quarter of that (`KEEP_RATIO`): then it rasterises the damage grown by the reach and keeps nothing. Pins: `tests/it/paint_and_effects/filter_kept_raster_2719_tests.rs` (the review's probes in the shell's order, freed slots, a late font and image load, the budget, the sweep) and `crates/rinch/src/app/tests/kept_raster_2719_tests.rs` (through `RinchApp`: `build_scene` and a desktop frame).
 - **Not applied:** a `filter` on `<html>` (paint starts at the body), and a `url()` filter (the servo build does not parse one, so it is not even a stacking context).
 - **Not drawn in the raster:** `draw_gpu_image` (a GPU `RenderSurface` frame, a `GameViewport`, a host texture: the default draws nothing), and a split surface (`Shifted` refuses the split, so it falls back in-scene to that draw). Counters: `filter_rasters`, `filter_raster_pixels`.
 
@@ -1545,14 +1942,22 @@ face is Vello's (`DrawColorGlyphs` in the fork).
     base outline. It is never `Empty`: "could not rasterise" is not "no ink",
     and a reader of the atlas such as `inkless_chars` must not read it as
     inkless. The software painter draws nothing for it.
-  - **An aborted graph** (skrifa stops at a cycle or a bad offset) leaves layers
-    and clips open; `finish` merges each layer through the clip it was pushed
-    under, dropping clips pushed inside it.
-- **Where this differs from the Vello fork, on purpose.** The fork draws every
-  blend mode as source-over and its sweep gradients mirrored (`TODO: This is
-  upside-down`); this follows the spec. The text colour's alpha scales the
-  whole glyph here, as for every software colour glyph since #804; Vello does
-  not apply it to palette layers.
+  - **A graph skrifa cannot paint** (a cycle, nesting past its depth limit, an
+    offset or format that does not read) is not a colour glyph (#3155): the
+    bounds pass sees the error and `rasterise` returns `Colr::NotColour`, so the
+    atlas draws the glyph's outline, as Chrome does and as the Vello fork's
+    `GlyphSources::get` chooses (nothing, where the outline is empty). It used
+    to draw what the traversal reached before the error. The errors come from
+    the table's structure, so the raster pass, which sees the same graph,
+    always completes; should a traversal still stop part way, `finish` merges
+    each open layer through the clip it was pushed under, dropping clips pushed
+    inside it.
+- **Where this differs from the Vello fork, on purpose.** The text colour's
+  alpha scales the whole glyph here, as for every software colour glyph since
+  #804. Vello does not apply it to palette layers. The fork drew blend modes as
+  source-over and sweeps mirrored until #3153 (joeleaver/vello-fork#26). Both
+  painters now follow the spec there, and `rinch`'s
+  `tests/it/gpu_colr_glyphs_3153.rs` holds them to each other.
 - **Atlas key.** The image bakes the foreground in, so a run of a face with COLR
   and CPAL tables (`colr::face_has_colr`, read once per run) is keyed by the
   text colour's RGB too (`RunKey::foreground`); other faces ignore it, so
@@ -1616,7 +2021,7 @@ beside it, which lists each glyph's paint), `colr::shade::tests`, and
   back when it goes. Embed hosts render over transparent always; the guide
   tells them to ask for grayscale when the UI texture is not shown 1:1.
 - **Snapshots.** The drag ghost's painters (`activate_drag` in
-  `app/event_dispatch.rs`, Vello and software) are `set_subpixel_text(false)`:
+  `app/dom_drag.rs`, Vello and software) are `set_subpixel_text(false)`:
   the ghost is appended at the pointer's fractional `Affine::translate`. Its
   damage (`RinchApp::ghost_overlay_rect`, old and new place every frame) is, on
   a software frame, the blit rectangle at the truncated translate the software
@@ -1726,7 +2131,7 @@ chord lies inside a convex arc, so a rounded corner covered less than its
 area: a corner pixel up to 52 levels short at 1x (a 5px radius gets about
 three chords), and every level of nesting multiplied the shortfall (clip
 coverages multiply, in Chrome and tiny-skia too). **`VelloPainter` now hands
-Vello its curves already flattened** (`vello_painter::fine`, applied in the
+Vello its curves already flattened** (`vello_painter::flatten::fine`, applied in the
 `dispatch_fill`, `dispatch_stroke`, `dispatch_clip` and `dispatch_push_layer`
 macros, so the sliced and routed paths get it as well), at most
 `CURVE_TOLERANCE` (0.03) device px from the curve, in the shape's own space
@@ -1814,7 +2219,7 @@ is passed as it was.
   25, a 3px rounded border in one colour (a filled ring) and in four (the
   ring filled per side, #2375, the corner diagonals included), and a radius-3 clip under
   `transform: scale(3)`; `the_area_oracle_is_exact` checks the oracle with no
-  GPU) and `vello_painter::flattened_tests` (the tolerance, the stretch, what
+  GPU) and `vello_painter::flatten::flattened_tests` (the tolerance, the stretch, what
   it leaves alone, kurbo's start point and dash phase, a path's starts and
   winding, a ring's arcs drawn as circular polygons).
 
@@ -1918,13 +2323,15 @@ elements are found at paint from the lines' `child_positions` and their
 bytes from `text_ranges` and the places of the atomic inlines under them
 (`text::inline_outline_spans`), not recorded at the build. So a link
 holding only an `<img>`, an `<svg>` or an inline-block icon is outlined
-round it, as Chrome 158 draws it: the box and the line's font box over it
-(review of #2986). Left out: an element holding neither text nor an atomic
-inline (an empty `<a>`) and a split inline.
-Known difference: a link holding an image and text is one rectangle round
-the line's content area, where Chrome's ring is stepped (the text's own
-font box beside the taller image), the fragment-height difference
-"What an inline element's fragment holds" describes. Nothing is looked for until some inline element has
+round it, as Chrome 158 draws it: round the union of its fragments (each
+the element's own font box since #3790) and the border box of every atomic
+inline under it (`text::outlines::atomic_border_boxes`; review of #2986),
+moved by the `position: relative` spans it is drawn under
+(`inline_box_relative_offset`, #3829), so
+a link holding an image and text has Chrome's stepped ring, the text's font
+box beside the taller image. Left out: an element holding neither text nor
+an atomic inline (an empty `<a>`), a split inline, and the fragment of a
+`position: relative` descendant where it is drawn (Chrome rings it, #3838). Nothing is looked for until some inline element has
 computed an outline (`PaintFeatures::inline_outlines`, set by the cascade, sticky).
 
 Measured in Chrome 158 (`rinch-dom/tests/it/inline_formatting/inline_outline_2973_tests.rs`): a
@@ -1992,7 +2399,7 @@ Both painters, through the `Painter` trait alone (no new trait method):
   and in `layer_bounds`' walk (`inline_extent` for the root and its members,
   the text-leaf arm), which the overflow-clip elision, `opacity` layers and
   `drop-shadow` rasters are sized by. An `<input>`/`<textarea>` value is
-  filled and stroked as its style says (`contenteditable.rs`).
+  filled and stroked as its style says (`field_value.rs`).
   A shadow pass draws no stroke, so a blurred shadow's mask is not grown.
 - **Not done.** Selected text is not restyled (Chrome draws it in the
   `::selection` style, which drops the stroke under an author rule); a faux
@@ -2088,7 +2495,7 @@ in-scene image transform; `tainted`.
 - **No surface costs one bool per draw**: `route!` (a macro, not a generic)
   tests `VelloPainter::routing`, set when a surface splits, and otherwise is
   the draw itself; no closure or bounds are built.
-- **Routing** (`paint/slicing.rs`): every draw after the split goes by its
+- **Routing** (`paint/slicing/`): every draw after the split goes by its
   device bounds. Disjoint from every R: the window's scene, unclipped. Inside
   one R: that surface's above scene only. Across an edge, or bounds unknown
   (`append`): every above scene it meets, and the window's scene inside the
@@ -2112,3 +2519,211 @@ in-scene image transform; `tainted`.
   slice: the runtime must paint the frame again with it in-scene.
 - Not routed yet: content the runtime appends to `scene_mut()` after
   `paint_document` (drag ghost, inspect highlight, tooltip) — PR 3.
+
+### Stack depth of layout, paint and hit testing (#3177, #3554)
+
+Layout and paint recurse once per level of the tree, so the stack a tree
+needs is its depth times what each level holds while the levels below it are
+laid out or drawn. A function on either path keeps only what is live across
+its call into the level below; the rest of a level's work is in helpers that
+return before that call. In a debug build every local gets its own slot, so a
+long function on the path costs its every local once per level; a debug build
+never inlines, so a separate function is all it takes there. A release build
+does inline, and which helpers it may is chosen by measuring (#3566): Taffy's
+block in-flow and float hand-off helpers and flex's base size, cross size,
+intrinsic contribution and absolute-child helpers run once per child and are
+`#[inline]`, since a call per child cost the relayout benchmarks 3.6–6.4% more
+instructions, and inlined they did not grow the spine's release frame (the
+other per-child helpers stay out of line until measured); one with large locals that a release build would fold into a
+spine is `#[inline(never)]` (Taffy's block content-based width: `compute_inner`
+held 1,088 bytes a level with it inlined, 560 without). The fork writes the
+rule down in `compute/mod.rs`.
+
+- **Layout:** Taffy's algorithms (the fork's item 38, `docs/internals/dependencies.md`)
+  and rinch's glue, `LayoutView::compute_child` → `compute_uncached`, whose
+  leaf measure is `measure_leaf`, out of line.
+- **Paint:** `paint_children_with_stacking` (`paint/children.rs`: the
+  stacking and flow lists are helpers of their own) → `paint_node` (its
+  masked branch is `node_paint::paint_masked`) → `paint_node_unmasked`
+  (`paint/node_paint/`: a spine, with the zero-area branch, the dirty-region
+  cull and every arm out of line) → `element::paint_element`, which only
+  calls `open_element` (everything the box draws before its children),
+  `paint_own_text`, the children and `close_element`.
+
+Bytes per level (x86-64, a chain of nested boxes with a line of text at the
+bottom, peak stack at depth 300 less depth 100, over 200). "Before" is the code
+before #3177, "#3177" its split, "#3566" the release inlining on top, and "#3595"
+the fork's `flexbox.rs` split with the flex final layout's helpers inlined (fork
+PR #37). Its "develop before" column is the same probe on the develop it started
+from (flex measured 1,200 there; the #3566 column's 1,119 was measured on
+#3566's own branch, and nothing here says which change between them moved it). The split
+on its own made `position: absolute` 2,480 and `float: left` 2,527, until block's
+in-flow final layout was kept out of line (`dependencies.md` "Taffy Fork" item 40).
+"develop `d918a90d`" is the same probe on the develop the second fork change was
+measured on. "#3595 grid, floats, #3623" is that change: grid's and float layout's long
+files split, which moves no frame, and the absolutely positioned children's layout kept
+out of the flex and block spines (fork PRs #38 and #39, items 41 and 42).
+
+Release flex measured 1,087 on #3603's branch but 1,775 to 1,919 on several develop
+commits around it, with the same fork (#3623). The cause is in the disassembly. Flexbox's
+`perform_absolute_layout_on_absolute_children` has one caller and had no inline attribute,
+so whether the optimizer inlined it into `compute_flexbox_layout` depended on unrelated
+code in the binary. When it did, the spine's frame went from 328 to 1,032 bytes on every
+flex level, absolutely positioned child or not. Item 42 makes it, and the other helpers the
+spines call that lay children out, `#[inline(never)]`, so flex holds at about 1,100. Plain paint's 1,232 → 1,168 is a real change, from the paint module split
+(#3601). Debug is unchanged by the second fork change:
+
+| | debug before | debug #3177, #3566 and #3595 | release before | release #3177 | release #3566 | release develop before #3595 | release #3595 | release develop `d918a90d` | release #3595 grid, floats, #3623 |
+|---|---|---|---|---|---|---|---|---|---|
+| layout, `display: flex` | 13,104 | 3,984 | 3,264 | 1,328 | 1,119 | 1,200 | 1,087 | 1,775 | 1,103 |
+| layout, `display: block` | 19,280 | 4,896 | 3,759 | 2,224 | 1,936 | 1,935 | 1,936 | 1,935 | 1,920 |
+| layout, `display: grid` | 29,696 | 6,192 | 3,199 | 2,208 | 1,760 | 1,739 | 1,765 | 1,807 | 1,807 |
+| layout, `float: left` | | 4,160 | | 2,608 | 2,320 | 2,320 | 2,320 | 2,304 | 2,320 |
+| layout, `position: absolute` | | 4,464 | | 2,128 | 1,584 | 1,584 | 1,584 | 1,568 | 1,584 |
+| paint, plain boxes | 12,560 | 2,960 | 2,416 | 1,232 | 1,232 | 1,232 | 1,232 | 1,168 | 1,168 |
+| paint, stacking contexts | | 4,992 | | 1,840 | 1,824 | 1,856 | 1,840 | 1,824 | 1,824 |
+
+The probe that measures them is `probe_stack_per_level` in
+`rinch-dom/tests/it/deep_nesting_stack_3177_tests.rs` (ignored; run it with
+`--ignored --nocapture`, once without and once with `--release`). It fills a
+large thread's unused stack with a pattern and finds the deepest byte the
+layout or paint overwrote. The release numbers #3177 first gave here (layout
+976, 1,600 and 1,775, stacking-context paint 1,856) were measured another way;
+the probe, and gdb at the leaf's measure, both give the numbers in the table
+for that code.
+
+So a debug build fits about 320 levels of grid, 400 of block and 500 of flex
+in a 2 MiB thread, and a release build more than 1,000 of each (900 of
+floats); Chrome's HTML
+parser stops nesting at 512. 140 nested flex boxes needed just over 2 MiB
+before. `rinch-dom/tests/it/deep_nesting_stack_3177_tests.rs` lays out and
+paints 256 levels of each kind on a 2 MiB thread (it overflows on the code
+before). To measure a function's frame, break in gdb at the deepest call (the
+leaf's measure, `paint_text_leaf`) and subtract consecutive frames' `rsp`.
+The other tree walks outside layout, paint and hit testing (below) are not
+measured.
+
+**Paint's other ways down (#3554).** Two branches of paint go down to the
+children by another way than the drawing path, and held their own frames on
+every level that takes them. A box outside the damage whose children may
+reach back in is drawn by `node_paint::skips_outside_dirty`, which now holds
+only the children's call (the decision is `outside_dirty`, the clip
+`push_children_clip`). A real box collapsed to zero
+(`node_paint::degenerate::paint_zero_box`) opens its group and clip in
+`open_zero_box` and draws its own text in `paint_zero_box_text`. The probe
+measures both (a chain of `height: 0` boxes, and a block chain painted with
+only a strip below it damaged); 256 levels of each run on a 2 MiB thread.
+The damage probe measures from 200 levels up: the cull answers for the top
+128 levels of a chain without visiting them (`zero_box::PAINTS_NOTHING_BUDGET`).
+
+| bytes per level | debug before | debug #3554 | release before | release #3554 |
+|---|---|---|---|---|
+| paint, `height: 0` | 3,616 | 3,376 | 1,536 | 1,248 |
+| paint, outside the damage | 3,328 | 2,640 | 1,424 | 928 |
+
+A `display: contents` chain (1,424 debug, 640 release) did not move: it was
+already below a plain box.
+
+#### Hit testing (#3554)
+
+The hit test recurses once per level too: `hit_testing::walk::hit_test_node`
+(`crates/rinch/src/app/hit_testing/walk/`) and, inside a phased run (#2276),
+`PhasedRun::member`; the hit cache's `extent::flow_extent` recurses on its
+own when it is cold. `hit_test_node` is a spine: `enter` (everything decided
+before the children: the box's own bars, the stacking-context miss, the clip
+axes) and `own_hit` (the box itself, after its children missed) are out of
+line, and the children are walked by `walk/sequence.rs` (a stacking root's
+paint-order sequence) or `walk/flow.rs` (plain flow children). The helpers
+that run once per child (`may_hit`, `SequenceWalk::step`, `entry_clip`,
+`extent::child_place`, `own_extent`) are `#[inline]`: out of line they cost
+`pointer_move_warm` 24% more instructions and `pointer_move_cold` 6%.
+
+The probe is `probe_hit_test_stack_per_level` in
+`crates/rinch/src/app/hit_test_deep_nesting_3554_tests.rs`; the same file
+hit-tests 256 levels of each kind on a 2 MiB thread. Bytes per level, a
+pointer over the innermost box ("cold" is the first hit test after layout,
+"warm" the next; "bars" the scrollbar search):
+
+| bytes per level | debug before | debug #3554 | release before | release #3554 |
+|---|---|---|---|---|
+| warm, plain boxes (block, flex, clipping flex) | 2,624 | 736 | 464 | 192 |
+| warm, stacking contexts | 2,624 | 912 | 464 | 352 |
+| warm, blocks in a phased run | 2,624 | 448 | 464 | 144 |
+| cold, plain boxes | 2,624 | 1,296 | 464 | 448 |
+| bars, plain boxes | 2,624 | 1,296 | 688 | 640 |
+| cold, stacking contexts | 2,624 | 912 | 464 | 352 |
+| bars, stacking contexts | 2,624 | 928 | 688 | 496 |
+
+The cold hit test and the scrollbar search used to be bounded by rinch-dom's
+`stacking::Collector`, which builds a stacking root's paint-order sequence by
+recursing through its flow descendants: 1,296 bytes a level in debug
+(`descend` 888 + `collect_hoisted` 392), 448 in release.
+
+**The collector's spine (#3614).** `stacking/collector.rs` recurses through
+one function, `collect_hoisted`, which holds the loop over a level's
+children, the offset they are placed at, the `Level` that `enter` returns
+for `leave` to restore, and the next level's children: 320 bytes a level in
+debug, 144 in release (its frame, read from the disassembly). The rest is in
+helpers: `visit` (skip a child, hoist it, or pass through it) and `enter`
+(fold a box's offset, scroll and clip into the walk's state) run per child
+and are `#[inline]` (`visit` out of line cost `pointer_move_cold` 7% more
+instructions); their rare or bulky parts are `#[inline(never)]`, so they stay
+out of the spine's release frame: `hoist` (a child that is an entry of the
+sequence), `push_clip` (the clip's rect and radii, 104 bytes) and
+`open_bar_owner`. `stacking.rs` (1,311 lines) was split for it: `mod.rs`
+(the module docs, the types, the public entry points), `collector.rs` (the
+walk) and `clip_groups.rs` (`grouped_by_clip` and its tests).
+
+The hit walk's own frames now bound the cold probe too. Bytes per level,
+the same probe as above:
+
+| bytes per level | debug #3554 | debug #3614 | release #3554 | release #3614 |
+|---|---|---|---|---|
+| cold, plain boxes (block, flex) | 1,296 | 736 | 448 | 304 |
+| cold, clipping flex | 1,296 | 736 | 448 | 272 |
+| cold, blocks in a phased run | 1,296 | 672 | 448 | 224 |
+| cold, `display: contents` | 1,296 | 416 | 448 | 304 |
+| bars, plain boxes | 1,296 | 928 | 640 | 496 |
+| bars, clipping flex | 1,296 | 736 | 640 | 272 |
+| bars, `display: contents` | 1,424 | 1,424 | 640 | 496 |
+| cold and bars, stacking contexts | 912 / 928 | 912 / 928 | 304 / 512 | 304 / 496 |
+
+(The release "#3554" column is develop as #3614 started from, measured
+again: warm plain boxes read 272 there, not the 192 above.) What bounds the
+cold `display: contents` row now is not the collector: its spine is 320
+bytes in debug. A `display: contents` chain is the one shape whose layout
+and warm walk do not recurse per level, so
+`a_deep_contents_chain_is_hit_tested_cold_in_2_mib_of_stack` (in the same
+file as the 256-level tests) hit-tests 2,500 levels cold with 2 MiB of
+stack left; it overflowed before. It lays the chain out on a larger thread
+first: layout reads its results back down the element tree
+(`read_layout_results`), about 1,200 bytes a level in debug, which is the
+next bound on such a chain.
+
+### Where the paint walk's code lives (#3555)
+
+`crates/rinch-dom/src/paint/mod.rs` declares the modules, re-exports the
+public API (callers still write `rinch_dom::paint::compute_dirty_region` and
+the like), holds the per-paint thread-local registries and `paint_node`. The
+rest is one file per responsibility:
+
+| file | what |
+|---|---|
+| `dirty_region.rs` | `compute_dirty_region`, `compute_damage` and its variants, `NodeDamage`, `previous_painted_rect` |
+| `damage_walk.rs` | `compute_damage_impl`, the walk those entry points share |
+| `damage_reach.rs` | the subtree questions the walk asks (moved geometry, a paint-order change, escaping absolute boxes, negative-z hoisting) and `clip_chain_bounds` |
+| `ink_outsets.rs` | how far a node's ink reaches past its box (`own_ink_outsets`, `ink_outsets_in`) |
+| `clip_tracking.rs` | `ClipTrackingPainter`, the open-layer stack, `GroupLayer`, the clip and text-line cull rects |
+| `escaping_boxes.rs` | fixed and absolute boxes that escape clips: `FixedFloor`, `LiftedClips` |
+| `paint_cull.rs` | the render target and dirty region a paint culls against (`set_dirty_region`, `can_show`) |
+| `surface_frames.rs` | `RenderSurface` frames and host textures, and the per-paint registries that hand them in |
+| `viewport_frames.rs` | `data-viewport` holes, base-layer splits, the inline frame, the debug warnings, and the per-paint viewport registries |
+| `box_position.rs` | absolute position, the current and painted `Frame`, `painted_border_box` and its point maps (tests in `box_position/tests.rs`) |
+| `ifc_placement.rs` | an IFC root's content-box offset, which boxes their IFC draws |
+| `transform_compose.rs` | `compose_node_transform` |
+| `sequence_scopes.rs`, `sequence_entry.rs` | a stacking sequence's deferred bars and snapshot scope; painting one entry of it |
+| `held_highlights.rs` | highlight boxes held for their owner (#2666) |
+| `zero_box.rs` | whether a `0x0` box or a culled subtree can be skipped (`paints_nothing_within`) |
+
+`children.rs` and `node_paint/` hold the recursion itself (see "Stack depth of
+layout and paint" above).

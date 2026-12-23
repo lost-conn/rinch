@@ -102,6 +102,11 @@ pub(in crate::paint) struct PaintText<'a> {
     /// Where the text is filled in another colour or outlined (#2719);
     /// `None`, the common case, draws every glyph in its brush alone.
     pub(super) effects: Option<TextEffects>,
+    /// How far each line is drawn below where the layout puts it, by line
+    /// index, in layout units: a text control's device-scale lines put on
+    /// its 1x ones (#3800, `form_control::DeviceLines`). `None`, the common
+    /// case, draws every line where it is.
+    line_dy: Option<&'a [f64]>,
 }
 
 /// How each stretch of a text is filled and outlined (#2719): its element's
@@ -285,7 +290,7 @@ impl<'a> PaintLine<'a> {
             index,
             line,
             items: Vec::new(),
-            glyphs: Vec::new(),
+            glyphs: super::reuse::take(&super::reuse::LINE_GLYPHS),
             limit: None,
             bytes: std::cell::OnceCell::new(),
         }
@@ -437,6 +442,14 @@ impl<'a> PaintLine<'a> {
     }
 }
 
+/// The glyph buffer goes back to the thread's pool for the next text's line
+/// (#3316).
+impl Drop for PaintLine<'_> {
+    fn drop(&mut self) {
+        super::reuse::give(&super::reuse::LINE_GLYPHS, std::mem::take(&mut self.glyphs));
+    }
+}
+
 thread_local! {
     /// How many times paint collected a line's items ([`PaintLine::collect`]).
     static LINE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -483,7 +496,23 @@ impl<'a> PaintText<'a> {
             limits: Vec::new(),
             weight_synthesis_off: None,
             effects: None,
+            line_dy: None,
         }
+    }
+
+    /// Draw line `i` `dys[i]` layout units below where the layout puts it
+    /// (a line past the end of `dys` stays where it is).
+    pub(in crate::paint) fn set_line_dy(&mut self, dys: Option<&'a [f64]>) {
+        self.line_dy = dys;
+    }
+
+    /// How far line `index` is drawn below where the layout puts it, in
+    /// layout units ([`Self::set_line_dy`]).
+    pub(in crate::paint) fn line_dy(&self, index: usize) -> f64 {
+        self.line_dy
+            .and_then(|d| d.get(index))
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Fill and outline the text as `effects` says (#2719).

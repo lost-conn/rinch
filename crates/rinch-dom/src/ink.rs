@@ -35,12 +35,11 @@
 //! glyph at zero advance, and a face can give a base character that very
 //! glyph (cmap14 mapping `a` + U+FE00 to it, a GSUB ligature of `b` + U+200D
 //! into it), so no rule that reads the glyphs parley drew can tell which is
-//! which. The run is shaped again by harfrust, with parley's inputs but for
-//! the script (a parley run does not report its script, so harfrust guesses
-//! it from the run's characters; `ink/drawn.rs`, "The inputs"), and with
-//! `REMOVE_DEFAULT_IGNORABLES`, which deletes exactly the glyphs it would
-//! have hidden and changes no other; the glyphs left are what the characters
-//! drew. The same shaping without the flag must match what parley drew,
+//! which. The run is shaped again by harfrust, with parley's inputs (its
+//! script included, which the parley fork reports; `ink/drawn.rs`, "The
+//! inputs"), and with `REMOVE_DEFAULT_IGNORABLES`, which deletes exactly the
+//! glyphs it would have hidden and changes no other; the glyphs left are what
+//! the characters drew. The same shaping without the flag must match what parley drew,
 //! glyph for glyph, and each cluster with the flag must be whole clusters
 //! without it less only space glyphs; where either fails, nothing is set
 //! apart and every glyph parley drew counts, a stricter judgment, never a
@@ -120,11 +119,12 @@
 //!   draws nothing);
 //! - a **COLR** glyph, v0 or v1: a pixel the software painter's COLR painter
 //!   draws at that alpha (`paint::colr`; a layer's palette alpha times its
-//!   paint's). Vello's COLR drawing departs from the spec (#3153) and is not
-//!   modelled; it counts only for a paint graph Vello can be held to the
-//!   software painter's pixels for (`ink/colr.rs`, where every brush that
-//!   can reach a pixel must itself reach that alpha), and any other COLR
-//!   glyph is inkless;
+//!   paint's). Vello's COLR drawing is not modelled in general (it follows
+//!   the spec since #3153, and Chrome's pixels since #3592); it counts only
+//!   for a paint graph Vello can be held to the software painter's pixels
+//!   for (`ink/colr.rs`, #3565: fills whose every brush reaches that alpha
+//!   or none, clips, and composites in modes that keep ink, not too deeply
+//!   nested), and any other COLR glyph is inkless;
 //! - any **mask** the software painter rasterises: a pixel whose coverage or
 //!   alpha reaches it.
 //!

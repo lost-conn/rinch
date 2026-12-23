@@ -14,7 +14,7 @@ fn distinctive_props() -> WindowProps {
 
 #[test]
 fn window_props_survive_when_no_override_is_set() {
-    let resolved = resolve_window_props(distinctive_props(), None, None);
+    let resolved = resolve_window_props(distinctive_props(), WindowOverrides::default());
     assert_eq!(resolved.title, "From props");
     assert_eq!((resolved.width, resolved.height), (1024, 768));
 }
@@ -24,7 +24,13 @@ fn title_override_beats_the_window_props_title() {
     // Both titles are non-empty and different, so the assertion
     // distinguishes "override applied" from "override dropped" — a fixture
     // where they matched could not.
-    let resolved = resolve_window_props(distinctive_props(), Some("From title()".into()), None);
+    let resolved = resolve_window_props(
+        distinctive_props(),
+        WindowOverrides {
+            title: Some("From title()".into()),
+            ..Default::default()
+        },
+    );
     assert_eq!(resolved.title, "From title()");
     // The override touches nothing else.
     assert_eq!((resolved.width, resolved.height), (1024, 768));
@@ -32,7 +38,13 @@ fn title_override_beats_the_window_props_title() {
 
 #[test]
 fn size_override_beats_the_window_props_size() {
-    let resolved = resolve_window_props(distinctive_props(), None, Some((640, 480)));
+    let resolved = resolve_window_props(
+        distinctive_props(),
+        WindowOverrides {
+            size: Some((640, 480)),
+            ..Default::default()
+        },
+    );
     assert_eq!((resolved.width, resolved.height), (640, 480));
     assert_eq!(resolved.title, "From props");
 }
@@ -97,6 +109,24 @@ fn web_parts_carry_the_theme_and_the_menus() {
         bare.theme.primary_color,
         ThemeProviderProps::default().primary_color
     );
+}
+
+/// The GPU preference (#3364) reaches `run` as set, and is left unset (to
+/// `RINCH_GPU_PREFERENCE` and the default) otherwise. It sits beside, not in,
+/// the device choice: setting it leaves `gpu` empty, so the app keeps the
+/// software fallback.
+#[cfg(feature = "gpu-renderer")]
+#[test]
+fn the_gpu_preference_reaches_run_without_configuring_the_device() {
+    assert_eq!(App::new(component).into_startup().gpu_preference, None);
+    let startup = App::new(component)
+        .gpu_preference(crate::GpuPreference::HighPerformance)
+        .into_startup();
+    assert_eq!(
+        startup.gpu_preference,
+        Some(crate::GpuPreference::HighPerformance)
+    );
+    assert!(startup.gpu.is_none());
 }
 
 /// The GPU choice is one field, so the last of
@@ -239,6 +269,30 @@ fn title_tooltips_is_on_unless_turned_off() {
             .title_tooltips(false)
             .into_startup()
             .title_tooltips
+    );
+}
+
+/// `startup_focus_ring` reaches the startup (#3440): on unless turned off.
+#[test]
+fn startup_focus_ring_is_on_unless_turned_off() {
+    assert!(App::new(component).into_startup().startup_focus_ring);
+    assert!(
+        !App::new(component)
+            .startup_focus_ring(false)
+            .into_startup()
+            .startup_focus_ring
+    );
+}
+
+/// `release_startup_pages` reaches the startup (#3295): on unless turned off.
+#[test]
+fn release_startup_pages_is_on_unless_turned_off() {
+    assert!(App::new(component).into_startup().release_startup_pages);
+    assert!(
+        !App::new(component)
+            .release_startup_pages(false)
+            .into_startup()
+            .release_startup_pages
     );
 }
 
@@ -474,8 +528,7 @@ fn borderless_resizable_arms_the_default_resize_inset() {
             resize_inset: None,
             ..Default::default()
         },
-        None,
-        None,
+        WindowOverrides::default(),
     );
     assert_eq!(resolved.resize_inset, Some(8.0));
 }
@@ -491,8 +544,7 @@ fn an_explicit_resize_inset_is_never_overwritten() {
             resize_inset: Some(12.0),
             ..Default::default()
         },
-        None,
-        None,
+        WindowOverrides::default(),
     );
     assert_eq!(resolved.resize_inset, Some(12.0));
 }
@@ -506,8 +558,7 @@ fn a_decorated_window_gets_no_resize_inset() {
             resize_inset: None,
             ..Default::default()
         },
-        None,
-        None,
+        WindowOverrides::default(),
     );
     assert_eq!(resolved.resize_inset, None);
 }
@@ -521,8 +572,39 @@ fn a_fixed_size_borderless_window_gets_no_resize_inset() {
             resize_inset: None,
             ..Default::default()
         },
-        None,
-        None,
+        WindowOverrides::default(),
     );
     assert_eq!(resolved.resize_inset, None);
+}
+
+/// #3296: `.min_size()` / `.max_size()` reach the window's props, over what
+/// `window_props` carried, in either call order; unset, the props' own
+/// limits stay.
+#[test]
+fn min_and_max_size_reach_the_props_in_either_order() {
+    let carried = WindowProps {
+        min_size: Some((10.0, 20.0)),
+        max_size: Some((3000.0, 4000.0)),
+        ..distinctive_props()
+    };
+    let before = App::new(component)
+        .min_size(1180.0, 1060.0)
+        .max_size(2400.0, 1600.0)
+        .window_props(carried.clone())
+        .into_startup();
+    let after = App::new(component)
+        .window_props(carried.clone())
+        .min_size(1180.0, 1060.0)
+        .max_size(2400.0, 1600.0)
+        .into_startup();
+    for startup in [&before, &after] {
+        assert_eq!(startup.props.min_size, Some((1180.0, 1060.0)));
+        assert_eq!(startup.props.max_size, Some((2400.0, 1600.0)));
+        assert_eq!(startup.props.title, "From props", "nothing else moves");
+    }
+    let kept = App::new(component).window_props(carried).into_startup();
+    assert_eq!(kept.props.min_size, Some((10.0, 20.0)));
+    assert_eq!(kept.props.max_size, Some((3000.0, 4000.0)));
+    let none = App::new(component).into_startup();
+    assert_eq!((none.props.min_size, none.props.max_size), (None, None));
 }

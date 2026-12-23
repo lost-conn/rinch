@@ -195,7 +195,13 @@ left as it is. An edit inside one cell is not checked against the tables around 
 it costs nothing in their size. A range from text inside a cell to text outside the
 table (a drag out of the table) is deleted, typed and pasted over as ProseMirror does
 (#1930): what is left of the textblock it ends in joins the one it starts in, and the
-rows the edit left short are padded. The repair runs in the `Transaction` methods that replace the selection
+rows the edit left short are padded. A range from outside a table into a cell keeps
+the cell and the text after the range in it, as Chrome does (#3680): the rows before
+it go, and the cells before it in its row are emptied. A range out of a cell to
+text after the table empties the cells after its start in its row and drops the rows
+after it (#3705); a deletion joins the text after the range to the cell's, also
+from a quote or list after the table, which goes if nothing else is left in it. A cell that
+held only a rule is emptied to an empty paragraph (#3707). The repair runs in the `Transaction` methods that replace the selection
 (`delete_selection`, `replace_selection`, `insert_text`, `replace_selection_with`,
 `insert_block`), which every built-in command and the handle's typing and paste use.
 **A transaction an app builds from the position methods (`delete`, `replace`,
@@ -522,7 +528,7 @@ fn decorations(&self, state: &EditorState) -> DecorationSet {
   paragraph made a heading), and change with no document change when a
   transaction changes only what the plugin answers.
 - **Sibling selectors** (`p.folded + p`, `~`) work on the desktop and on the
-  web. `:has()` does not work on the desktop.
+  web, and so does `:has()` (on the desktop since #3551).
 
 A class that hides a block does not move the caret out of it or stop an edit
 reaching it; a plugin that hides content keeps the selection out itself.
@@ -1116,7 +1122,17 @@ any `add_plugin`), so set it before content is typed; the prop does.
 
 ### Tab
 
-Tab and Shift+Tab are what `set_tab_behavior(TabBehavior)` (or
+**An editable editor is a Tab stop** with no `tabindex`, in tree order at `0`,
+as a Chrome `contenteditable` is (#3470, #3474): Tab from the control before it
+gives it the keyboard. A [read-only](#read-only) editor is not, as a non-editable
+element is not in Chrome; give its container a `tabindex` to make it one. An
+explicit `tabindex` always wins: `"-1"` takes an editable editor out of the
+order, a positive value orders it as it would any element. On the web the
+container carries the implied `tabindex="0"` in the page (the browser walks the
+order), but `get_attribute("tabindex")` still answers `None` for it, as on the
+desktop, which writes none.
+
+Once the editor has the keyboard, Tab and Shift+Tab are what `set_tab_behavior(TabBehavior)` (or
 `Editor { tab_behavior: … }`) says:
 
 | `TabBehavior` | Tab / Shift+Tab |
@@ -1421,28 +1437,9 @@ the page body, as a browser's own `blur()` does.
 Effects queued by a signal write earlier in the same handler run before the blur, as
 they do before any `NodeHandle` call, so `open.set(false); editor.blur()` leaves
 nothing focused even when the closing overlay hands focus back to the editor. A
-composition in progress ends with the blur, is committed into the document it was
-begun in, and leaves no preedit behind.
-
-**A composition in progress is in no document.** Its text is drawn over the document
-and written when the composition ends. A press anywhere, the keyboard leaving the editor
-or the window, and the window's close button all end it as a commit, before the app hears
-of them. Code that reads the document or replaces it from anything else (a key handler, a
-timer, a message) ends it first:
-
-```rust
-editor.finish_composition();          // the text is in the document, on_change has run
-save(editor.to_html());
-editor.load_html(&next_chapter);
-```
-
-An app that reacts to typing (hides its toolbars, brings the pane forward) can ask
-`rinch::editor::composition_left()` in `on_change`: `true` when the edit is only the
-runtime writing out a composition the user left.
-
-`finish_composition` answers whether there was one, keeps the keyboard, and does nothing when nothing is
-being composed. `load_doc`/`load_html` over a composition in progress drop its text on
-desktop, never carry it into the new document.
+composition in progress ends with the blur and leaves no preedit behind: the web
+commits it (the browser's `compositionend` reaches the editor before it lets go),
+desktop drops it.
 
 All three are **no-ops before the editor is mounted**, and nothing is remembered for the
 mount: call them after the `Editor {}` has rendered.
@@ -1942,7 +1939,12 @@ then **fitted** to the caret, as ProseMirror and TipTap do it:
 - **In a code block** the paste is the clipboard's plain text, exactly, line breaks
   included.
 - **Over a selection** the selected content is removed first; a selection of a whole
-  line counts as an empty line.
+  line counts as an empty line. A selection that ends in a quote, a list item or a
+  table cell it does not start in leaves that quote, item or cell around the text
+  after it, as Chrome does: in a quote the pasted last paragraph joins that text, and
+  an item or a cell keeps it apart. One that starts in a quote, item or cell its end
+  is not in keeps the paste there: the last pasted paragraph leaves a quote to join the
+  text after the selection, and nothing leaves an item or a cell.
 
 Copying from inside a list copies the list around the selected items, so the same
 kind of list arrives wherever it is pasted, in rinch or elsewhere. A selection inside
@@ -2071,6 +2073,11 @@ or a closed `<details>` is read, and whitespace is kept as written.
   around the blocks inside it (the first part keeps them). Nothing overflows, and
   reading stays linear in the size of the input. A document nested deeper than that does
   not read back as itself from its own HTML — the same lines, less nesting.
+  The paste itself is held to the same limit where it lands (#3484): pasted into a
+  caret already 150 containers deep, it keeps 42 more levels and flattens the rest
+  the same way. Editing stops there too: *wrap in quote*, `sinkListItem` (Tab in a
+  list) and the `> ` / `- ` input rules do nothing once they would nest past 192,
+  so a document an editor saves always loads back.
 
 What the applications people paste from write, and how it reads:
 
@@ -2518,9 +2525,9 @@ lives at `examples/collab-editor-demo/src/main.rs`.
 
 **Outbound stalls: an out-of-scope edit, and how it un-sticks.** The local edit that
 was refused is still in *your* document — only the CRDT declined it — so from that
-moment your editor holds content collaboration cannot express. Outbound is
-**stalled**: that edit and every one after it stays local, while inbound keeps
-working normally and the shared document stays healthy.
+moment your editor holds content collaboration cannot express (a task list, say).
+Outbound is **stalled**: that edit and every one after it stays local, while
+inbound keeps working normally and the shared document stays healthy.
 
 `collab_outbound_stall()` reports it. Unlike `collab_take_error()`, which is a
 one-shot event you take and clear, this is the *state* — `Some(err)` for as long as
@@ -2542,13 +2549,16 @@ while stalled is lost (issue #220).
 This is not `SessionPoisoned` and needs no rejoin — see the next paragraph for that.
 
 **Errors: transient vs poisoned.** Most collaboration errors are *transient*: an
-undecodable blob from the transport, a local edit outside the staged scope, or a
+undecodable blob from the transport (including an update whose values nest arrays
+or maps more than 256 deep, which yrs refuses to decode so that nothing overflows
+the stack, #3640), a local edit outside the staged scope, or a
 rebuild still waiting on an out-of-order delta's missing dependency — the session
 keeps collaborating, and `collab_take_error()` tells you what was refused. One
 class is not: inbound bytes that, once integrated, leave the shared CRDT document
 **unprojectable with nothing pending that could cure it** (e.g. bytes from a
-foreign, non-rinch yrs document, or a peer delta carrying content this build
-cannot read back). yrs has no rollback, so such a session cannot receive — and,
+foreign, non-rinch yrs document, a peer delta carrying content this build
+cannot read back, or containers nested more than 192 deep, which the read
+refuses so that nothing overflows the stack, #3475). yrs has no rollback, so such a session cannot receive — and,
 before issue #196, it would keep *broadcasting* while receiving nothing, silently
 partitioning the peers. The session now **poisons** itself instead: sticky
 `CollabError::SessionPoisoned` on every affected call, in **both** directions
@@ -2642,9 +2652,8 @@ check that `offset.branch` is the `text` of a block still under the `content` ro
 `offset.index` counts UTF-16 code units, like every index of this document, **but only
 if you built your `yrs::Doc` for it.** The offset unit belongs to each `Doc` and is not
 carried in the bytes, and `Doc::new()` defaults to `OffsetKind::Bytes`, under which
-`get_offset` gives a number in neither unit once the text has been edited (7 where the
-UTF-16 answer is 4, after typing `😀ö ` before the position). Build the replica the way
-the adapter builds its own:
+`get_offset` counts UTF-8 bytes instead (7 where the UTF-16 answer is 4, after typing
+`😀ö ` before the position). Build the replica the way the adapter builds its own:
 
 ```rust
 use yrs::{Doc, OffsetKind, Options};

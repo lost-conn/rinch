@@ -64,10 +64,10 @@
 //! tree without telling anyone. Enumerated, because the useful thing to know is
 //! which of them *could* land in or take a node out of a registered container:
 //!
-//! - **Root mounts into `<body>`** — `rinch/src/app/mod.rs`, two in
+//! - **Root mounts into `<body>`** — `rinch/src/app/document_lifecycle.rs`, two in
 //!   `rinch-web/src/lib.rs` (one of them the teardown `remove_node`), four in
-//!   `rinch/src/menu/app_menu_bar.rs` — and one *detached* span/text pair in
-//!   `render_scope.rs`. None of these can reach inside a container: a container
+//!   `rinch/src/menu/app_menu_bar/mod.rs` — and one *detached* span/text pair in
+//!   `render_scope/nodes.rs`. None of these can reach inside a container: a container
 //!   is never the body, and the detached pair has no parent yet.
 //! - **`rinch/src/app/select_widget.rs`'s popup teardown**, which `remove_node`s
 //!   a panel and a backdrop it mounted into `<body>` itself. Same reason.

@@ -31,11 +31,16 @@ fn reactive_shadows(
     ctx: &DomCodegenContext,
 ) -> (TokenStream2, TokenStream2) {
     let caps = collect_capture_idents(closure.unwrap_or(value));
-    let site = ctx.site_shadows(&caps, &no_siblings());
     let fire = match closure {
         Some(closure) if is_move_closure(closure) => shadow_clones(caps.iter()),
         _ => quote! {},
     };
+    // The effect as it captures: the per-fire shadows take a whole binding.
+    let effect = match closure {
+        Some(closure) => quote! { move || { #fire (#closure)() } },
+        None => quote! { move || (#value) },
+    };
+    let site = ctx.site_shadows(&effect, &caps, &no_siblings());
     (site, fire)
 }
 
@@ -243,7 +248,9 @@ pub fn generate_attr_code(
                         #site
                         __scope.create_effect(move || {
                             #fire
-                            #handle_var.write_attribute(#name, &::std::string::ToString::to_string(&(#closure)()));
+                            rinch::core::dom::with_formatted(&(#closure)(), |__v| {
+                                #handle_var.write_attribute(#name, __v)
+                            });
                         });
                     }
                 }
@@ -256,7 +263,9 @@ pub fn generate_attr_code(
                         let #handle_var = #elem_var.clone();
                         #site
                         __scope.create_effect(move || {
-                            #handle_var.write_attribute(#name, &::std::string::ToString::to_string(&#value));
+                            rinch::core::dom::with_formatted(&#value, |__v| {
+                                #handle_var.write_attribute(#name, __v)
+                            });
                         });
                     }
                 }
@@ -302,9 +311,10 @@ pub fn generate_shorthand_code(
                                 #site
                                 __scope.create_effect(move || {
                                     #fire
-                                    let __val = ::std::string::ToString::to_string(&(#closure)());
-                                    let __resolved = rinch::core::resolve_spacing(&__val);
-                                    #handle_var.set_style(#css_prop, &__resolved);
+                                    rinch::core::dom::with_formatted_spacing(
+                                        &(#closure)(),
+                                        |__v| #handle_var.set_style(#css_prop, __v),
+                                    );
                                 });
                             }
                         }
@@ -364,7 +374,9 @@ pub fn generate_style_code(
                 #site
                 __scope.create_effect(move || {
                     #fire
-                    #binding_var.apply(&#handle_var, &::std::string::ToString::to_string(&(#closure)()));
+                    rinch::core::dom::with_formatted(&(#closure)(), |__v| {
+                        #binding_var.apply(&#handle_var, __v)
+                    });
                 });
             }
         }
@@ -378,7 +390,9 @@ pub fn generate_style_code(
                 let mut #binding_var = rinch::core::StyleProp::default();
                 #site
                 __scope.create_effect(move || {
-                    #binding_var.apply(&#handle_var, &::std::string::ToString::to_string(&#value));
+                    rinch::core::dom::with_formatted(&#value, |__v| {
+                        #binding_var.apply(&#handle_var, __v)
+                    });
                 });
             }
         }
@@ -407,23 +421,18 @@ pub fn generate_class_code(
         quote! {
             {
                 let #handle_var = #result_var.clone();
-                let #prev_var = ::std::cell::RefCell::new(String::new());
+                let mut #prev_var = ::std::string::String::new();
                 #site
                 __scope.create_effect(move || {
                     #fire
-                    let __old = #prev_var.borrow().clone();
-                    if !__old.is_empty() {
-                        for __c in __old.split_whitespace() {
-                            #handle_var.remove_class(__c);
-                        }
-                    }
-                    let __new_class = ::std::string::ToString::to_string(&(#closure)());
-                    if !__new_class.is_empty() {
-                        for __c in __new_class.split_whitespace() {
-                            #handle_var.add_class(__c);
-                        }
-                    }
-                    *#prev_var.borrow_mut() = __new_class;
+                    rinch::core::dom::with_formatted(&(#closure)(), |__new| {
+                        // Last run's classes off, this run's on, in one write
+                        // and none when that changes nothing.
+                        #handle_var.replace_classes(&#prev_var, __new);
+                        // What this run added is what the next one takes off.
+                        #prev_var.clear();
+                        #prev_var.push_str(__new);
+                    });
                 });
             }
         }
@@ -434,22 +443,17 @@ pub fn generate_class_code(
         quote! {
             {
                 let #handle_var = #result_var.clone();
-                let #prev_var = ::std::cell::RefCell::new(String::new());
+                let mut #prev_var = ::std::string::String::new();
                 #site
                 __scope.create_effect(move || {
-                    let __old = #prev_var.borrow().clone();
-                    if !__old.is_empty() {
-                        for __c in __old.split_whitespace() {
-                            #handle_var.remove_class(__c);
-                        }
-                    }
-                    let __new_class = ::std::string::ToString::to_string(&#value);
-                    if !__new_class.is_empty() {
-                        for __c in __new_class.split_whitespace() {
-                            #handle_var.add_class(__c);
-                        }
-                    }
-                    *#prev_var.borrow_mut() = __new_class;
+                    rinch::core::dom::with_formatted(&#value, |__new| {
+                        // Last run's classes off, this run's on, in one write
+                        // and none when that changes nothing.
+                        #handle_var.replace_classes(&#prev_var, __new);
+                        // What this run added is what the next one takes off.
+                        #prev_var.clear();
+                        #prev_var.push_str(__new);
+                    });
                 });
             }
         }
@@ -519,10 +523,13 @@ mod event_and_fn_prop_tests {
     fn every_supported_event_generates_a_handler() {
         for (name, attr) in [
             ("onclick", "data-rid"),
+            ("ondblclick", "data-ondblclick"),
             ("oninput", "data-oninput"),
             ("onchange", "data-onchange"),
             ("onsubmit", "data-onsubmit"),
             ("onscroll", "data-onscroll"),
+            ("onscrollsnapchange", "data-onscrollsnapchange"),
+            ("onscrollsnapchanging", "data-onscrollsnapchanging"),
             ("onfiledrop", "data-onfiledrop"),
             ("ondropfiles", "data-ondropfiles"),
             ("onfiledragenter", "data-onfiledragenter"),
@@ -559,7 +566,7 @@ mod event_and_fn_prop_tests {
     /// handler. It is a compile error now, naming the supported events.
     #[test]
     fn an_unsupported_event_is_a_compile_error_not_a_click() {
-        for name in ["ondblclick", "onkeypress", "onresize"] {
+        for name in ["onkeypress", "onresize", "ondoubleclick"] {
             let out = codegen(&format!("div {{ {name}: || {{}} }}"));
             assert!(is_error(&out), "{name}: {out}");
             assert!(!out.contains("\"data-rid\""), "{name}: {out}");

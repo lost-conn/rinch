@@ -62,7 +62,11 @@ pub(super) fn generate_event_code(
             // iteration's for an ancestor-scope value (issue #223). Only a
             // `move` closure captures by value; anything else is left alone.
             let handler_shadows = if is_move_closure(handler) {
-                ctx.site_shadows(&collect_capture_idents(handler), &no_siblings())
+                ctx.site_shadows(
+                    &quote! { #handler },
+                    &collect_capture_idents(handler),
+                    &no_siblings(),
+                )
             } else {
                 quote! {}
             };
@@ -98,6 +102,17 @@ pub(super) fn generate_event_code(
                         #handler_shadows
                         let __handler_id = __scope.register_scroll_handler(#owned);
                         #elem_var.set_attribute("data-onscroll", &__handler_id.0.to_string());
+                    }
+                }
+            } else if event_name == "onscrollsnapchange" || event_name == "onscrollsnapchanging" {
+                // Scroll snap events (issue #3694) take `Fn(SnapEvent)`.
+                let data_attr = crate::events::event_attribute(&event_name)
+                    .expect("both snap events are in HTML_EVENTS");
+                quote! {
+                    {
+                        #handler_shadows
+                        let __handler_id = __scope.register_snap_handler(#owned);
+                        #elem_var.set_attribute(#data_attr, &__handler_id.0.to_string());
                     }
                 }
             } else if event_name == "onkeydown" || event_name == "onkeyup" {
@@ -171,6 +186,7 @@ fn owned_handler(ctx: &DomCodegenContext, event_name: &str, handler: &syn::Expr)
     let method = match event_name {
         "oninput" | "onchange" => "input",
         "onscroll" => "scroll",
+        "onscrollsnapchange" | "onscrollsnapchanging" => "snap",
         "onkeydown" | "onkeyup" => "key",
         "onwheel" => "wheel",
         "onfiledrop" => "file_drop",

@@ -1,7 +1,11 @@
 # Taffy over rinch's own storage (scope, 2026-12-07)
 
-Status: **the port is under way, by Joe's decision (2026-12-07), one stage
-per PR through `develop`; stage 1 done.** Stage 0 found the memory saving
+Status: **the port is complete (2026-12-08): stages 1 to 4 landed, one
+stage per PR through `develop`, by Joe's decision (2026-12-07).** rinch-dom
+keeps no `TaffyTree` and no Taffy id beside its own layout tree; what it
+saved is in "Stage 4" below and in `docs/internals/memory.md`. The one
+follow-up the port opens, `calc()` through `resolve_calc_value` in place of
+`calc_layout.rs`'s second pass, is its own PR (see "Why"). Stage 0 found the memory saving
 alone under this page's bar (see "Stage 0: what it measured"), but the port
 was chosen for more than that: apps with tens or hundreds of thousands of
 nodes, where Taffy's doubling slack and the remaining per-node bytes
@@ -30,13 +34,13 @@ still keeps a second tree for Taffy:
 - `NodeTree::taffy_map` (`HashMap<taffy::NodeId, RawNodeId>`, `tree.rs:77`),
   `Node::taffy_id` (`node_struct.rs:129`), and `IfcState::ifc_measure_leaves`.
 - The rounded `Layout` is copied into `Node::layout` after layout
-  (`read_layout_results`, `layout_engine.rs:1862`), so it is held twice. But
+  (`read_layout_results`, `layout_engine/read_back.rs`), so it is held twice. But
   about 40 non-test sites still read it from Taffy (`taffy.layout(id)`, which
   returns the rounded copy since rinch leaves rounding on), several of them
   **in the middle of a layout**, before `Node::layout` is filled:
   `calc_layout.rs:417` between its two passes, `out_of_flow/place.rs:275`,
-  `out_of_flow/mod.rs:428`, `static_position.rs` (3), `table_layout.rs` (3),
-  `list_marker.rs` (4), `webkit_box.rs:1501` and ~17 in `ifc.rs`; and after
+  `out_of_flow/mod.rs:428`, `static_position.rs` (3), `table_layout/captions.rs` (3),
+  `list_marker.rs` (4), `webkit_box.rs:1501` and ~17 in `ifc/`; and after
   layout `paint/scrollbar/{extents,measure}.rs`, `node/painted.rs`,
   `dom_impl/layout/offset.rs`.
 
@@ -114,21 +118,23 @@ From mapping rinch-dom (file:line under `crates/rinch-dom/src/`):
 
 1. **The layout tree is not the DOM tree**, and today its shape exists only as
    Taffy edges. Divergences: `display: contents` splicing
-   (`layout_engine.rs:2400-2490`); anonymous block boxes in `run_boxes`
-   (`ifc.rs:7150-7215`); inline content of an IFC detached, with the IFC root
+   (`layout_engine/display_contents.rs`, `sync_display_contents`); anonymous block boxes in `run_boxes`
+   (`ifc/anon_box_create.rs:260-325`); inline content of an IFC detached, with the IFC root
    a leaf or a measure leaf at index 0 that has no rinch node
-   (`ifc.rs:8280-8330`, `node/payload.rs:153-178`); hoisted out-of-flow boxes
-   (`layout_engine.rs:3375-3420`); tables as grids with rows as `contents`;
+   (`ifc/setup.rs:425-475`, `node/payload.rs:153-178`); hoisted out-of-flow boxes
+   (`layout_engine/taffy_children.rs`, `collect_taffy_contribution`); tables as grids with rows as `contents`;
    outside list markers; blank runs as `Display::None`; atomic inline roots laid
-   out as separate roots (`ifc.rs:10330`). `taffy.parent()` is used as the
+   out as separate roots (`ifc/atomic_root.rs:35`). `taffy.parent()` is used as the
    source of truth for some of these (#591).
 2. **The Taffy `Style` is scratch state.** Of ~29 non-test `set_style` sites,
    ~8 are the cascade and creation writers and ~21 rewrite the style after the
    cascade: calc resolution (`calc_layout.rs:234-485`), table columns
-   (`table_layout.rs:1249-1800`, 6), out-of-flow resolution
+   (`table_layout/{rebuild,borders,blank_runs}.rs`, 6), out-of-flow resolution
    (`out_of_flow/resolve.rs`, 2), floats (2), `display: contents`
-   (`layout_engine.rs:2522`), the atomic-inline width pin and unpin
-   (`ifc.rs:7758` and `10806-12202`, 9). The stored style is also the diff
+   (`layout_engine/display_contents.rs`, `sync_display_contents`), the atomic-inline width pin and unpin
+   (`ifc/split_inlines.rs:114` and the atomic-inline modules
+   `ifc/inline_block_measure.rs` to `ifc/build_inline_layout.rs:36`, 9). The
+   stored style is also the diff
    baseline (`style_resolution/taffy_sync/taffy_write.rs`).
 3. **Borrowing.** The measure closure reads `tree.nodes` and mutates font and
    text caches; Taffy's trait object needs `&mut` for layouts and caches. Those
@@ -194,14 +200,16 @@ reads (`parent`, `children`, `child_count`, `child_at_index`) are answered
 from rinch's side; the same names on Taffy are shadowed, so the #591-style
 readers of `taffy.parent()` now read rinch's tree. Each Taffy node's context
 is its `LayoutBoxId` (8 bytes where the `NodeContext` was 16), the way back
-from a Taffy id to its box; the measure functions get the box's
+from a Taffy id to its box (since stage 3, an index on rinch's side, and
+Taffy's nodes carry no context); the measure functions get the box's
 `NodeContext` from the side table. `NodeTree::layout_tree_violations`
 (lines `L count`, `L context`, `L children`, `L parent`, `L names`,
 `L freed`, `L taffy_id`, `L leaf`) is part of `tree_check_verdict`, so
 `RINCH_TREE_CHECK=1` fails on any disagreement after every layout. Cost:
 see `memory.md`, "The layout tree beside Taffy" (stage 4 pays it back).
 
-Left for stage 2 and later: `Node::taffy_id` and
+Left for stage 2 and later (both gone in stage 4 part 2, with `L taffy_id`
+and `L leaf`): `Node::taffy_id` and
 `IfcState::ifc_measure_leaves` still name Taffy nodes beside the side table
 (the check ties them to it); each `NodeContext` still names its node, which
 the box id now also says; child lists are kept for every box, not only for
@@ -212,6 +220,34 @@ Taffy style into an explicit per-box override (resolved calcs, table column
 widths, out-of-flow insets, the atomic width pin), so the Taffy style is a
 pure function of `ComputedStyle` plus overrides. Still stored in `TaffyTree`;
 a tree check asserts stored == recomputed.
+
+*Done* (`crates/rinch-dom/src/node/layout_tree/overrides.rs`, `styles.rs`;
+`style_resolution/taffy_base.rs`, `style_check.rs`; the mechanism is
+described in `docs/internals/layout-and-style-invalidation.md`, "A box's
+Taffy style: base and overrides"). `LayoutTree` has no plain `set_style`
+any more. Each write is a **base** write (`set_base_style`, or the cascade's
+`sync_composed_taffy_style`, which composes the base with the out-of-flow
+bake), an **override** of some fields (`override_style`, recorded per field,
+last write wins, with its source: out-of-flow, calc, inset, table border,
+display, contain), or a **pin** an atomic inline's measure puts back before
+it returns (`set_pinned_style` / `restore_pinned_style`). The base is a
+function of the box's kind and its node (`base_taffy_style`). A table's
+column widths turned out to be base, not an override: `taffy_style_from_computed`
+already applies the table's records, and a rebuild writes them over the
+stored style (`restyle_over_base`). `RinchDocument::taffy_style_violations`
+(`S style` lines) is part of `tree_check_verdict`, so `RINCH_TREE_CHECK=1`
+fails on any stored style that is not its base with its overrides after a
+layout. Boxes of detached subtrees are skipped, since no cascade visits
+them. The check found one stale style, now fixed: a failed `<img>` whose
+reload decoded kept its failure's style and stayed stretched in a grid.
+Layout and the perf baselines are unchanged.
+
+Left for stage 3: the style is still stored in full in `TaffyTree`, with
+the overrides in a map beside it (`LayoutTree::overrides`). A trait
+implementation can serve the base as a borrowed view and the overrides on
+top, rather than storing both. Pins still write the stored style for the
+length of a measure. The trait implementation can hand the pinned width
+to the compute instead. The stage 1 leftovers above still stand.
 
 **Stage 3: the trait implementation.** Implement `TraversePartialTree`,
 `LayoutPartialTree`, `CacheTree`, `RoundTree` and the block/flex/grid
@@ -225,17 +261,107 @@ returns). Port the fork glue listed above. Run it
 and rounded layouts on every test, then switch `run_taffy` and
 `compute_atomic_inline_root` to it.
 
+*Done* (`crates/rinch-dom/src/node/layout_tree/view.rs`, `results.rs`).
+`LayoutView` implements `TraversePartialTree`, `TraverseTree`,
+`LayoutPartialTree`, `CacheTree` and the block, flex and grid container
+traits over `LayoutBoxes`: a box is named to Taffy's algorithms by its
+`LayoutBoxId`'s bits, so finding it is an index into the slot table, and the
+measure is still handed the box's `TaffyTree` node, which is what rinch's
+measures compare against `Node::taffy_id`. Each box's `Cache`, unrounded
+`Layout` and parent rounding origin (`BoxLayoutState`, 216 bytes) live in the
+box's own entry, so each read the algorithms make of a box is one lookup; the
+slot holds the entry boxed (280 bytes a box, 8 a slot), so a slot with no box
+still pays only a pointer. A first version kept the states in a dense table
+beside the slots, an index a slot, and found a box from a Taffy id through
+Taffy's node context, a `SparseSecondaryMap` (SipHash) under `std`: the Perf
+job measured +4 to +7.5% instructions on ten benchmarks, a second lookup on
+every cache and layout access and a hash on every read by Taffy id. The way
+back from a Taffy id is now an index on rinch's side
+(`LayoutBoxes::box_of_taffy`, 8 bytes a Taffy slot), and Taffy's nodes carry
+no context. The
+rounded layout is not stored: as in the fork's `TaffyTree` since 5d, it is
+computed when read from the unrounded layout and the parent's rounding origin,
+recorded down the subtree after each compute. Styles are lent from
+`TaffyTree`'s storage as `&Style`, the very view `TaffyTree`'s own
+`TaffyView` hands the algorithms, so every defaulted method of the fork's
+*style* traits answers as before. Of the *tree* traits' defaulted methods,
+the four `TaffyView` overrides are overridden, each with a test that fails if
+the default returns (`view_tests.rs`): the table baseline cache,
+`leaf_places_preceding_floats`, `compute_block_child_layout` (with the cache
+bypass beside floats) and `resolve_calc_value` (`0.0`, as rinch builds Taffy
+without `calc`; it is never called). Every edit that dirties a Taffy node
+dirties its box through the same upward walk (`LayoutBoxes::mark_dirty`).
+`run_taffy` and `compute_atomic_inline_root` lay out through it
+(`LayoutTree::compute_layout_with_block_measure`). The layout reads
+(`layout`, `unrounded_layout`, `dirty`) are shadowed on `LayoutTree`, as the
+shape reads were in stage 1, so all of their readers read rinch's state,
+mid-layout ones included (the state is written by each compute, an atomic
+inline root's too); the per-node readers (`read_back.rs`, paint's content
+insets, the scroller extents, `painted::unrounded_rect`) read by node id
+(`LayoutTree::node_layout`), without the lookup through Taffy's ids.
+
+*Changed from the plan:* the view is **not** run beside `TaffyTree` on every
+layout under `RINCH_TREE_CHECK`. A compute's measures are not pure: they bump
+the perf counters the baselines pin exactly, fill the IFC measure cache and
+the text-layout and atomic-inline caches, set `containing_block_height_definite`
+on nodes, and place floats through the `BlockContext`. A second compute per
+layout would change what it checks, and replaying the first one's measure
+results cannot reproduce the floats they placed. The parity is shown instead
+by (1) a differential test, `the_view_lays_random_trees_out_as_taffy_tree_did`,
+which lays random trees (block, flex, grid, flow-root and hidden boxes,
+floats, clears, absolute boxes, measured leaves, fractional sizes) out both
+ways with a pure measure, through random edits (styles, contexts, moves,
+`mark_dirty`), and asserts the same measure calls in the same order, the same
+rounded and unrounded layouts, and the same dirty flags after every edit
+(dropping a dirty mark or the float cache bypass fails it); and (2) the whole
+suite under `RINCH_TREE_CHECK=1` with layouts and the perf counter baselines
+exact, which count measure calls and cache hits, so a cache that diverged
+would move them. `TaffyTree`'s own layout compute is kept only for that test
+(`compute_layout_with_taffy_tree`).
+
+Left for stage 4: `TaffyTree` still stores the styles, the shape and, unused,
+its own layout slots and caches, so until it goes each box pays for layout
+state twice (`mem-probe --nodes`: +211 to +327 bytes a DOM node, see
+`memory.md`, "Layout state in the layout tree"); pins still write the stored style for the length of a measure;
+the remaining readers still name boxes by `Node::taffy_id` (stage 4 part 2
+removed it).
+
 **Stage 4: remove `TaffyTree`.** Delete `NodeTree::taffy`, `taffy_map`,
 `taffy_id` and `ifc_measure_leaves`'s Taffy ids; port the
 test references to the side table; measure before → after, and update
 `memory.md` (row 5b) and `dependencies.md` ("Taffy Fork").
 
+*Status, part 1 (PR #3237):* rinch-dom keeps no `TaffyTree` and builds
+Taffy without `taffy_tree`. Each box holds its style (`stored_style.rs`, the
+fork's fix 5b moved into rinch), a box's `taffy::NodeId` is its
+`LayoutBoxId` bits (`view_node`), and the pins write the box's own stored
+style. `TaffyError` gave way to `LayoutError`. The differential guarantee is
+kept by a test-only oracle (`layout_tree/oracle.rs`, `Mirrored`): every edit
+of the random test, overrides and pins included, goes to the layout tree and
+to a `TaffyTree` alike, and both lay the trees out (the dev-dependency keeps
+`taffy_tree` for it alone). `LayoutBoxes` trims its vacant tail like
+`NodeSlab` (#3233). Memory: `memory.md`, "No `TaffyTree`" (297 to 469 bytes a
+DOM node laid out).
+
+*Status, part 2 (PR #3239):* no Taffy id is kept beside the layout tree.
+`Node::taffy_id` (16 bytes a node, always the node's own id since part 1) is
+gone: a node's box is named by the node's id, and whether it has one is
+whether the tree holds it (`LayoutTree::taffy_of_node`, an index into the
+slot table). `IfcState::ifc_measure_leaves` is gone too: a measure leaf is
+named by its root (`LayoutBoxId::measure_leaf`), and the layout tree's own
+leaf table answers which roots have one (`LayoutTree::measure_leaf_of`,
+`measure_leaf_roots`). With nothing beside the tree to disagree with it,
+the check's `L taffy_id` and `L leaf` lines went; `L freed` now also names
+a measure leaf whose IFC root is freed. `size_of::<Node>()` is 672 bytes in
+a release build (688 before), 680 in a debug one (696). Memory:
+`memory.md`, "No Taffy ids beside the layout tree".
+
 ## Risks
 
 - Stages 1–2 touch the IFC and out-of-flow structure code, the most
-  intricate code in rinch-dom (`ifc.rs` is 14,969 lines). The dual-tree checks
-  are what make it safe; they must run in CI (`RINCH_TREE_CHECK=1`) for the
-  whole transition.
+  intricate code in rinch-dom (the `ifc/` module is about 15,200 lines
+  over 45 files). The dual-tree checks are what make it safe; they must
+  run in CI (`RINCH_TREE_CHECK=1`) for the whole transition.
 - Performance: the trait implementation must not add lookups to the hot path;
   the perf baselines and the `Perf` job judge it.
 - Stage 0 put the saving at about 200 bytes a DOM node, under the 300 bar:

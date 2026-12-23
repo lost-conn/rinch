@@ -4,8 +4,9 @@
 //! projects the model onto the page's real DOM via [`WebDocument`](crate::WebDocument);
 //! the container is deliberately **not** `contenteditable`. This module is the platform
 //! half the desktop runtime provides on its side: it turns browser keyboard / pointer /
-//! clipboard events into [`EditorHandle`] calls, mirroring `dispatch_new_editor_key` and
-//! `try_new_editor_click` in the desktop `app::event_dispatch`. The renderer-agnostic
+//! clipboard events into [`EditorHandle`] calls, mirroring the desktop's
+//! `dispatch_new_editor_key` (`app::editor_keys`) and `try_new_editor_click`
+//! (`app::editor_pointer`). The renderer-agnostic
 //! model logic (caret motion, word/block selection) is shared via the handle; only this
 //! event plumbing and the pointer→`Pos` geometry are web-specific.
 //!
@@ -148,6 +149,7 @@ mod mirror;
 mod motion;
 mod pictures;
 mod pointer;
+pub(crate) mod tab_stop;
 #[cfg(test)]
 mod tests;
 mod text_input;
@@ -160,7 +162,7 @@ use touch::ServicedTap;
 
 pub(crate) use capture::{
     capture_target_doc, effective_active_element, give_editor_keyboard, keyboard_editor,
-    release_editor,
+    keyboard_is_with, release_editor,
 };
 pub(crate) use install::{add_capture, add_capture_on, install, install_before_build};
 
@@ -396,6 +398,24 @@ pub(crate) fn is_mac() -> bool {
         return mac;
     }
     navigator_string("platform").starts_with("Mac")
+}
+
+/// Whether a press (`pointerdown`, `mousedown`, or the `pointermove` of a
+/// chorded press) opens the browser's context menu: the right button
+/// anywhere, and on macOS a *left* press with Control held, which the browser
+/// answers with `contextmenu` just as it does a right press, and follows with
+/// no `click` (#3509).
+///
+/// What the engines send for a macOS Control-click, by reading their sources
+/// (not verified on a Mac): Chrome a `button` 0 press with `ctrlKey`, and no
+/// `click` on its release (`MouseEventManager::DispatchMouseClickIfNeeded`,
+/// `context_menu_event` under `IS_MAC`); Firefox turns it into a right press,
+/// `button` 2 with `ctrlKey` (`ChildView`'s `mouseDown:`, unless
+/// `dom.event.treat_ctrl_click_as_right_click.disabled` is set, when it is a
+/// `button` 0 press with its click prevented), which the right-button test
+/// already answers.
+pub(crate) fn is_context_press(event: &web_sys::MouseEvent) -> bool {
+    event.button() == 2 || (event.button() == 0 && event.ctrl_key() && is_mac())
 }
 
 /// Whether the editor keymap's `Mod` is Cmd (Meta) rather than Ctrl, and the

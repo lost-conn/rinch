@@ -12,8 +12,12 @@ mod block_replaced_image_tests;
 mod child_list_replaced_1440_tests;
 #[cfg(feature = "software-renderer")]
 mod half_pixel_image_blit_2254_tests;
+mod image_cache_release_now_tests;
 #[cfg(feature = "software-renderer")]
 mod image_cache_retention_tests;
+mod image_cache_unused_budget_tests;
+#[cfg(feature = "software-renderer")]
+mod image_decode_size_3234_tests;
 #[cfg(feature = "software-renderer")]
 mod image_draws_2769_tests;
 #[cfg(feature = "software-renderer")]
@@ -33,11 +37,18 @@ mod opaque_image_copy_tests;
 mod replaced_inline_tests;
 mod replaced_items_flex_grid_abs_2700_tests;
 mod ring_fill_rule_1865_tests;
+mod svg_3308_support;
+mod svg_computed_json_3333_tests;
+mod svg_geometry_3308_tests;
 #[cfg(feature = "software-renderer")]
 mod svg_groups_transforms_shapes_1538_1539_tests;
 #[cfg(feature = "software-renderer")]
 mod svg_paint_var_1800_tests;
+#[cfg(feature = "software-renderer")]
+mod svg_path_errors_discrete_3320_3321_tests;
 mod svg_size_attributes_1797_tests;
+mod svg_stroke_cascade_3308_tests;
 #[cfg(feature = "software-renderer")]
 mod svg_thin_strokes_2344_tests;
+mod svg_transform_3308_tests;
 mod svg_type_selector_tests;

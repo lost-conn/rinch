@@ -28,6 +28,7 @@ impl Default for ComputedStyle {
             webkit_box_pack: WebkitBoxPack::Start,
             webkit_box_align: WebkitBoxAlign::Stretch,
             webkit_box_reverse: false,
+            field_sizing_content: false,
             anonymous_inline_table: None,
             position: PositionValue::default(),
             float: taffy::Float::None,
@@ -38,6 +39,11 @@ impl Default for ComputedStyle {
             scroll_behavior_smooth: false,
             scrollbar_color: ScrollbarColorValue::default(),
             scrollbar_width: ScrollbarWidthValue::default(),
+            scroll_padding: ScrollPaddingValue::default(),
+            scroll_margin: ScrollMarginValue::default(),
+            scroll_snap_type: None,
+            scroll_snap_align: ScrollSnapAlignValue::default(),
+            scroll_snap_stop_always: false,
 
             width: DimensionValue::Auto,
             height: DimensionValue::Auto,
@@ -72,6 +78,8 @@ impl Default for ComputedStyle {
 
             gap_row: LengthPercentageValue::Zero,
             gap_column: LengthPercentageValue::Zero,
+            gap_row_normal: true,
+            gap_column_normal: true,
 
             top: LengthPercentageAutoValue::Auto,
             right: LengthPercentageAutoValue::Auto,
@@ -158,6 +166,8 @@ impl Default for ComputedStyle {
             font_style: FontStyleValue::default(),
             font_synthesis_weight: true,
             line_height: LineHeightValue::default(),
+            normal_line: None,
+            font_settings: FontSettings::NORMAL,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             text_align: TextAlignValue::default(),
@@ -192,6 +202,9 @@ impl Default for ComputedStyle {
                 end: taffy::GridPlacement::Auto,
             },
 
+            svg: None,
+            svg_geometry: None,
+            transform_box: crate::computed_style::svg::TransformBox::ViewBox,
             has_explicit_display: false,
         }
     }

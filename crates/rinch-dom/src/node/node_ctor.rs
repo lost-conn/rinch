@@ -15,8 +15,8 @@ use crate::computed_style::SharedComputedStyle;
 
 use super::display::default_display_for_tag;
 use super::{
-    Attributes, DirtyFlags, DisplayMode, ElementData, LayoutResult, Node, NodeKind, RawNodeId,
-    StyloData, TextData,
+    Attributes, DirtyFlags, DisplayMode, ElementData, GeneratedBox, LayoutResult, Node, NodeKind,
+    RawNodeId, StyloData, TextData,
 };
 
 impl Node {
@@ -41,6 +41,30 @@ impl Node {
             self.text_sel = value == "true";
         }
         self.attributes.set(name, value);
+    }
+
+    /// Write the live value of a form control the user (or rinch on their
+    /// behalf) changed: the `value` attribute, with an `<input>`'s value as
+    /// the app wrote it kept as its default value ([`Self::default_value`]),
+    /// as a browser's typing changes `.value` and not the attribute. An app's
+    /// own `value` write (`set_attribute`) makes the attribute the default
+    /// again.
+    pub fn write_live_value(&mut self, value: &str) {
+        if self.tag() == Some("input") && self.authored_value().is_none() {
+            let authored = self.attributes.get("value").unwrap_or("").into();
+            self.set_authored_value(Some(authored));
+        }
+        self.write_attribute("value", value);
+    }
+
+    /// An `<input>`'s default value: its `value` attribute as the app wrote
+    /// it, which a live value written since ([`Self::write_live_value`]) does
+    /// not replace. `None` for no attribute (or an empty one).
+    pub fn default_value(&self) -> Option<&str> {
+        match self.authored_value() {
+            Some(v) => Some(v).filter(|v| !v.is_empty()),
+            None => self.attributes.get("value"),
+        }
     }
 
     /// Remove one attribute, keeping the interned `id` in step (#675);
@@ -98,7 +122,6 @@ impl Node {
             dirty: DirtyFlags::empty(),
             scroll_offset: (0.0, 0.0),
             scroll_remainder: (0.0, 0.0),
-            taffy_id: None,
             layout: LayoutResult::default(),
             natural_inline_size: (0.0, 0.0),
             natural_max_width: 0.0,
@@ -125,7 +148,7 @@ impl Node {
             abs_ancestor_recorded: false,
             abs_ancestor_baked: false,
             is_pseudo_element: false,
-            is_generated_after: false,
+            generated: GeneratedBox::None,
             outside_marker: None,
             marker_walk: 0,
             computed_style: SharedComputedStyle::default(),
@@ -191,7 +214,6 @@ impl Node {
             dirty: DirtyFlags::STYLE | DirtyFlags::LAYOUT,
             scroll_offset: (0.0, 0.0),
             scroll_remainder: (0.0, 0.0),
-            taffy_id: None,
             layout: LayoutResult::default(),
             natural_inline_size: (0.0, 0.0),
             natural_max_width: 0.0,
@@ -218,7 +240,7 @@ impl Node {
             abs_ancestor_recorded: false,
             abs_ancestor_baked: false,
             is_pseudo_element: false,
-            is_generated_after: false,
+            generated: GeneratedBox::None,
             outside_marker: None,
             marker_walk: 0,
             computed_style: SharedComputedStyle::default(),
@@ -283,7 +305,6 @@ impl Node {
             dirty: DirtyFlags::LAYOUT,
             scroll_offset: (0.0, 0.0),
             scroll_remainder: (0.0, 0.0),
-            taffy_id: None,
             layout: LayoutResult::default(),
             natural_inline_size: (0.0, 0.0),
             natural_max_width: 0.0,
@@ -310,7 +331,7 @@ impl Node {
             abs_ancestor_recorded: false,
             abs_ancestor_baked: false,
             is_pseudo_element: false,
-            is_generated_after: false,
+            generated: GeneratedBox::None,
             outside_marker: None,
             marker_walk: 0,
             computed_style: SharedComputedStyle::default(),
@@ -373,7 +394,6 @@ impl Node {
             dirty: DirtyFlags::empty(),
             scroll_offset: (0.0, 0.0),
             scroll_remainder: (0.0, 0.0),
-            taffy_id: None,
             layout: LayoutResult::default(),
             natural_inline_size: (0.0, 0.0),
             natural_max_width: 0.0,
@@ -400,7 +420,7 @@ impl Node {
             abs_ancestor_recorded: false,
             abs_ancestor_baked: false,
             is_pseudo_element: false,
-            is_generated_after: false,
+            generated: GeneratedBox::None,
             outside_marker: None,
             marker_walk: 0,
             computed_style: SharedComputedStyle::default(),

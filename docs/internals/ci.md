@@ -9,26 +9,27 @@ full suite. Three tiers of checks:
 
 | Tier | Runs on | Checks (exact names) |
 |---|---|---|
-| **Per-PR** (`ci.yml`, `docs.yml`) | every pull request into `develop` (and into `main`) | `fmt`, `clippy`, `clippy-wasm`, `clippy-android`, `check-android`, `check-macos`, `test-changed (unit)`, `test-changed (integration-1)`, `test-changed (integration-2)`, `docs (rustdoc)` |
-| **Landing** (`landing.yml`, `docs.yml`) | every push to `develop` (a merged PR); a pull request into `main` | `test (unit)`, `test (integration-1)`, `test (integration-2)`, `test (feature-gated)`, `test (feature-gated-2)`, `test-wasm`, `docs (full)` |
-| **Release** (`release.yml`, `perf.yml`) | every push to `main` (a promotion), nightly on `develop`, by hand; `test-gpu` also on a pull request into `main` | `test-gpu (lavapipe)`, `instruction-counts` (and its `comment`) |
+| **Per-PR** (`ci.yml`, `docs.yml`) | every pull request into `develop` | `fmt`, `clippy`, `clippy-wasm`, `clippy-android`, `check-android`, `check-macos`, `check-freebsd`, `check-windows`, `test-changed (unit)`, `test-changed (integration-1)`, `test-changed (integration-2)`, `test-changed (feature-gated)`, `test-changed (feature-gated-2)`, `docs (rustdoc)` |
+| **Landing** (`landing.yml`) | every push to `develop` (a merged PR); a pull request into `main` | `test (unit)`, `test (integration-1)`, `test (integration-2)`, `test (feature-gated)`, `test (feature-gated-2)`, `test-wasm`, `docs (full)`, and the lints again: `fmt`, `clippy`, `clippy-wasm`, `clippy-android`, `check-android`, `check-macos`, `check-freebsd`, `check-windows` |
+| **Release** (`release.yml`, `perf.yml`) | every push to `main` (a promotion), nightly on `develop`, by hand; `test-gpu` and `vp8-bindings` also on a pull request into `main` | `test-gpu (lavapipe)`, `vp8-bindings (newest libclang)`, `instruction-counts` (and its `comment`) |
 
-A push to `develop` also runs the per-PR lints again, on the merged commit; that run is what
-writes their caches. Perf's `instruction-counts` is an opt-in on a pull request into
+The landing run also runs the per-PR lints again, on the merged commit, so that one run holds
+every check `main` requires ("One landing run" below); it is what writes their caches. Perf's `instruction-counts` is an opt-in on a pull request into
 `develop`: the `perf` label runs it against the current `develop` tip ("Perf" below). The
 visual tests (`visual-tests.yml`) are dispatch-only. The docs deploy runs on a push to `main`.
 
 **Required checks.**
 
 - **`develop`** requires the per-PR tier: `fmt`, `clippy`, `clippy-wasm`, `clippy-android`,
-  `check-android`, `check-macos`, `test-changed (unit)`, `test-changed (integration-1)`,
-  `test-changed (integration-2)`, `docs (rustdoc)`.
+  `check-android`, `check-macos`, `check-freebsd`, `check-windows`, `test-changed (unit)`,
+  `test-changed (integration-1)`, `test-changed (integration-2)`,
+  `test-changed (feature-gated)`, `test-changed (feature-gated-2)`, `docs (rustdoc)`.
 - **`main`** requires the landing tier and the lints: `test (unit)`, `test (integration-1)`,
   `test (integration-2)`, `test (feature-gated)`, `test (feature-gated-2)`, `test-wasm`,
   `docs (full)`, `fmt`, `clippy`, `clippy-wasm`, `clippy-android`, `check-android`,
-  `check-macos`. All of them run on the push to `develop` and attach to that commit, so the
-  promotion push of that commit satisfies them (next section). `main` must not require a pull
-  request, or the promotion push is refused.
+  `check-macos`, `check-freebsd`, `check-windows`. All of them are jobs of the one `landing.yml` run on the push to `develop`
+  and attach to that commit, so the promotion push of that commit satisfies them (next section).
+  `main` must not require a pull request, or the promotion push is refused.
 - The release tier is not required: it runs *after* promotion. A release is cut only from a
   `main` commit whose Release checks and Perf run passed.
 
@@ -41,14 +42,21 @@ as passing, and a check that a trigger's path or branch filter kept from running
 so a branch requiring it waits for ever. So every per-PR job runs on every pull request, with
 no job-level `if` but one on the event or the base branch. `test-changed` decides *inside* the
 job what to test and, when a PR changes no Rust, says so and passes. The `test (…)` shards and
-`test-wasm` have no `if` at all, and `docs (full)` skips only a pull request into `develop`
-(an `if` on `github.base_ref`, which a PR cannot change from its own commits).
+`test-wasm` have no `if` at all, nor has any other job of `landing.yml`; `docs.yml`'s
+`docs (full)` skips a pull request (an `if` on the event; `docs.yml` runs only for pull
+requests into `develop`, which does not require it).
 
-Every workflow cancels its own superseded run: a PR's push replaces its previous run, and a push
-to `develop` replaces the run of the push before it (the newer commit contains the older one).
-A run of a push to `main` that has started is never cancelled. A `main` run of `docs.yml` still *waiting*
-for the one before it is replaced by the next push's, as GitHub does in any concurrency group;
-the newer run builds and deploys the newer docs. (`docs (full)` on `main` is not what promotion
+A PR's push cancels its own previous run, in progress or not. A push's run that has started is
+never cancelled, on `develop` or on `main` (#3410). On `develop` it used to be: a landing run
+takes 25–30 minutes and merges land every 5–15, so each run was cancelled by the next merge, and
+on 2026-12-14 twelve in a row never finished and nothing could be promoted. Now `landing.yml`'s
+concurrency group (the one workflow whose `develop` runs produce `main`'s required checks, "One
+landing run") lets the running run finish and holds one pending run; a newer
+push replaces the pending one, as GitHub does in any concurrency group (the newer commit contains
+the older one). So while merges come in quickly each finished run covers several merges, and one
+always completes. A re-run of a push's run (`gh run rerun`) is not in that group but in
+one of its own ("Recovering a missing check"). On `main`, a `docs.yml` run waiting behind the one before it is replaced the
+same way, and the newer run builds and deploys the newer docs. (`docs (full)` on `main` is not what promotion
 checks: the promoted commit already passed it on its push to `develop`.) The release tier keys
 its `main` runs by commit, so none replaces another.
 
@@ -67,8 +75,81 @@ git push origin "$sha:main"
 It is a fast-forward of a tested commit: no merge, no new commit, no `--force`. Branch
 protection checks the required checks on `$sha` and refuses the push unless all of them passed.
 If the newest `develop` commit's landing run is red or still running, promote the newest one
-whose run passed. A superseded landing run is cancelled, so a commit merged within minutes of the
-next one may never get checks; promote the later one, which contains it.
+whose run passed. A landing run that has started always finishes, but one still waiting is
+replaced by a newer push's, so a commit merged while a run was in progress may never get checks;
+promote the later one, which contains it.
+
+### One landing run
+
+Every check `main` requires is a job of the push run of `landing.yml` (#3446): the `test (…)`
+shards, `test-wasm`, the six lints and `docs (full)`. They used to come from three push
+workflows, `landing.yml`, `ci.yml` (the lints) and `docs.yml` (`docs (full)`), each with its
+own concurrency group. After #3411 each group let its running run finish and replaced its own
+pending run, but the three queued independently and finished on different commits: on
+0c89adce0 Landing and Documentation passed while its CI run was replaced before it started (0
+jobs), so it could not be promoted, and with merges every few minutes few commits ever had all
+three. (Before #3411 `docs.yml` cancelled its `develop` runs, and 706dc5f6b could not be promoted
+for want of `docs (full)`.) In one workflow the jobs of a run share its commit, so the run that
+completes leaves that commit with every required check.
+
+The check names stay exactly what branch protection lists, so the jobs are `landing.yml`'s own,
+not called workflows (a called workflow's check is named `caller / job`). Their steps are
+composite actions shared with the per-PR workflows: `.github/actions/lint/<job>` for each lint
+(run by `ci.yml`'s job of the same name) and `.github/actions/docs-full` (run by `docs.yml`'s
+`docs (full)`, which deploys on a push to `main`). Each job body is a checkout and the action,
+identical in both files; `test_retarget_checks.py` (in the `fmt` check) fails if one drifts.
+`test-wasm`'s steps are a composite action as well, `.github/actions/test-wasm`, though no
+per-PR job runs it: it keeps `landing.yml` under the source-size limit (#3448). The job keeps its
+name, timeout and environment (the test budget and the echo ports) in `landing.yml`.
+The three workflows' `CARGO*` variables are equal too, and checked by the same test:
+`Swatinem/rust-cache` hashes them into its key, so a twin with other values would read a cache
+entry that only the landing run (on a push to `develop`) writes, under another key.
+`feature_gated_lints.py` reads `ci.yml`'s `clippy` job through to the action's steps.
+
+So `ci.yml` runs only for pull requests into `develop` (and a retarget's call, and a dispatch),
+and `docs.yml` for pull requests into `develop`, pushes to `main` and a dispatch. The per-PR
+tier is unchanged: `docs (rustdoc)` and the `test-changed (…)` jobs run on every pull request
+into `develop` as before, and a pull request into `main` (the urgent-fix path) gets `main`'s
+checks from `landing.yml` alone.
+
+**Recovering a missing check.** If the commit to promote has a landing push run that was
+replaced while it waited (cancelled, 0 jobs) or failed on a flake, re-run that push run:
+
+```bash
+run=$(gh run list --workflow landing.yml --event push --commit "$sha" \
+  --json databaseId --jq '.[0].databaseId')
+gh run rerun "$run"                 # `--failed` re-runs only a red run's failed jobs
+gh run view "$run" --json attempt,status   # wait for the new attempt to show, then:
+gh run watch "$run" --exit-status
+```
+
+(Watched at once, `gh run watch` can still see the previous attempt's result and exit with it.)
+
+A re-run is a new attempt of the same push run, in the same check suite, and branch protection
+counts its checks. It runs that commit's workflow file on that commit, whatever `develop` is now.
+It is grouped by its own run id (`github.run_attempt` above 1, #3462), so it starts beside a run
+in progress, never replaces the newest push's pending run, and the next merge cannot replace it.
+In the push group it would do both: on a scratch branch a re-run there cancelled the newest
+commit's pending run. Usually there is no need: promote the newest commit whose run passed,
+which contains the older one. Re-run when that specific commit is wanted, for example when every
+later commit is red.
+
+**Dispatching is not a recovery path** (#3462). Branch protection does not reliably count a
+dispatched run's checks. On 686c4fd14 the push runs of Landing and Documentation had been
+replaced while waiting; `landing.yml`, `ci.yml` and `docs.yml`, dispatched on that commit, all
+passed, so every required name had a successful GitHub Actions check run, and promotion was still
+refused, `GH006 ... 6 of 13 required status checks are expected`: the six test checks, which
+existed only in the dispatched Landing run. The lints counted from the push CI run, and of the
+three dispatched runs only Documentation's `docs (full)` counted. On a scratch branch with the
+same kind of rule (each check pinned to app 15368), three dispatched workflows counted for none
+of their checks on a commit whose push runs had been replaced, and for one of the three on a
+commit with no push runs at all; re-running the replaced push run made its check count. GitHub's
+commit rollup (`statusCheckRollup` in GraphQL, the checks box on a PR) leaves dispatched runs out
+altogether. So a dispatched run's result may or may not stand in for a check, green or red: do
+not dispatch `ci.yml`, `docs.yml` or `landing.yml` on a `develop` commit to change what can be
+promoted. A dispatch is still a way to run the suite on a branch and read the result.
+"N of M required status checks are expected" names checks with no countable run at all, not
+pending or failing ones.
 
 **Why the base cannot move between test and merge on `main`** (audit hole 2). A pull request's
 run tests GitHub's merge of its head into the base *of that moment*; if the base moves before
@@ -109,8 +190,9 @@ git switch -c fix/<what> origin/main
 gh pr create --base main
 ```
 
-A pull request into `main` runs all three tiers before it merges (per-PR, landing and
-`test-gpu`). Merge it with a merge commit, then bring `main` back into `develop` at once with a
+A pull request into `main` runs the landing tier, which holds every check `main` requires, and
+the release tier's `test-gpu` before it merges (not `test-changed` or `docs (rustdoc)`, which
+the full suite and `docs (full)` cover). Merge it with a merge commit, then bring `main` back into `develop` at once with a
 pull request from a branch of `main` into `develop`. Until that lands, `main` has a commit
 `develop` lacks, and a promotion push is not a fast-forward and is refused.
 
@@ -133,8 +215,9 @@ the landing run of its merge tests it with everything before it.
 ## Tests of what changed
 
 `test-changed (…)` runs, on a pull request, the tests of the packages its diff touches, in the
-landing tier's first three shards (`unit`: lib, bin and doc tests and the examples' build;
-`integration-1` and `integration-2`: integration tests by package, "The `test` shards" below).
+landing tier's five shards (`unit`: lib, bin and doc tests and the examples' build;
+`integration-1` and `integration-2`: integration tests by package; `feature-gated` and
+`feature-gated-2`: the landing shards' own feature-set lines; "The `test` shards" below).
 `.github/scripts/changed_crates.py` selects them from GitHub's merge commit against its
 first parent (`HEAD^1`, the base tip):
 
@@ -153,7 +236,11 @@ first parent (`HEAD^1`, the base tip):
   text tests measure with. A canary would show only that the job still runs;
 - a change to `ci.yml`, the selection scripts or any other composite action adds two canary
   packages, `rinch-core` (in `integration-1`) and `rinch-words` (in `integration-2`), so a PR
-  that edits how the job runs proves every shard still runs tests.
+  that edits how the job runs proves every shard still runs tests. Every `test-changed` job
+  checks, on the real `cargo metadata` and whatever the PR changes, that each canary is a member
+  with a library and integration tests and that the canaries cover both integration shards
+  (`check_canaries`, #3183): a canary that lost its `tests/` would otherwise make its shard
+  report "Nothing to run" and pass, a silent zero.
 
 **Reads outside a package are declared.** A source that reads a file outside its own package
 (another crate's fixture or font, a shared test table, a ratchet that scans every crate, a test
@@ -185,12 +272,39 @@ Each shard turns the selection into cargo commands: `test -p … --lib --bins` a
 naming the selected packages with integration tests that belong to that shard plus every
 selected package without any (for their features, as the landing shards keep them), each only
 when some selected package has such a target (cargo fails a `--lib` or `--test` that matches
-nothing). A selection of the whole workspace runs the landing shards' own commands. With nothing to run, the job says so in its summary
+nothing). A selection of the whole workspace runs the landing shards' own commands.
+
+**The feature-gated shards run `landing.yml`'s own lines** (#3402). The target shards build each
+package with its default features, so a test behind a feature the defaults leave off never ran
+per PR: #3396 changed only rinch-editor-core's Markdown code, `serialize::markdown` is
+`#[cfg(feature = "markdown")]`, and its tests (unit and `it`'s `markdown_*`) ran nowhere until
+the landing's `cargo test -p rinch-editor-core --features serde,markdown`. Now
+`test-changed (feature-gated)` and `test-changed (feature-gated-2)` read the `cargo test` lines of
+the landing shard of the same name (`feature_gated_lints.landing_commands`, which the `clippy`
+job's lint check reads too) and run, unchanged and in order, each line whose `-p` package is
+selected, plus each line the PR adds or changes there (against the base's `landing.yml`), even
+for a package it does not otherwise select. There is no second list to keep in step: a new
+feature set goes in `landing.yml` and runs per PR from then on. The packages this covers today
+are every one the landing gives non-default features: `rinch` (its `--no-default-features`
+sets), `rinch-editor-core` (`serde,markdown`), `rinch-editor-view` (`collaboration`),
+`rinch-rtc` (`media,media-vp8,media-screen`; libvpx is installed for `feature-gated-2` only, as
+on the landing) and `rinch-dom` (`--no-default-features --test it`). `test-wasm`'s feature sets
+are browser runs and stay landing-only. The script refuses a feature-gated shard holding
+anything but comments and `cargo test` lines (an `export`, a `cd`, a `|| true` would be lost
+to the copy), a `VAR=value` prefix that is not plain, a word the shell would expand or treat
+as syntax (`$`, a glob, a quote, a redirect, a pipe: the copy re-quotes each word, so it would
+reach cargo as a character), a package that is not a member, and a
+feature-gated shard other than the two `FEATURE_GATED_SHARDS` (a third needs its job in
+`ci.yml`'s matrix, which the self-test checks names every shard). A change to a package that
+rinch depends on selects rinch, so its six lines (about a quarter of an hour, as the landing
+shard) run beside the other shards, not after them. With nothing to run, the job says so in its summary
 and passes, and its setup steps are skipped (steps, never the job). The script's self-test
 (`test_changed_crates.py`) runs first, so a PR that breaks the selection is red.
 
-**What it does not catch**, and the landing run does: the `feature-gated` shards, `test-wasm` and
-the GPU tests; a test alive only because an unrelated package turns its feature on (with `-p`,
+**What it does not catch**, and the landing run does: `test-wasm` and the GPU tests; a
+feature-gated line of a package the PR does not select (it is still *compiled* per PR, tests
+included, by the `clippy` job's "Lint the landing tier's feature-gated sets" step; see "The
+`test` shards"); a test alive only because an unrelated package turns its feature on (with `-p`,
 cargo unifies features over the selected packages only); and a read outside the package that
 none of the audited shapes shows, such as a path assembled by `format!` from pieces that do not
 climb, or taken from an environment variable, or a file that climbs from a directory handed to
@@ -200,6 +314,76 @@ is the landing run, which tests everything. To run a shard's selection (and the 
 
 ```bash
 python3 .github/scripts/changed_crates.py --base origin/develop --head HEAD --shard unit
+python3 .github/scripts/changed_crates.py --base origin/develop --head HEAD --shard feature-gated-2
+```
+
+Each output line is a whole shell command (`cargo …`, or a feature-gated line with its
+`VAR=value` prefix), which the job `eval`s.
+
+## The cross-platform lints
+
+The runners are Linux, so code under another `target_os` is built only by a job that
+cross-checks it: `cargo clippy --target <triple> -- -D warnings`, which type-checks without
+linking and so needs the target's standard library and no SDK or sysroot. Each is a per-PR
+check (and a landing lint again), with its steps in `.github/actions/lint/<name>`:
+
+| Check | Targets | What it covers |
+|---|---|---|
+| `check-android`, `clippy-android` | `aarch64-linux-android`, `x86_64-linux-android` | the Android shell and `rinch-android`'s JNI half |
+| `check-macos` | `aarch64-apple-darwin`, `x86_64-apple-darwin` | the macOS desktop shell (panel, native menu bar, tray, notifications) |
+| `check-freebsd` | `x86_64-unknown-freebsd` | the desktop shell on the BSDs (#3673) |
+| `check-windows` | `x86_64-pc-windows-msvc` | the Windows desktop shell (the DirectManipulation touchpad, native menus, tray, notifications, hotkeys, overlays; #3686) |
+
+**`check-freebsd`.** winit's X11 and Wayland backends run on FreeBSD, DragonFly, NetBSD and
+OpenBSD, and rinch has code for them under `cfg(any(target_os = "linux", target_os = "freebsd",
+…))` or the `freedesktop` alias (`crates/rinch/build.rs`, the same five): the X11 held-buttons
+query (`shell/held_buttons`, #3661), rfd's portal runtime, the tray and the DOM menu bar (#3716),
+notifications, global hotkeys and the winit X11/Wayland shell (a window's app id, layer shell,
+overlays, the colour-scheme portal; #3723), the tokio, ksni and x11rb dependency tables. FreeBSD stands for the four: every BSD cfg in the
+tree names them together, and of the two with a prebuilt standard library (OpenBSD's and
+DragonFly's are tier 3) one target is enough to catch a Linux-only API. It checks `rinch --lib
+--tests` in three feature sets: the default features with every optional one rinch supports
+there (`system-tray,components,theme,file-dialogs,clipboard,a11y,video,html,notifications,global-hotkeys`), the bare default
+features, and the bare `windowing` (`--no-default-features`), where a helper only an optional
+feature calls goes unused. The default `desktop` builds there since muda 0.22 (#3716; muda has
+had a GTK 3 backend on the BSDs since 0.17.2). `notifications` and `global-hotkeys` run Linux's
+backends there (#3723); before, they reported `Unsupported` and their plumbing failed the check as
+dead code under `-D warnings`. Some build scripts ask pkg-config even for a check: fontique's
+`yeslogic-fontconfig-sys` and the gtk-rs `-sys` crates under muda. They refuse a cross target
+unless `PKG_CONFIG_ALLOW_CROSS=1`; the job installs `libfontconfig-dev` and the GTK 3 development
+packages for them to find, and only link flags (unused by a check) come from the host's copies.
+No cargo cache ("The cargo caches"). Locally, the job's three lines (with those packages
+installed):
+
+```bash
+rustup target add x86_64-unknown-freebsd
+export PKG_CONFIG_ALLOW_CROSS=1
+cargo clippy -p rinch --lib --tests --target x86_64-unknown-freebsd \
+  --features system-tray,components,theme,file-dialogs,clipboard,a11y,video,html,notifications,global-hotkeys \
+  -- -D warnings
+cargo clippy -p rinch --lib --tests --target x86_64-unknown-freebsd -- -D warnings
+cargo clippy -p rinch --lib --tests --target x86_64-unknown-freebsd --no-default-features \
+  --features windowing -- -D warnings
+```
+
+**`check-windows`.** The code under `cfg(target_os = "windows")` (a precision touchpad's scroll
+through DirectManipulation, `shell/rinch_runtime/windows_touchpad`, #3658; the native menus and
+the menu bar a borderless window draws; the tray, notifications, global hotkeys, overlay windows,
+the held-buttons query, reduced motion, text rasterization; the `windows`/`windows-sys`
+dependency tables) was built by no job until #3686, so it was compile-checked only by hand. It
+checks `rinch --lib --tests` for `x86_64-pc-windows-msvc` in `check-freebsd`'s three feature sets
+(every optional feature rinch supports there, the bare defaults, the bare `windowing`). A check
+does not link, so no MSVC tools or Windows SDK are needed, and no system package either. No cargo
+cache, as for `check-freebsd`. Locally:
+
+```bash
+rustup target add x86_64-pc-windows-msvc
+cargo clippy -p rinch --lib --tests --target x86_64-pc-windows-msvc \
+  --features system-tray,components,theme,file-dialogs,clipboard,a11y,video,html,notifications,global-hotkeys \
+  -- -D warnings
+cargo clippy -p rinch --lib --tests --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy -p rinch --lib --tests --target x86_64-pc-windows-msvc --no-default-features \
+  --features windowing -- -D warnings
 ```
 
 ## Perf
@@ -221,6 +405,39 @@ transitional `libgdk-pixbuf2.0-dev` was gone, and `libspa` 0.8's bindgen output 
 `spa_pod_builder`'s fields. Moving to a new image is its own PR with a green landing run
 (#1902 tracks 26.04). The apt cache key carries `ImageOS`, so a new image starts with a
 cold `.deb` cache.
+
+One job is on `ubuntu-26.04` on purpose: the release tier's `vp8-bindings (newest libclang)`
+(#3281). rinch-rtc's `media-vp8` generates libvpx's bindings with bindgen at build time,
+through the machine's libclang, and env-libvpx-sys's bindgen 0.68 emitted every libvpx
+struct empty under libclang 22, which 24.04 (libclang 18) cannot show. The job pins
+`LIBCLANG_PATH` to the newest libclang on the image, fails if that is older than 22, and runs
+rinch-rtc's VP8 tests (an exact count, 6): `native_codec/vp8.rs` fails the build when a
+libvpx struct it uses comes out empty, and its tests read libvpx's own defaults back through
+the bindings. It also builds rinch-rtc's `media-screen` there, the build `libspa-sys` 0.8's
+bindgen broke under libclang 22 (#3326); screen share now generates no bindings, and the
+per-PR `clippy` job fails if the `pipewire`/`libspa` crates come back. It has no cargo cache
+(its image is not the others').
+
+### apt packages
+
+**Every apt command in CI goes through `.github/actions/apt-install`** (the `.deb` cache is
+under "The cargo caches" below). Before `apt-get update`, the action runs
+`drop-unused-sources.sh`, which removes the apt sources the runner image adds that no rinch
+job installs from: Microsoft (`packages.microsoft.com`) and Google Chrome (`dl.google.com`;
+the Chrome browser stays, only its apt source goes). `apt-get update` exits 100 if any one
+source fails, every later step is skipped, and the job goes red without compiling anything. Both
+sources have done that: Chrome's CDN served a `Packages.gz` that didn't match its index
+(#1792), and Microsoft answered `InRelease` with 403 Forbidden in `check-freebsd` and in
+`docs (rustdoc)` (#3753). The script matches a source by the host it points to, not its file
+name. It deletes only files under `sources.list.d` that list nothing but unused hosts, and fails
+if one of those hosts is still configured afterwards (in the main `sources.list`, which it
+doesn't delete, or in a file shared with a needed source) or if no source is left at all. The Ubuntu archive
+and any source a job does need are left alone, and their failures stay fatal: no `|| true`, no
+retry. A new unused source goes in the script's `unused` pattern, with its reason, not in a
+workflow. `.github/scripts/test_apt_sources.py` (run by `fmt`) tests the script on fixture
+directories, and fails if a workflow, action or script under `.github` outside `apt-install`
+runs `apt`/`apt-get` `update`, `install` or `upgrade` (with or without options before the
+subcommand). That's why `test-wasm`'s PulseAudio comes through the action too.
 
 ## The cargo caches
 
@@ -280,11 +497,42 @@ correctness resting on mtimes again.
   1.3 GB per job per PR into the repository's 10 GB budget and evict the base's.
   `test-changed` reads the landing shards' `test-deps-opt1` entry and `docs (rustdoc)` reads
   `docs (full)`'s `docs`.
+- **`test-gpu (lavapipe)`'s entry is saved on `develop` only** (the nightly run, or a dispatch
+  there), and a push to `main` reads it from there (#3607). Saved from `main` as well, it was a
+  second 888 MB copy that only promotions read.
+- **A saving job deletes the entry it supersedes, after the save** (#3607, #3610).
+  `.github/actions/cargo-cache-prune` is a JavaScript action placed just before the rust-cache
+  step, under the same condition as the save. Its main step records this ref's entries of its
+  `shared-key`; its post step, which runs after rust-cache's post step has saved (the runner
+  runs post steps in the reverse order of their steps), lists them again and, only if an entry
+  that was not there before now exists, deletes every entry of the family on the ref but the one
+  created last. So the old entries go only once a new one is stored: an exact hit, a failed job,
+  a cancelled run or a save that threw keeps them, and there is no moment in which the ref has
+  no entry for a pull request to restore. (The first version deleted from the job's last step,
+  before the save, which left that gap, and no entry at all when the save then never happened.)
+  Keeping only the newest, rather than deleting only what the job recorded, is for two runs on
+  one ref that overlap (a re-run beside a new run, two promotions' release runs, #3643): when
+  the older one saved after the newer one had pruned, the older one's post step found its
+  recorded entries already gone, and both new entries stayed until the next manifest change.
+  Which of the two holds the newer commit's dependencies cannot be told (an entry names no
+  commit, and rust-cache does not output the key it saved), so the rule is the one a restore
+  already follows: a restore-key match takes the entry created last, and deleting the others
+  never changes what a fallback restore gets. The cost is at most one exact hit lost: the next
+  run with that entry's manifests restores the kept one, rebuilds what differs, and saves again.
+  That job needs `actions: write` (the repository's default token is read-only), and so does
+  each `base-changed.yml` call of a workflow with such a job. A failed list or delete only
+  warns. `test_ci_caches.py` (in the `fmt` check) fails if a saving cache has no prune step, if
+  the step is not just before the cache step with the save's condition, or if the job or its
+  caller lacks the permission; the same check runs `node --test` on `prune.test.js`, the delete
+  decision's tests. Next section: why.
 - Each job has its own `shared-key` (`clippy`, `clippy-wasm`, `clippy-android`,
   `test-wasm-deps-opt1`, `android`, `macos`, `test-deps-opt1`, `test-gpu-deps-opt1`, `docs`,
-  `perf`, `visual`). The key also hashes the toolchain, every `Cargo.toml`/`Cargo.lock` and the
-  `CARGO_*`/`RUST*` environment. The `-deps-opt1` suffix names the dependencies' opt-level, which
-  rust-cache cannot see (next section).
+  `perf`, `visual`). `check-freebsd` and `check-windows` have no cargo cache: the 10 GB was already full when the first was
+  added (10.8 GB in use on 2026-12-15, `test-gpu-deps-opt1`'s entry evicted), and it builds cold
+  well inside the per-PR tier's longest job ("The cross-platform lints"). The key also hashes
+  the toolchain, every `Cargo.toml`/`Cargo.lock` and the `CARGO_*`/`RUST*` environment. The
+  `-deps-opt1` suffix names the dependencies' opt-level, which rust-cache cannot see (next
+  section).
 
 **Cost.** None in the steady state: workspace crates were already rebuilt on every run that got
 the cache the ordinary way round, which is every run but the unlucky ones. The first run of each
@@ -292,6 +540,28 @@ job after this change is cold (no rust-cache entry exists yet), and so is a PR r
 `develop` has not yet saved for the current lockfile. Measured on `main` (2026-11-24): the two
 `clippy` steps took about 4.5 minutes cold (run 45311422899, a cache miss) and 1.4–2.2 minutes
 warm.
+
+**The 10 GB budget (#3607).** GitHub keeps 10 GB of cache per repository and, once over,
+evicts the entries read longest ago. rust-cache's key hashes every `Cargo.toml` and
+`Cargo.lock`, so each merge that touches a manifest (47 of 202 `develop` merges in the week to
+2026-12-15) gives every job a new key. Before the prune step the old entries stayed beside the
+new ones: one set of `develop` entries is about 7.8 GB, so every manifest change pushed the total
+past 10 GB, and what went first was what was read least often, `test-gpu (lavapipe)`'s entry,
+read only by the release tier. Of the release runs on 2026-12-15, one restored it; the others
+found nothing and built from cold (15–17.5 minutes against 8 warm). With the prune a manifest
+change replaces each entry in place. The rest of the budget in that state: the ten rust-cache
+entries (clippy 1.74 GB, `test-deps-opt1` 1.33, `test-wasm-deps-opt1` 1.01, `test-gpu-deps-opt1`
+0.89, `perf` 0.83, `clippy-wasm` 0.68, `macos` 0.66, `docs` 0.64, `android` 0.61,
+`clippy-android` 0.30; 8.7 GB), and the `.deb` entries of `.github/actions/apt-install`, which
+save only from a push or the nightly (never from a pull request, whose scope no other run
+reads: seven open PRs held 116 MB each) and hold only their own step's packages. So every apt
+list a pull-request job installs must also be installed by a push or nightly job on its base
+branch or on `develop`, or that list is fetched from the mirror on every run. `test_ci_caches.py`
+derives both sets of jobs from the workflows (#3609): their triggers, the reusable-workflow calls
+(a called workflow runs in its caller's event) and each job's `if:`, read in three-valued logic
+by `.github/scripts/workflow_runs.py`. A pull-request job counts if it may run; a saving job only
+if it surely runs. A new cargo
+cache, or a bigger one, comes out of that margin: check `gh cache list` when adding one.
 
 After this landed, the old `Linux-cargo-*` / `macOS-cargo-*` entries (about 6.7 GB) were deleted
 with `gh cache delete`: until they expired they used the 10 GB budget and could evict `main`'s
@@ -359,8 +629,15 @@ name glob can no longer split them. Until 2026-12-03 the shards were `integratio
 `.github/scripts/integration_shards.py` names the packages of `integration-1` (`rinch-core`,
 `rinch-dom`, `rinch-rtc`); every other package's integration tests run in `integration-2`, so a
 new crate lands there by itself. The script fails when the list names a package that is no
-longer a member with integration tests. Each landing command is `cargo test --workspace
---exclude <the other shard's test packages> --test '*'`, printed by the script
+longer a member with integration tests. A package "has integration tests" only through a
+`[[test]]` target that cargo would run: not `test = false`, and with every `required-features`
+entry turned on by the package's default features (`cargo metadata`'s `test`,
+`required-features` and `features`; #3537). Cargo skips any other target without a word, so
+counting it let a shard, or a `changed_crates.py` canary, pass running nothing. A target that
+needs a feature only another package unifies onto it does not count either; such a package is
+in neither shard's `--exclude`, so that test runs in both shards rather than in none. Each
+landing command is `cargo test --workspace --exclude <the other shard's test packages> --test
+'*'`, printed by the script
 (`integration_shards.py integration-1`).
 
 *Balance.* Summed per package over landing runs 47182099864, 47190331161 and 47197790609 (the
@@ -398,7 +675,8 @@ feature a test needs, or keep the packages in one shard as the rinch-editor crat
 needs).
 
 The `test-changed` jobs use the same assignment: each runs the selected packages of its shard,
-with `-p` (see "Tests of what changed").
+with `-p`, and the per-PR feature-gated shards run the landing ones' lines for the selected
+packages (see "Tests of what changed").
 
 The explicit feature sets are split in two:
 `feature-gated` runs `rinch`'s own sets, which share most of their build, and
@@ -406,8 +684,25 @@ The explicit feature sets are split in two:
 `rinch-rtc` with VP8, `rinch-dom`'s embed build). Until 2026-12-01 they were one
 job, the longest at about 36 minutes. Balanced on batch run 46773916939's
 per-command times, each now has about 15 minutes of commands. A new
-feature-gated combination goes in the shard of its crate. `landing.yml` has the full
-reasoning.
+feature-gated combination goes in the shard of its crate, as a plain `cargo test -p <crate>`
+line (the per-PR copy runs only those). `landing.yml` has the full reasoning.
+
+**Each of those feature sets is linted per PR** (#3189), in `ci.yml`'s `clippy` job (its steps are `.github/actions/lint/clippy`): `cargo
+clippy -p <crate> <features> --all-targets -- -D warnings`, which type-checks the tests as the
+shard will build them (doctests aside: `--all-targets` does not compile them), about 15 s a line against a shard's quarter of an hour. Until then the
+per-PR tier never compiled them (`--workspace` unifies the default features on, and
+`test-changed` built each package with its defaults), so code that compiled only with the
+defaults passed every PR check and failed the landing: twice on 2026-12-09 (#3243, #3245), each
+time a new `mod x;` inserted between rinch-dom's `#[cfg(feature = "software-renderer")]` and the
+`mod` it gated ("One integration-test program per crate"). `.github/scripts/feature_gated_lints.py`
+runs first in that step and fails unless every `cargo test` line of the `feature-gated*` shards
+has a `cargo clippy ... --all-targets` line in `ci.yml` with the same package and features, so a
+new feature-gated line needs its lint in the same PR. A target filter on the test line does not
+matter (the lint checks every target). Only lines of the `clippy` job count, outside any step
+with an `if:`, and not a lint of another `--target`; a cargo command other than `cargo test` in
+those shards fails the script until it learns to read it, and so does any line there that is
+not a `cargo test` command. The lint compiles every set on every PR; `test-changed
+(feature-gated…)` runs the sets of the packages a PR selects (#3402, "Tests of what changed").
 
 That split also dropped a line, `cargo test -p rinch --no-default-features
 --features desktop --lib text_context_menu`. It was there for the text context
@@ -430,8 +725,22 @@ step stays. `test-wasm` has no such step, and its number is the comparison.
 
 rinch-video's tests need libmpv at run time (nothing needs it to build, #3116): the
 shards install `libmpv2` and set `RINCH_REQUIRE_LIBMPV`, which turns their skip into a
-failure. libmpv-dev used to bring in the ALSA and PipeWire development packages that
-`rinch-av` and `rinch-screen-capture` build against; the jobs now name those themselves.
+failure. libmpv-dev used to bring in the ALSA development package that `rinch-av` builds
+against; the jobs now name it themselves. rinch-screen-capture loads libpipewire at run time
+the same way (#3325) and needs nothing of it to build: the test jobs install the run-time
+`libpipewire-0.3-0t64` and set `RINCH_REQUIRE_LIBPIPEWIRE`, and no job installs
+`libpipewire-0.3-dev`.
+
+The D-Bus client tests (notifications, the system tray, the colour-scheme portal, the
+file-dialog portal runtime) each start a private `dbus-daemon` through the one shared helper,
+`rinch_core::test_dbus::PrivateBus` (`test-util`, #3393). A missing daemon **fails** them,
+with no opt-out variable: each crate used to carry its own copy of the helper, every copy
+printed `SKIPPED` and passed without the daemon, and an image without it would have run none
+of those tests while reporting them green. The runner image ships `dbus-daemon`, and every
+job that runs the tests (`test-changed`, the `test` shards) also names the `dbus-daemon`
+package in its apt list, so a future image that drops it installs it rather than going red.
+`rinch-core`'s own `test_dbus` tests start one too, so the `unit` shard fails first if the
+daemon is ever missing.
 
 ## The GPU pixel tests (`test-gpu (lavapipe)`)
 
@@ -439,7 +748,8 @@ The `#[ignore]`d fixtures that need a GPU adapter (they render Vello scenes and
 the compositor's passes through wgpu and read the pixels back) run in the
 `test-gpu (lavapipe)` job, on Mesa's software Vulkan driver, so a runner with no
 GPU has an adapter (#1865 D9). It is in the release tier (`release.yml`): after each promotion, nightly, and on
-a pull request into `main`. Its check
+a pull request into `main`. Its cargo cache is saved by the nightly run on `develop` and read by
+the promotions ("The cargo caches", #3607). Its check
 step finds lavapipe's ICD file, puts it in `VK_ICD_FILENAMES` and fails if
 `vulkaninfo` shows no `llvmpipe` device; `WGPU_BACKEND=vulkan` keeps wgpu off
 Mesa's GL, which the fixtures honour because they build their instance with
@@ -450,7 +760,12 @@ Each `cargo test` in the job states the **exact** number of tests it passes,
 and the job fails on any other number: a filter that matches nothing, or a
 fixture whose `cfg` went false, prints `0 passed` and exits 0. **A PR that adds
 or removes a GPU fixture changes the count in `release.yml`** (or the next release run goes
-red saying so). To run the job's tests locally on lavapipe:
+red saying so). **A new `gpu_*` module of `crates/rinch/tests/it/` needs its
+own `run` line there**: the job names each module, and nothing else runs an
+`#[ignore]`d test, so until #3625 five modules ran nowhere. rinch's
+`the_release_tier_runs_every_gpu_module` (an ordinary test, in the per-PR and
+landing tiers) fails on a module `release.yml` does not name. To run the job's
+tests locally on lavapipe:
 
 ```bash
 export WGPU_BACKEND=vulkan VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
@@ -475,13 +790,33 @@ machine's CPU.
 - **A new test goes in as a module of `tests/it/`**, with a `mod` line in `main.rs` (or in the
   area's `mod.rs`), never as a new top-level file under `tests/`. A file no `mod` line reaches is
   skipped by cargo without a word; the crate's `every_file_is_a_module` guard fails on it.
+  Every program's guard is the one walk, `rinch_core::test_program` (rinch-core's `test-util`
+  feature, a dev-dependency only, so no build that ships has it):
+  `assert_every_file_is_a_module(env!("CARGO_MANIFEST_DIR"), <at least>)` for `tests/it`, and
+  `assert_every_file_is_a_module_in(env!("CARGO_MANIFEST_DIR"), "tests/<dir>", <at least>)` for
+  another program directory (rinch's `tests/main_thread`, rinch-web-test-macro's
+  `tests/rinch_web_programs`). `<at least>` is the positive control: the walk must see that many
+  `.rs` files. A crate does not keep a copy of its own; until #3196 a dozen did, and they had
+  drifted apart.
 - **A separate program only when a test truly needs its own process** (process-wide state it
   cannot scope to a document or a test, environment variables it sets, `std::process::exit`, a
   custom `#[global_allocator]`, a single-instance event loop or GPU singleton,
   `harness = false`). Such a file stays top-level and starts with a header line saying why:
   `//! **A program of its own**: <the reason>`. "CI names it with `--test`" is not a reason: CI
   runs a module with `--test it -- <module path>::`.
+- **A test that only needs to be alone in its process** (it measures the whole process, such as
+  its resident set, which the other tests' threads move) starts its own test binary again
+  instead: `current_exe()` with `<its path> --exact --test-threads=1` and an environment
+  variable that tells the child to measure, and asserts the child printed
+  `test result: ok. 1 passed` (a filter that matches nothing exits 0 too). No new program is
+  linked. `rinch`'s `startup_pages::tests::linux::the_programs_code_is_released_and_still_runs`
+  does this (#3401), and so does `mem-probe`'s
+  `maps::tests::arenas_against_malloc_info_and_a_merged_mapping` (#3431).
 - A feature-gated test module is gated on its `mod` line (`#[cfg(feature = "…")] mod x;`).
+  **Add a new `mod` line on a line of its own, never between a `#[cfg]` and the `mod` below it**:
+  the `#[cfg]` then gates the new module, and the one it belonged to builds ungated, which
+  compiles under the default features and fails without them. The `clippy` job's feature-gated
+  step catches it per PR ("The `test` shards"); before it existed, `develop` went red on it twice.
 - Modules of one program run in parallel threads of one process: a module may not assume it is
   alone in its process (rinch-dom's section below lists what is shared).
 
@@ -510,10 +845,11 @@ A module that needs a feature is gated on its `mod` line, and CI runs it with th
 module path (`--test it -- rv6_frozen_keys::`, one command a module: wasm-bindgen-test-runner
 takes a single filter).
 
-Six files stay programs of their own, each saying why in its header (`**A program of its
-own**`), and each needs the **top-level document**, which an iframe cannot be: the five run by
+Seven files stay programs of their own, each saying why in its header (`**A program of its
+own**`), and each needs the **top-level document**, which an iframe cannot be: the six run by
 `tests/support/run_real_keys.sh` (`clipboard_copy_then`, `editor_node_view_real_tab`,
-`pointer_lock_real_2092`, `real_touch_1582_1588`, `real_touch_picker_1771`), whose helper sends
+`pointer_lock_real_2092`, `real_touch_1582_1588`, `real_touch_picker_1771`,
+`slider_real_keys_3667`), whose helper sends
 trusted input to the page that asks through its title, and `focus_events_2731` (`autofocus`).
 
 **Each module has its own page.** A file could rely on a page and a wasm instance nothing had used:
@@ -553,8 +889,8 @@ Firefox on a desktop (2026-12-03).
 **No file or test can be forgotten.** `crates/rinch-web-test-macro/tests/rinch_web_programs/` (on
 the host, in the `test` shards) reads the `mod` lines and fails for a file under `tests/` no program
 reaches, for a plain test in a merged program (inline and `cfg`'d modules included), and for a
-program that does not say why it is one. It also reads `landing.yml`'s `cargo test -p rinch-web --target
-wasm32-unknown-unknown` lines and fails for a test that is not `#[ignore]`d and that no line runs in
+program that does not say why it is one. It also reads `test-wasm`'s `cargo test -p rinch-web --target
+wasm32-unknown-unknown` lines (in `.github/actions/test-wasm/action.yml`, #3448) and fails for a test that is not `#[ignore]`d and that no line runs in
 Chrome and in Firefox: its program, its name against the line's filter and `--skip`s, and every
 `cfg` it sits under against the line's features (defaults included). A test behind a feature no
 line turns on (`rv6_frozen_keys`, and `editor_scroll_into_view`'s collaboration test, before
@@ -609,11 +945,13 @@ program's compile (`-Ztime-passes`: 0.78 s of `select_tests`'s 1.0 s); the merge
 
 **Running part of it.** `cargo test -p rinch-dom --test it -- <module path>::` runs one module
 (`background_tiling_embed_tests::`, `line_breaking::soft_hyphen_2614_tests::`); a filter after
-`--` is a substring of `<module path>::<test>`. CI runs `background_tiling_embed_tests` that way
-with `--no-default-features` (`landing.yml`'s `feature-gated-2`, and its `gpu::` tests in
-`release.yml`'s `test-gpu`). Without the software painter `tests/it/` still builds: a module that
-needs it has `#[cfg(feature = "software-renderer")]` on its `mod` line, as every feature a module
-needs is on its `mod` line rather than an inner `#![cfg]`.
+`--` is a substring of `<module path>::<test>`. CI runs all of `it` with `--no-default-features` (`landing.yml`'s `feature-gated-2`, for
+`background_tiling_embed_tests` and the no-painter answers of `inkless_chars_3148_tests`; the
+`gpu::` tests of the first in `release.yml`'s `test-gpu`). Without the software painter
+`tests/it/` still builds, and all of it passes (the `clippy` job compiles it per PR): a module that needs the painter has `#[cfg(feature = "software-renderer")]` on its `mod`
+line, as every feature a module needs is on its `mod` line rather than an inner `#![cfg]`. A test
+whose answer differs without a feature, rather than having nothing to test, states both answers
+(`inkless_chars_3148_tests`' `by_painters`, #3189).
 
 **A stack overflow aborts the whole program**, not one test, and the run stops there with no
 `test result` line. Run it locally with CI's dependency opt-level ("Dependencies at opt-level 1"
@@ -630,7 +968,7 @@ tests on the default test threads rather than program after program, which short
 part of the run.
 
 **Support files.** `tests/it/support/` holds what only this program uses (`perf_expect`,
-`text_residency`, `style_twin`, `locks`, `child`, `program_modules`), declared once in `main.rs`
+`text_residency`, `style_twin`, `locks`, `child`, `gated_loader`), declared once in `main.rs`
 and named with `use crate::support::<it>;`. The support files other crates also include stay in
 `tests/support/` (rinch's GPU twins and rinch-web's tests reach them by `#[path]`), and a module
 here reaches one with `#[path = "../support/…"]` from `main.rs`'s level (one more `../` from an
@@ -684,7 +1022,7 @@ before fontconfig first loads, once per process; and `font_warmup_2552` asserts 
 made no font scan before its first font context.
 
 **No file can be forgotten.** `every_file_is_a_module` in `main.rs`
-(`tests/it/support/program_modules.rs`) walks `tests/it/` and every directory under it, and fails
+(`rinch_core::test_program`, shared by every crate) walks `tests/it/` and every directory under it, and fails
 for a `.rs` file no `mod` line of its directory's owner (`main.rs`, `mod.rs`, or the `<dir>.rs`
 beside it) reaches, which cargo would otherwise skip without a word, and for a `mod` line naming
 no file. A `mod` line under a `#[path]` names a file elsewhere (`tests/support/`), so it is not
@@ -723,10 +1061,10 @@ same before and after (as `<file>::<test>`), plus one `every_file_is_a_module` p
 Shared helpers are modules of the program: `it/support/` (declared once in `it/support/mod.rs`
 and named from a module with `use crate::support::<it> as <name>;`, as one file loaded as two
 modules is clippy's `duplicate_mod`), and `main_thread/ui_thread.rs`. `tests/support/` keeps the
-files a merged program and a program of its own both use (`font_variants.rs`, `parallel_send.rs`,
-`program_modules.rs`), reached with `#[path = "../support/…"]`; `fixtures/` stays where it was, so
+files a merged program and a program of its own both use (`font_variants.rs`,
+`parallel_send.rs`), reached with `#[path = "../support/…"]`; `fixtures/` stays where it was, so
 a module's `include_bytes!("../…")` became `"../../…"`. `every_file_is_a_module` in each
-`main.rs` (`tests/support/program_modules.rs`) fails for a file under the program's directory
+`main.rs` (`rinch_core::test_program`) fails for a file under the program's directory
 that no `mod` line reaches, which cargo would otherwise skip without a word.
 
 ## `test-wasm`'s echo ports
@@ -771,14 +1109,14 @@ as test programs merge, since more tests then share a process.
 
 ## Retargets and other trigger traps
 
-`ci.yml`, `docs.yml` and `perf.yml` run on `pull_request` events into `develop` (`ci.yml` and
-`docs.yml` into `main` too, with `landing.yml` and `release.yml`): opened, `synchronize`,
+`ci.yml`, `docs.yml` and `perf.yml` run on `pull_request` events into `develop` (`landing.yml`
+and `release.yml` into `main`): opened, `synchronize`,
 reopened (and Perf on its `perf` and `perf-regression-accepted` labels).
 
 - **A base change** fires only `edited`, which none of them lists. `base-changed.yml` listens
   for `edited` and, when `github.event.changes.base` is present, calls the new base's tiers as
-  reusable workflows: onto `develop`, `ci.yml`, `docs.yml` and `perf.yml`; onto `main`, `ci.yml`,
-  `docs.yml`, `landing.yml` and `release.yml`. Those checks are named `ci / test-changed (unit)`,
+  reusable workflows: onto `develop`, `ci.yml`, `docs.yml` and `perf.yml`; onto `main`,
+  `landing.yml` (every check `main` requires) and `release.yml`. Those checks are named `ci / test-changed (unit)`,
   `docs / docs (rustdoc)`, …, which are not the names a branch requires, so the same run carries
   the results over (`.github/scripts/retarget_checks.py`):
   - `hold`, at once, cancels the head commit's unfinished pull-request runs (they test the old
@@ -805,7 +1143,13 @@ reopened (and Perf on its `perf` and `perf-regression-accepted` labels).
   edit would then start a run whose jobs are skipped under the real checks' names, and the newest
   check of a name is the one the merge box shows, so a red `test-changed` would read as passed
   (#448). Each required list lives in `retarget_checks.py` too, and its self-test (run by `fmt`)
-  fails when that, this page and the workflows' job names disagree.
+  fails when that, this page and the workflows' job names disagree. `hold` runs the self-test
+  first, in a sparse checkout, so the self-test reads only the directories in its `INPUTS`
+  (`.github/scripts`, `.github/workflows`, `docs/internals`) and `hold`'s `sparse-checkout`
+  must list each of them. The self-test enforces both: it stops at once naming any input
+  directory that is absent, refuses to read a file outside `INPUTS`, and fails in `fmt` when a
+  job of `base-changed.yml` that runs it checks out less than `INPUTS`. Until #3279 `hold`
+  checked out `.github/scripts` alone, and every retarget failed there.
 - **Retarget a stacked PR before its base branch is deleted.** Deleting the parent's branch
   closes the child instead of retargeting it, and a PR whose base branch is gone cannot be
   reopened. Change the base first (`gh api -X PATCH repos/OWNER/REPO/pulls/N -f base=develop`),

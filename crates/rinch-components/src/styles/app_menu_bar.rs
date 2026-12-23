@@ -128,7 +128,7 @@ pub fn styles() -> String {
    reason this is not `absolute`: an absolutely positioned overlay is measured
    from a box that starts wherever its layout put it, so the below-titlebar one
    had to be handed a `top: -TITLEBAR_HEIGHT` to climb back to the window's top
-   edge. `build_overlay` in `rinch/src/menu/app_menu_bar.rs` takes no such
+   edge. `build_overlay` in `rinch/src/menu/app_menu_bar/mod.rs` takes no such
    offset now, and must not grow one back: a viewport-anchored box that is also
    offset lands off the top of the window.
 
@@ -286,3 +286,13 @@ pub fn styles() -> String {
 "#
     .to_string()
 }
+
+/// Classes that make this sheet needed (`super::CATALOG`, #3315).
+pub const TRIGGERS: &[&str] = &[
+    "rinch-app-menu-bar",
+    "rinch-app-menu-bar-wrapper",
+    "rinch-app-menu-entry",
+    "rinch-app-menu-item",
+    "rinch-app-menu-separator",
+    "rinch-app-menu-submenu",
+];

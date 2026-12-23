@@ -2,7 +2,7 @@
 //! handlers in the order `docs/internals/focus-and-keyboard.md` "The key
 //! handler order" sets out (issue #3062).
 
-use super::event_dispatch::hook_key_str;
+use super::key_naming::hook_key_str;
 use super::*;
 
 impl RinchApp {
@@ -332,6 +332,9 @@ impl RinchApp {
                         // A listener moved the keyboard off the editor: the
                         // editor no longer holds it, so its keymap does not
                         // act on the key.
+                    } else if self.keyboard_context_menu(key, modifiers, (vp_w, vp_h), actions) {
+                        // The menu key or Shift+F10 (#3342): the app's
+                        // `oncontextmenu`, or the text menu at the caret.
                     } else if key == KeyCode::Tab && !ctrl && !alt && !modifiers.meta {
                         // Tab and Shift+Tab are offered to the editor
                         // (`tab_key`: a table cell, a list binding that

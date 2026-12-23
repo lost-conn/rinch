@@ -49,13 +49,14 @@ surface's events: DOM hover and the cursor still follow the pointer. A capture w
 release went missing is ended through the missed-release heal (`release_press_gestures` →
 `release_surface_captures`): a window blur and a platform `PointerCancel` end every
 capture, a left press only the pressing pointer's (another finger's press proves nothing,
-and two fingers holding a surface is a pinch); the surface hears `PointerCancel` or, without
+and two fingers holding a surface is a pinch), and the OS's confirmed "no mouse button
+held" (#381, see `pointer-drag-tooltips.md`) only the mouse's; the surface hears `PointerCancel` or, without
 pointer events, a `MouseUp` at the cursor. A surface that is unregistered or leaves the
 document drops its capture silently (`prune_surface_captures`). Ctrl+wheel on a surface with
 pointer events is a `Pinch`; desktop negates winit's `delta_y` so the direction matches the
 browser's `deltaY` (`wheel_zoom_scale` takes the DOM sign). Pointer ids: desktop mouse `1`,
 tablet tool `2`, fingers above `1 << 32`; the web passes `pointerId` through; Android and
-embed report every pointer as the mouse. Pins: `app/surface_pointer_tests.rs`,
+embed report every pointer as the mouse. Pins: `app/tests/surface_pointer_tests.rs`,
 `shell/rinch_runtime/winit_input/pointer_source_tests.rs`, `rinch-web/tests/it/pointer/render_surface_pointer_events.rs`.
 
 **Pointer lock on a surface** (#2092). `RenderSurfaceHandle::request_pointer_lock`
@@ -87,7 +88,7 @@ motion goes through `dispatch_locked_surface_event`: the registry like any
 surface event, else the binding's handler, so a handle that was never mounted
 still hears it. The element leaving the document is the existing element-lock
 path (`pointer_lock::prune` on desktop; the browser on the web). Pins:
-`app/surface_bind_element_2219_tests.rs`, `rinch-web/tests/it/pointer/surface_bind_element_2219.rs`.
+`app/tests/surface_bind_element_2219_tests.rs`, `rinch-web/tests/it/pointer/surface_bind_element_2219.rs`.
 
 **A focused surface only swallows the keys it claims (issue #482).** `set_event_handler`
 still receives every `KeyDown`/`KeyUp` while the surface is focused — that delivery is
@@ -144,7 +145,7 @@ an inline `RenderSurface` got only its size before (`update_layout_size_by_id`),
 `layout_rect()` said `(0, 0)` on desktop, in embed and on the web alike; the desktop paints and
 `RinchContext::prepare_render_surfaces` now call `update_layout_rect_by_id` with the painted
 box, and on wasm `layout_rect()` reads the canvas's `getBoundingClientRect` when called. Pins:
-`render_surface::pacing_tests_1768`, `app/render_surface_pacing_1768_tests.rs`,
+`render_surface::pacing_tests_1768`, `app/tests/render_surface_pacing_1768_tests.rs`,
 `tests/main_thread/embed_render_surface_pacing_1768.rs`,
 `rinch-web/tests/it/pointer/render_surface_pacing_1768.rs` (Chrome 155; also passes in Firefox via
 Playwright).
@@ -286,7 +287,7 @@ device and its `RinchOverlayRenderer`; nothing there changed. Pins:
 `shell/gpu_device_1788_tests.rs` (on slots of their own: a real loss through `Device::destroy`
 is due once, a retired device's loss is ignored, a retire then a publish is announced with the
 new device, an external replacement is due and presented with; listeners), and
-`render_surface_device_loss_1788_tests.rs` (a surface's target and registered texture are
+`render_surface/device_loss_1788_tests.rs` (a surface's target and registered texture are
 dropped, and the next paint draws a frame unasked), and
 `gpu_device_errors_on_a_lost_device_do_not_panic_1788`. The runtime glue needs windows and has
 no test; it was checked live (Wayland, a Radeon 890M) by destroying the device from another
@@ -341,7 +342,7 @@ choice it was prepared with (`ShellWindow::prepared_with`), and parks it, retryi
 others; at the limit it settles with nothing. The rebuild's end prepares every hidden prepared
 window again (`redraw_lost_frame`), on that parked renderer though no shown window published a
 device, else by the startup rule. Any other hidden window is settled at once, as before. Pins:
-`device_loss.rs`'s `a_window_prepared_during_the_recovery_waits_and_is_rebuilt_on_the_new_device`
+`device_loss/tests.rs`'s `a_window_prepared_during_the_recovery_waits_and_is_rebuilt_on_the_new_device`
 (both `Auto` and `Gpu`, the first two device requests failing) and
 `outside_a_recovery_the_preparation_takes_the_startup_rule`, `a_window_closed_during_the_rebuild_is_skipped`,
 and on test-gpu
@@ -349,9 +350,9 @@ and on test-gpu
 (every window hidden, so only the parked renderer can carry the preparation). **External devices:**
 `note_external_gpu_lost()` marks the published generation lost (not due: the replacement is the
 app's), so `paint_frame` stops presenting; `poll_published` no longer polls an app's device. Pins:
-`render_surface_device_loss_1788_tests.rs` (the replacement done on the test device itself: retired,
+`render_surface/device_loss_1788_tests.rs` (the replacement done on the test device itself: retired,
 forgotten, published again, generation +2; an unmounted surface remounts with a fresh target; a
-late stale registration is refused, and one slipped in is dropped at use), `device_loss.rs`'s tests
+late stale registration is refused, and one slipped in is dropped at use), `device_loss/tests.rs`
 (an injected first failure retries and succeeds; a device that never comes ends with the startup
 rule at 5 s).
 
@@ -512,8 +513,8 @@ counter `split_frame_uploads`). **Memory cap (PR 5, D6):** a window's split
 memory (the scratch target at the size its kept slices need, each slice's
 masks and above slices; not the window's own textures, a `RenderSurface`'s,
 or the uploaded video frames, which in the scene sit in Vello's atlas:
-`split_frame::COUNT_UPLOADS`) may be `SPLIT_MEMORY_CAP_WINDOWS` (4) times
-the window's texture bytes (`split_frame::split_bytes`, `over_cap`). After
+`split_frame::cost::COUNT_UPLOADS`) may be `SPLIT_MEMORY_CAP_WINDOWS` (4) times
+the window's texture bytes (`split_frame::cost::split_bytes`, `over_cap`). After
 paint, `RinchApp::gpu_frame_kind` adds this frame's slices in paint order to
 what stays split from earlier frames; the first that passes the cap and every
 one after it are refused (`VelloPainter::refuse_split`,
@@ -568,8 +569,18 @@ nothing.
 - Example: `examples/webgpu-surface-web` (rinch DOM chrome + a WebGPU triangle drawn with `set_gpu_render_callback`, the same code as `examples/gpu-surface`; `trunk serve` over localhost so `navigator.gpu` is available).
 
 **Source files:**
-- `crates/rinch/src/render_surface.rs` — All RenderSurface types and registry (incl. the wasm32 canvas path: `canvas_element`, `set_resize_callback`, `setup_canvas_events`, `setup_resize_observer`, `WebSurfaceCleanup`)
-- `crates/rinch-web/src/event_delegation.rs` — document-level keyboard/focus routing into the surface (`KeyDown`/`KeyUp`/`TextInput`, focus-clear on outside click)
+- `crates/rinch/src/render_surface/` — all RenderSurface types and the registry, one module per responsibility (#3052); every item is re-exported at `rinch::render_surface::*`:
+  - `mod.rs` — the surface id counter and the thread-local registry (`SURFACE_REGISTRY`, `FOCUSED_SURFACE`)
+  - `handle.rs` — `RenderSurfaceHandle` and its methods (incl. the wasm32 `canvas_element` and `set_resize_callback`), the pacing rule (`draws_this_frame`, `wants_next_frame`)
+  - `registry.rs` — `create_render_surface*`, video surfaces and frame sinks, `mount_render_surface`, `unregister_render_surface`, the registry queries
+  - `writer.rs` — `SurfaceBuffer`, `SurfaceWriter`; `events.rs` — `SurfaceEvent`, pointers, `PinchTracker`, key data
+  - `gpu_types.rs` — `TextureSource`, `GpuSurfaceFrame`, `GpuTextureRegistrar`; `gpu_frames.rs` — texture readback, `collect_texture_sources`, the atlas budget, `draw_gpu_frame`, `GpuTarget`, `forget_gpu_device`
+  - `frames.rs` — `surface_route`/`SurfaceRoute`, inline-surface and compositor frame collection; `layout.rs` — layout sizes and positions
+  - `callbacks.rs` — `invoke_render_callbacks*`; `dispatch.rs` — event, pointer, pinch, key dispatch and the focused surface; `redraw.rs` — the direct window redraws
+  - `binding.rs` — bound elements (#2219); `component.rs` — the `RenderSurface` component
+  - `web.rs` (`WebSurfaceCleanup`, the rAF loop, canvas renewal, the blit) and `web_events.rs` (`setup_canvas_events`, `setup_resize_observer`) — the wasm32 canvas path
+  - tests: `compositor_routing_tests.rs` (and its GPU helpers), `gpu_element_tests.rs`, `gpu_atlas_tests.rs`, `pacing_tests_1768.rs`, `device_loss_1788_tests.rs`, `frame_release_tests.rs`, `video_surface_lifetime_tests.rs`, `focused_surface_per_document_tests.rs`; `crates/rinch/src/split_runtime_1865_tests.rs` is a child module too, kept beside the directory
+- `crates/rinch-web/src/event_delegation/` (`keys.rs`, `pointer_down.rs`) — document-level keyboard/focus routing into the surface (`KeyDown`/`KeyUp`/`TextInput`, focus-clear on outside click)
 - `crates/rinch/src/shell/desktop.rs` — `GpuHandle`, `WgpuRenderer::new` device injection
 - `crates/rinch/src/gpu_device.rs` — `RinchGpuConfig`, `ExternalGpu`, `device_features` (desktop and web)
 - `crates/rinch/src/web_gpu.rs` — the web's device (`set_gpu_config`, `set_external_gpu`, loss) and a canvas's GPU frame
@@ -595,15 +606,17 @@ the adapter's (a maximum lowered, an alignment raised) and never below the requi
 adapter cannot meet still fails device creation. The web's `web_gpu::acquire` uses the same function.
 Pin: `optional_limits_follow_the_adapter_2121` (pure).
 
-**Memory blocks of 8 MiB (#2473).** `request_rinch_device` asks for
-`MemoryHints::Manual { suballocated_device_memory_block_size: 8..8 MiB }`
+**Memory blocks of 4 MiB (8 MiB from #2473, now 4).** `request_rinch_device` asks for
+`MemoryHints::Manual { suballocated_device_memory_block_size: 4..4 MiB }`
 (`DEVICE_MEMORY_BLOCK`). With `MemoryUsage`, wgpu-hal gave gpu-allocator a range of 8 to 64 MiB,
 and each block it opened was twice the last, so a window-sized app reserved far more than it
-allocated. The measurement is the issue's table, summed up beside the constant. Host-visible blocks are half the range
-(4 MiB), and an allocation larger than a block is a dedicated one. Android's two device requests
+allocated. #2473 fixed the size at 8 MiB; 4 MiB, with Vello's 256-square first image atlas,
+took the mem-probe `monitor` scene from 75.3–75.5 to 69.6–69.9 MiB settled (`memory-gpu.md`). 4 MiB is
+gpu-allocator's smallest block, so host-visible blocks (wgpu asks half the range) are 4 MiB too,
+and an allocation larger than a block is a dedicated one. Android's two device requests
 keep `MemoryHints::Performance` (not measured), and `external_gpu`'s device is the app's own.
-Pin: `gpu_memory_blocks_stay_at_8_mib_2473` (`#[ignore]`d, lavapipe in CI: ten 3 MiB buffers
-open several blocks, none larger than 8 MiB).
+Pin: `gpu_memory_blocks_stay_at_4_mib_2473` (`#[ignore]`d, lavapipe in CI: ten 3 MiB buffers
+open several blocks, none larger than 4 MiB).
 - `crates/rinch/src/app_builder/` — the `App` builder (`gpu_config` / `external_gpu` in `render_options.rs`); `crates/rinch/src/shell/mod.rs` holds the deprecated shims
 
 ### Embed API
@@ -743,7 +756,7 @@ pattern):
   button/link: `true` — matching a browser's `:focus-visible` split, read
   from [`Node::is_focus_visible`](rinch_dom::node::Node::is_focus_visible):
   Tab/`request_focus` set it, a mouse press claiming `FocusTarget::Node`
-  never does (`claim_press_focus` in `event_dispatch.rs` only clears the
+  never does (`claim_press_focus` in `app/press_targets.rs` only clears the
   *previous* node's ring on a press).
 - A **registered** custom widget
   ([`FocusEntry::on_key`](crate::focus_registry::FocusEntry::on_key) via
@@ -761,9 +774,9 @@ generic node focused") for callers that genuinely want that question; it is
 the wrong one for input routing.
 
 **Source files:**
-- `crates/rinch/src/embed.rs` — `RinchContext`, `RinchOverlayRenderer`, `GameViewport`, `wants_keyboard()`
+- `crates/rinch/src/embed.rs` — `RinchContext`, `GameViewport`; under `embed/`: `context.rs` (`new`, `update`), `scene.rs` (`scene`, host textures, render surfaces), `host.rs` (`resize`, `wants_mouse`, `wants_keyboard()`, IME), `overlay.rs` (`RinchOverlayRenderer`), `debug.rs`
 - `crates/rinch/src/host_texture.rs` — host textures (#2082): `HostTexture`, `HostTextureImages`, the conversion pass
-- `crates/rinch/src/app/mod.rs` — `viewport_rect()`; `app/focus.rs` — `has_focused_input()`, `has_focused_contenteditable()`, `has_focused_node()`, `has_focused_key_consumer()`, `node_is_focus_visible()` (#548)
+- `crates/rinch/src/app/viewports.rs` — `viewport_rect()`; `app/focus_queries.rs` — `has_focused_input()`, `has_focused_contenteditable()`, `has_focused_node()`, `has_focused_key_consumer()`, `node_is_focus_visible()` (#548)
 - `crates/rinch/src/focus_registry.rs` — `wants_key_routing()`, the `FocusEntry::on_key` check behind `has_focused_key_consumer()`
 
 **Documentation:** `docs/src/guide/game-engine.md`

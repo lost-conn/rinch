@@ -150,9 +150,12 @@ window.resize(400, 250);
   mounts it at the main window's too (unless its content sizes it), and
   `set_scale` after it gives the reads the shell gives for an output whose
   scale differs.
-- **Each turn** gives every open child its `AboutToWait` and, when its layout
-  is pending, the style, layout and bounds the shell resolves before a frame,
-  short of painting: `bounds()` and `bounds_signal()` readers are current.
+- **Each turn** gives every open child, when its layout is pending, the style,
+  layout and bounds the shell resolves before a frame, short of painting, then
+  its `AboutToWait` and the layout that left pending: `bounds()` and
+  `bounds_signal()` readers are current. That order holds per window only: a
+  child takes its turn after the main window's `AboutToWait`, where winit gives
+  every window its frame before any `about_to_wait`.
 - **Its requests are its own.** What its code asks of its window, through its
   `WindowHandle` or with `rinch::windows` in its document, is in its
   `take_requests()`, in the order made, and no longer in the app's
@@ -291,6 +294,29 @@ app.settle(); // the worker's write is applied at the app's next turn
 assert_eq!(app.text("#status"), "done");
 ```
 
+A worker that answers with a closure, not a value, sends it back through a
+`HostThread` taken on the thread that started the work (#3201): in an app that
+is the main thread, under `TestApp` the test's own thread, so the closure runs
+in that test's turn and in no other test's. Where an app writes
+`run_on_main_thread(move || done(answer))`, write:
+
+```rust
+let home = rinch::HostThread::current(); // where the work starts
+std::thread::spawn(move || {
+    let answer = slow_work();
+    home.run(move || done(answer)); // `done` may read and write signals
+});
+```
+
+It is the same for a callback parked with `park_main_callback`: resume it with
+`home.run(move || resume_main_callback(id, answer))`. `home.run` always queues,
+even when called on that thread, and needs no running event loop: the closure
+runs at the app's next turn (`settle()` runs one). In an app with one main
+thread it does what `rinch::run_on_main_thread` does. A `HostThread` whose
+thread has ended (its test finished) drops what is sent to it, with a warning.
+rinch's own workers answer this way: `rinch_http::fetch` and the wake of a
+`spawn_local` task.
+
 No `--test-threads=1` is needed. The one exception is in [Limits](#limits).
 
 ## Time
@@ -415,7 +441,7 @@ All positions are logical (CSS) pixels, at any scale factor — the space
 | `wheel(x, y, dx, dy)`, `wheel_on(target, dx, dy)` | a trackpad scroll of that many pixels; positive `dy` scrolls the content down (the DOM's `deltaY`) |
 | `wheel_lines(x, y, lx, ly)` | a mouse wheel's notches, which glide |
 | `set_modifiers(ModifierState { .. })` | modifier keys held from now on, for keys, clicks and wheels |
-| `key_down(key)`, `key_up(key)`, `press_key(key)` | a key, by its `KeyboardEvent.key` name: `"a"`, `"Enter"`, `"Space"`, `"Escape"`, `"ArrowDown"`, `"F1"`–`"F12"`, … With Shift held a letter types its capital |
+| `key_down(key)`, `key_up(key)`, `press_key(key)` | a key, by its `KeyboardEvent.key` name: `"a"`, `"Enter"`, `"Space"`, `"Escape"`, `"ArrowDown"`, `"F1"`–`"F12"`, `"ContextMenu"` (the menu key), … With Shift held a letter types its capital |
 | `type_text("hi\n")` | one keystroke per character (`\n` is Enter, `\t` Tab) |
 | `ime_commit(text)` | an input method committing text to the focused field |
 | `focus(target)` | `NodeHandle::focus()`, as app code calls it |
@@ -431,10 +457,13 @@ and `click(x, y)`.
 A key a menu shortcut owns goes to the menu first and the app sees nothing, as
 with a real keyboard.
 
-After each input the harness runs one turn of the event loop: the queue of
-main-thread callbacks, `AboutToWait` (transitions, animations, layout), and a
-frame painted with the software renderer when one was asked
-for. When the call returns, effects have run and layout is current.
+After each input the harness runs one turn of the event loop, in the order
+winit runs it on the desktop: the queue of main-thread callbacks, a frame
+painted with the software renderer when one was asked for, then `AboutToWait`
+(transitions, animations, layout) and a frame for what that asked. The frame
+comes before `AboutToWait` as it does in a real window, so work that only
+`AboutToWait` would do for the input's changes is missing here as it is there
+(#3256). When the call returns, effects have run and layout is current.
 `app.settle()` runs further turns until the app stops asking for frames — for a
 change made outside input, or a short transition.
 
@@ -447,7 +476,7 @@ change made outside input, or a short transition.
 | `text(target)` | `textContent` |
 | `attribute(target, name)` | an attribute |
 | `value(target)` | an `<input>`/`<textarea>`/`<select>` value as the user left it |
-| `computed_style(target, name)` | a computed property, in the form the MCP `get_computed_styles` tool reports (`"display"`, `"background-color"`). Unstable: these are rinch's internal names and spellings |
+| `computed_style(target, name)` | a computed property, in the form the MCP `get_computed_styles` tool reports (`"display"`, `"background-color"`; an SVG element's `stroke-dashoffset`, `d`, … in their CSS spelling, `"40px"`). Unstable: these are rinch's internal names and spellings |
 | `bounds(target)`, `center(target)` | the painted border box (`getBoundingClientRect()`), logical pixels |
 | `focused()` | the element with keyboard focus |
 | `take_actions()` | what the app asked the window for (a cursor, a window drag, exit) |
@@ -459,12 +488,43 @@ change made outside input, or a short transition.
 `app.app()` hands out the underlying `RinchApp` for anything the harness does
 not wrap.
 
+## Reading the frame
+
+`frame()` is the frame the window last presented, read back without painting
+again: a `Frame` of RGBA8 pixels, rows top to bottom, at the window's physical
+size (its logical size times the scale factor). It is `None` while the window
+is hidden, and before it has presented. `frame_region(target)` is the part an
+element is painted in: its `bounds` in physical pixels, rounded outwards (#3200).
+
+```rust
+let mut app = TestApp::mount(|__scope: &mut RenderScope| {
+    rsx! { p { id: "badge", style: "color: black; width: max-content", "3 new" } }
+});
+let badge = app.frame_region("#badge").unwrap();
+let ink = badge.pixels().as_chunks::<4>().0.iter().filter(|p| p[0] < 128).count();
+assert!(ink > 0, "the badge's text is visible");
+assert_eq!(app.frame().unwrap().pixel(0, 0), [255, 255, 255, 255]);
+```
+
+`Frame` has `width()`, `height()`, `pixels()`, `pixel(x, y)` and
+`crop(x, y, w, h)`. Alpha is premultiplied, as the renderer paints it; a
+window that is not `transparent` is opaque, so its pixels are plain RGBA.
+
+**Golden images.** The software renderer is deterministic: the same build,
+given the same document, fonts, size and scale, paints the same bytes. Across
+machines that holds only when the fonts are the same, so bundle the app's fonts
+with `.fonts(..)` and name them in its CSS (a generic family such as
+`sans-serif` is the host's own font: DejaVu on CI), and when the build target
+is the same (architecture and CPU features). Where those can differ, check
+coarse facts instead: a box has pixels unlike its background, two states paint
+different colours.
+
 ## Limits
 
 - **No OS windows.** The main window and the windows a component opens are
   driven without one; the native menu bar, the tray and the operating system
   are not there. Menu *shortcuts* are matched. A window a component opens is
-  not painted.
+  not painted, so it has no `frame()`.
 - **Outputs only as played.** With no `set_outputs` there are none, and a
   window bound to an output is never refused; what the compositor does to a
   window when its output goes is the test's to play (see
@@ -480,12 +540,13 @@ not wrap.
 - **A worker's `run_on_main_thread` names no app.** Tests run in parallel, a
   `TestApp` on each test thread, and each app drains only its own main-thread
   work: a `Signal::send` or `update_send` reaches the app whose thread created
-  the signal, from any thread (see [Threads](#threads)). A closure a worker
-  thread queues with `run_on_main_thread` (or `rinch_core::dispatch_main_callback`)
-  is the exception: it belongs to no thread, and whichever test's turn drains
-  first runs it. A signal it writes (`run_on_main_thread(move || s.set(..))`)
-  is then another thread's, and the write is dropped with a warning; write
-  from a worker with `s.send(..)`.
+  the signal, from any thread, and so does a closure sent through a
+  `HostThread` (see [Threads](#threads)). A closure a worker thread queues
+  with `run_on_main_thread` (or `rinch_core::dispatch_main_callback`) belongs
+  to no thread, and whichever test's turn drains first runs it, on its own
+  thread: a signal it reads there panics as a freed signal, a write is
+  dropped with a warning, and a callback it resumes is not found. Send it
+  through a `HostThread` taken where the work starts.
 - **A signal written with `send` lives on an app's thread.** Make it inside the
   `TestApp` (or on any thread that hosts one). A signal made on a bare test
   thread with no `TestApp` has nothing to apply writes to it: a worker's
@@ -498,9 +559,11 @@ not wrap.
   installed fonts.
 - **Punctuation chords** (`Ctrl+/`) do not reach a menu shortcut; letters,
   digits and named keys do. The key still reaches the app.
-- **Window actions are recorded, not performed.** A right click in a text field
-  shows up as `AppAction::ShowTextContextMenu` in `take_actions()`; no menu
-  opens. The same goes for cursor changes, window drags and exit, and for the
+- **Window actions are recorded, not performed.** Cursor changes, window
+  drags and exit show up in `take_actions()`. (The built-in text menu is not
+  one: a right click in a text field, or the menu key or Shift+F10 there,
+  opens the runtime's own DOM menu, as in an app, and
+  `app().is_text_context_menu_open()` answers it.) The same goes for the
   window requests other than show, hide, prepare, focus and size (a position,
   a layer surface, a minimize), which are only in `take_window_requests()`.
 - **No compositor.** A layer surface, an output, `always_on_top` and the like

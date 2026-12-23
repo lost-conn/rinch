@@ -64,6 +64,30 @@ box:
   one of the fields `same_text_layout_inputs`/`same_measured_text_inputs`
   compare, so a later `font-size` change still re-shapes this text with no
   change needed there.
+  **OpenType features and variation axes follow the same list (#3305).**
+  `ComputedStyle::font_settings` (`computed_style/font_settings.rs`) folds
+  the `font-variant-*` longhands and `font-kerning`, then
+  `font-feature-settings` (CSS Fonts 4 §7.2: a later tag wins; Stylo
+  computes that property sorted by tag), into parley's feature list, and
+  `font-variation-settings` into its variation list
+  (`from_stylo/font_features.rs`; the variation property is parsed because
+  `set_stylo_prefs` turns on `layout.variable_fonts.enabled`). It is on every
+  row the spacings are: `build_parley_layout` and `hash_text_layout_inputs`,
+  the IFC root's `TextStyle`, `inline_style_props` (pushed unconditionally,
+  so a span at `normal` resets; borrowed from the computed style, since an
+  `IfcText` span lives no longer than the node slab, so no span copies its
+  lists on a build, #3382: `tests/span_feature_lists_3382_tests.rs` counts
+  the allocations), `same_inline_text_style`, the `TextMeasure`
+  context and `shape_text_leaf`, the ellipsis rebuild (`EllipsisStyle`),
+  `cached_label_width`/`label_text_width` and paint's on-demand fallback, and
+  in both `same_text_layout_inputs` and `same_measured_text_inputs` (a
+  feature such as `tnum` changes advances). `normal` is `None` and pushes
+  parley's static empty list, so the common style allocates nothing. Pinned
+  by `text_and_fonts/font_features_3305_tests.rs`, each fixture against the
+  bundled Inter's `tnum`/`zero`/`ss01` or Space Grotesk's `wght` axis. Not
+  read by the font metric probes (`char_metrics`, `font_box`): they read the
+  face's own ascent, descent and unshaped `0` advance, as Chrome's font
+  metrics do.
 - **An atomic inline is sized by its own passes and no compute (#661).**
   `inline-block`, `inline-flex` and `inline-grid` boxes are detached from their
   parent's Taffy child list so the enclosing IFC can measure them as Parley
@@ -107,7 +131,7 @@ box:
   not its natural, size" (`AtomicContributions`), which a percentage box has
   never meant.
   **The box's own values an in-flow child resolves against its parent are
-  pinned as lengths** (`ifc.rs::pin_containing_block_sizes`, #1277, #1420,
+  pinned as lengths** (`ifc/percentages.rs::pin_containing_block_sizes`, #1277, #1420,
   #1480): a detached root's percentage basis is the available space it is
   computed under, which is max-content on the block axis always and on the
   inline axis for an `auto` box that fits. So whenever the box is measured
@@ -252,6 +276,66 @@ the width they were wrapped at and picked by the box's **unrounded** width) for
 an `inline-flex` / `inline-grid`; before #904 the latter kept none, and paint
 re-shaped every such label on every frame.
 
+**A text write whose box keeps its size lays out nothing above it (#3313;
+`layout_engine/text_cutoff.rs`).** A text write used to mark its box dirty in
+Taffy, and every ancestor with it, so the next resolve ran the root compute:
+each ancestor's algorithm again and every box read back, for a dashboard's
+figures that came out the size they were (72 clocks ticking: 3.4 ms a frame,
+1.6 ms after, release, `perf_text_cutoff_scenarios`' dashboard).
+
+- **The measure log.** A box a text write has armed keeps a `MeasureLog`
+  (`node/layout_tree/measure_log.rs`, beside its Taffy cache in
+  `LayoutBoxes::logs`, a side table: a document whose text never changes keeps
+  none): every uncached measure the **root compute** made of it since its cache
+  was last emptied, `(LayoutInput, LayoutOutput)`, in order. That is every
+  question anything above it has an answer cached from. The log gives up
+  (`valid = false`) on what its input does not describe: a measure beside
+  floats or for an intrinsic block context (`BlockContext`), any other compute
+  measuring the box (`logs_measures` is set only by `run_taffy`), a layout of
+  the box under floats, more than 24 entries, the same input answered twice
+  differently. An input logged again moves to the end, so the log ends with
+  the box's current final layout (Taffy keeps one per box), which the check
+  must replay last. `mark_dirty` and a cache clear empty it with the cache,
+  and an **empty log checks nothing**: a restyle that re-shapes the text
+  (`:hover { color }`) marks the box without laying out, and a write after
+  it was cut off against no answers at all, leaving the box its old size
+  (`a_write_after_a_colour_restyle_lays_out`).
+- **The write** (`write_text_checked`, from `set_text_content`): a box that
+  can be checked (`checkable_text_leaf`: a text leaf, `NodeContext::Text`, or
+  an IFC root whose own box is a childless `InlineRoot` holding only text and
+  box-less inline elements; non-empty, non-white-space old and new text, no
+  table, no `line-clamp`, no atomic-inline or collapsed ancestor, no #466
+  measure leaf) is written with no Taffy mark and no `layout_dirty`. The root's
+  `text_layout` and measured sizes are dropped as before and it joins
+  `dirty_ifc_text_roots`; the leaf goes on `Invalidation::text_checks`. A box
+  with no valid log takes the old path and arms one: its first write lays out.
+- **The check** (`check_text_writes`, before the `layout_dirty` gate in
+  `resolve_layout`): `run_taffy`'s `TaffyJob::Check` replays each leaf's log
+  through the root compute's own measure closure and compares every answer
+  exactly. All equal: nothing is marked, the resolve takes the text-only path
+  (`layout_engine/text_only.rs`), which rebuilds the roots' lines at the sizes
+  they have and clamps scroll offsets (`text_writes_cut_off`). Any different:
+  the leaf is marked dirty, `layout_dirty` set, and the compute runs
+  (`text_writes_relaid_out`). The answers the check took go into the leaf's
+  cache and log (`LayoutTree::seed_measures`), and its root's sizes are kept
+  (`IfcState::measured_since_write`), so a relaid-out write costs what it
+  did before. A pending structural pass sends every checked leaf to the
+  compute.
+- **Exact, so conservative.** A grid's `1fr` track (`minmax(auto, 1fr)`) or
+  a flex column asks an item its min-content width; a figure whose glyphs
+  kern differently ("12.3%" → "21.3%" in Inter, 0.09 px) changes that answer
+  and lays out, sub-pixel as it is. Clocks and fixed-size boxes are cut off.
+- **Oracle.** `text_write_cutoff_3313_tests` rewrites random documents (flex
+  rows and columns, grids, fixed and shrink-to-fit boxes, `nowrap`, spans,
+  inline-blocks, floats) frame after frame and compares every box and every
+  root's lines with a fresh document of the same texts. It found two
+  differences that are not the cut-off's, both present without it: a clean
+  block whose float leaves it was answered from its cache, so the float was
+  not placed again and later blocks were not placed beside it (#3339, fixed:
+  `dependencies.md` "Taffy Fork", item 37; the oracle's floats now leave their
+  parents), and lines kept by `WidthKeep` (#3243) keep the line box they were
+  built with (the oracle compares where each line's content sits).
+
 **A resize restyles only what the size reaches** (`RinchDocument::restyle_for_viewport_change`).
 `Stylist::set_device` answers which stylesheet origins' media-query results
 flipped; only such a flip rebuilds the cascade data and re-cascades the whole
@@ -282,15 +366,16 @@ layout. (An append *under* an element with a pending change still resolves it
 first.) So a spinner hidden and shown again before the first layout, with only
 unrelated appends in between, keeps its animation clock — never having been
 cascaded hidden — which is what a browser does, since it styles nothing
-between the two writes. `style_invalidation_twin_tests.rs` checks the
+between the two writes. `style_invalidation_twin_tests/` checks the
 pre-layout targeted walk against a fresh document, a full re-cascade and a
 forced-full-walk twin (`random_pre_layout_*`, `named_pre_layout_shapes_*`).
 `crates/rinch-dom/tests/it/block_flex_and_grid/sibling_scaling_tests.rs` asserts that no counter grows
 faster than the row count between 1,000 and 4,000 rows.
 `crates/rinch-dom/tests/it/style_and_selectors/viewport_restyle_tests.rs` is the twin oracle.
 
-**Style invalidation: what a change restyles** (`style_resolution/invalidation.rs`,
-`resolve.rs`). An attribute, class, id or `:hover`/`:focus`/`:active` change used
+**Style invalidation: what a change restyles** (`style_resolution/invalidation.rs`;
+attribute writes Stylo cannot see in `attribute_invalidation.rs`, child-list
+changes in `child_list_invalidation.rs`; `resolve.rs`). An attribute, class, id or `:hover`/`:focus`/`:active` change used
 to re-cascade the element's whole subtree whatever the selectors said, and never
 a sibling — so `+`, `~`, `:nth-child`, `:first-/:last-/:only-child` and `:empty`
 went stale on class toggles, insertions and removals. Now:
@@ -318,8 +403,96 @@ went stale on class toggles, insertions and removals. Now:
   stylo 0.21 `attr()` is a substitution function (in any property, not only
   `content`) that the cascade resolves through `TElement::get_attr`, and that
   call flags the element (`Node::content_reads_attrs`, cleared before each
-  cascade of the element). `:nth-child(… of S)` needs nothing extra: Stylo's maps record the
-  selectors inside `of S`.
+  cascade of the element).
+  The snapshot is taken only for an attribute something can read (#3527):
+  `class`, `id`, an attribute that decides a state bit
+  (`stylo_impl::STATE_ATTRIBUTES`, which `element_state_tests.rs` holds to
+  exactly what `element_state` reads), or one
+  a rule names (`Stylist::any_applicable_rule_data` with
+  `might_have_attribute_dependency`, Gecko's `MightHaveAttributeDependency`).
+  Any other write (an `aria-label`, a path's `d`) takes none; the forced
+  restyles above do not depend on the snapshot. Stylo's visitor files an
+  attribute from inside `:is()`, `:where()` and `:not()`, at any depth and
+  behind any combinator (`attribute_snapshot_nested_3541_tests.rs`), and
+  from `:has()`, `:nth-child(… of S)` and `@scope` preludes, which rinch
+  turns on since #3551; that file writes one in each. An `attr()` in a container query is filed as well, but `@container`
+  is off as a whole (`layout.container-queries.enabled`), and with it and
+  `style()` queries turned on a `style(--v: attr(data-x))` condition still
+  made no `data-x` write snapshotted (#3541): turning container queries on
+  needs its own look at the skip.
+- **`:has()`, `:nth-child(… of S)` and `@scope` (#3551).** Stylo's
+  invalidator handles `@scope` roots and limits itself. The other two need
+  the host's half, as in Gecko:
+  - *`of S`*: Stylo files a selector inside `of S` like one inside `:is()`,
+    against the changed element only, so the siblings whose index it moved
+    stay stale. `nth_of_invalidation.rs` is Gecko's `RestyleSiblingsForNthOf`:
+    a snapshot whose id, class, attribute or state change some `of S` names
+    (`might_have_nth_of_*_dependency`), under a parent flagged
+    `HAS_SLOW_SELECTOR_NTH_OF`, restyles the later siblings, or all of them
+    for an `nth-last` form (`HAS_SLOW_SELECTOR`). Child-list changes already
+    restyled the siblings through those flags.
+  - *`:has()`*: `relative_invalidation.rs` drives Stylo's
+    `RelativeSelectorInvalidator` for each snapshotted element a `:has()`
+    search visited (`RELATIVE_SELECTOR_SEARCH_DIRECTION_*`, set by matching),
+    **before** Stylo's own pass marks the snapshot handled; for an inserted
+    element (`note_relative_insertion`), one about to leave
+    (`note_relative_removal`, called from `remove_from_children` and the bulk
+    clears while it is still in the list), its siblings' positions
+    (`note_relative_child_list_changed`) and an `:empty` flip
+    (`note_relative_empty_flipped`). The anchors it reports are restyled
+    (self and subtree, or later siblings for `ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT`
+    behind a sibling combinator); an anchor in a `display: none` subtree,
+    which Stylo's walk skips, is marked directly. Each entry point returns at
+    once unless a `:has()` search visited the element. The position hook
+    (`relative_position.rs`, #3580) reads which positions the `:has()`
+    dependencies applying to the parent read, and runs only the children the
+    change moved, as Gecko does: for `:first-child` the nearest element after
+    the change if none is before it, for `:last-child` the nearest before it
+    if none is after, for an index counted from the start (`:nth-child()`,
+    `:nth-of-type()`) every element after it, for one counted from the end
+    every element before it, and both sides for `:only-*`. Stylo files every
+    non-edge index under one `NTH` state, `:nth-child(… of S)` and
+    `:nth-last-child(… of S)` included (the Stylo fork's, #3619), so the
+    direction comes from the dependency's selector. Before, every searched
+    child ran on every change,
+    so building a list under any structural `:has()` was quadratic (2750
+    examined for 50 appended rows under `:first-child`, 100 now). The
+    insertion hooks take the new child's index from the verb that placed it
+    (`note_child_inserted`), not from a scan of the list (#3591), and a
+    `replace_node` of an element by one of the same name reads only the
+    dependencies that hold an `of S`, since no other child's index or type
+    index moved. The maps hold only the `:has()` arguments' dependencies, so
+    an `of S` in an ordinary rule costs a change nothing here, and an append
+    under `:has(> :nth-child(… of S))` beside a plain `:nth-last-child()`
+    rule runs no row before it (2 `relative_invalidations` for a 100-row
+    list; 202 before #3605). An `of S` counts whatever
+    its An+B: `:nth-last-child(1 of .x)` is no edge, though
+    `NthSelectorData::is_simple_edge` (which reads only An+B) says it is, so
+    `NthDirections` skips the edge forms for a plain `:nth-child()` only, and
+    the fork files an `of S` under `NTH` and never an edge state.
+    It used to skip `(1 of S)` too, and an append after the `p` under
+    `:has(> p:nth-last-child(1 of .x))` left the anchor matched (#3611).
+    Stylo's stand-in optimization (`can_be_ignored`) took the **next**
+    sibling as the stand-in for an element with no previous one, which is
+    unsound across a sibling combinator: under `div:has(> .x + .y)`,
+    removing the first child of `[.x, .x.y]` was skipped because `.x.y`
+    matches `.x`. The fork refuses that stand-in when a `+`/`~` follows the
+    dependency's compound (#3619). Until then (#3598 to #3619) rinch filled
+    both gaps itself, in `relative_own_dependencies.rs` and an `of S` walk of
+    its own (`NthOfInHas`); both are gone. Until the fork's fix for #3604 a
+    compound holding only a type, `*` or `:not()`, left of a filed one (the
+    `p` of `:has(> p + .y)`), had no dependency at all, so nothing restyled
+    the anchor (`dependencies.md`
+    "Stylo Fork"). The bulk clears
+    (`dom_impl/clear_children.rs`) take each child out of the list, last
+    first, before the next child's removal hook reads its siblings there:
+    `set_inner_html` freed each child while it was still listed, and the next
+    hook read a freed slot and panicked (#3590).
+    `relative_invalidations` counts what it examined: 0 in every perf
+    baseline without a `:has()`, and pinned per change in
+    `perf_has_position_scenarios.rs`. The twin's stylesheet carries `:has()`
+    and `@scope` rules (`--r41`…`--r54`, the position forms among them), so
+    the random oracle covers them.
 - **Stylesheet changes use Stylo's stylesheet invalidation** (#884,
   `style_resolution/sheets.rs`). `load_css`, `set_theme_css` and a `<style>`
   element's sheet coming, going or changing text record the sheet on the
@@ -493,12 +666,33 @@ went stale on class toggles, insertions and removals. Now:
   not implemented; when they are, a style-query container's change must give
   its descendants a hint. Generated `::before`/`::after` boxes still match on
   each cascade of their element. A 1000-child colour animation tick went from
-  1001 matches to none (`perf_counter_baselines.rs`,
+  1001 matches to none (`perf_counter_baselines/`,
   `colour_animation_over_1000_children`).
 - **Non-cascade inputs of `apply_stylo_styles_to_taffy` are re-synced
   explicitly**: a node that starts or stops being a containing block re-syncs its
   absolute descendants (ICB sizing), alongside the resize/floor/select re-syncs
   above.
+- **A `field-sizing: content` textarea is re-measured when its text changes,
+  without a restyle** (#3203). Its measure context (`FormControlMeasure::
+  content_sizing`) is keyed on a hash of its text (value, or placeholder while
+  empty), the font generation and every text-builder input, and re-derived by
+  `sync_form_control_measure` wherever the style is written. A value write, a
+  text-child write or a `placeholder` write restyles nothing, so
+  `resolve_layout` first runs `resync_content_sized_textareas` over the
+  textareas queued in `Invalidation::textarea_extent_dirty` (the queue the
+  scroll extent's refresh already keeps): a changed key replaces the context,
+  which dirties the Taffy node and sets `layout_dirty`. Its heights per width
+  are cached on the node (`FormCaches::content_sized_heights`), so the
+  repeated measures of one layout shape once per width
+  (`shape_content_sized_field`: 2 for a value write at a fixed width).
+  The desktop shell writes a focused field's `value` itself as the user types
+  (`write_attribute`, not `set_attribute`), so it calls
+  `RinchDocument::note_field_value_changed`, which queues the textarea there
+  as `push_dirty` would (#3256). Before, nothing queued it: a keystroke left
+  the box one row tall until a focus change restyled it, and `TestApp` hid
+  that because its turn ran `AboutToWait` before the frame, where the
+  transition tick re-synced the measure of every `LAYOUT`-dirty node. Its turn
+  now paints first, as winit does.
 - **Per-element cost**: a bloom filter of the ancestors (pushed and popped by
   the walk) rejects descendant combinators early.
 - **`query_selector` uses the cascade's matcher, without its flags** (#1796,
@@ -514,7 +708,7 @@ went stale on class toggles, insertions and removals. Now:
   `testing::query_selector`, is the same matcher from `<body>` (included), with
   the old one-simple-selector matcher as the fallback for a string CSS rejects.
 
-`crates/rinch-dom/tests/it/style_invalidation_twin_tests.rs` is the oracle (named
+`crates/rinch-dom/tests/it/style_invalidation_twin_tests/` is the oracle (named
 scenarios plus a seeded random differential, `RINCH_TWIN_SEEDS=n` for more).
 
 **Two text caches survive across frames, and nothing drops either wholesale.**
@@ -550,7 +744,18 @@ input a shaped layout is built from:
   restyle that invalidates regardless, because the nodes an inline layout
   names were freed and minted again; a `::before`/`::after` box that still
   generates is kept and restyled in place (#1023), so a hover on its
-  originator re-shapes nothing it did not change.
+  originator re-shapes nothing it did not change. The originator's cascade
+  finds the box by `Node::is_generated_box`, a flag set when the box is
+  minted (`Node::generated_pseudo`), **not** by the box's cached pseudo style
+  (#3433): every whole-document restyle (theme, colour scheme, device pixel
+  ratio, a media flip on resize, a stylesheet or `prefers-reduced-motion`
+  change, the root font size) and every subtree invalidation drops the cached
+  style of every node, generated boxes included, and the originator's cascade,
+  which the same pass always runs, refills it in place. Recognised by its
+  style, the box was taken for a list marker after any of those passes but the
+  two that skipped it, and freed and minted again: a new node, its animation
+  back at t=0, its transition lost. A new pass that drops cached styles needs
+  no special case for generated boxes.
 - **A structural pass drops only the roots whose content moved**
   (`refresh_ifc_signatures`, after the atomic inlines are sized; a scoped pass
   signs only its own containers' roots). It hashes
@@ -635,20 +840,46 @@ input a shaped layout is built from:
   widest line (a right-aligned `a` in a 50px `nowrap` box sat at 0, Chrome
   41.02), so its paint layout is broken line by line with the content width
   set as each line's alignment width (`ifc::break_unwrapped`, through
-  `set_prior_line_width`; the content box itself, not the pixel of auto-width
-  slack `ifc_paint_max_width` breaks with — except that an auto-width root
-  whose paragraph is within a pixel of its content width, a shrink-to-fit
-  box rounded from that paragraph, is aligned within the paragraph's own
+  `set_prior_line_width`; the rounded content box — except that a root
+  whose paragraph is as wide as its unrounded content width, a shrink-to-fit
+  box sized from that paragraph, is aligned within the paragraph's own
   width, `ifc::AlignWidth`), and an overflowing line keeps parley's start
   alignment, as CSS does. Since a line's `inline_max_coord` is then the
   box's width, an overflowing line's content passes it: what reads a line's
   horizontal extent for ink takes its placed content too
   (`paint::text::ink_reach::line_reach`), and the paint layout is rebuilt when the
   alignment width changes as well as the break width
-  (`InlineLayout::align_width`; an auto-width root and a declared one a pixel
-  wider break at the same width). It is not broken *at* that width:
+  (`InlineLayout::align_width`). It is not broken *at* that width:
   parley marks a break opportunity after every inline box whatever the wrap
-  mode, so a `nowrap` paragraph with a chip would wrap after it. **Soft wraps
+  mode, so a `nowrap` paragraph with a chip would wrap after it. **The paint layout is broken at the
+  root's unrounded content width** (#3202, `ifc_paint_max_width`), the width
+  its measure broke the lines at; Taffy rounds the box afterwards. It used to
+  be the rounded width plus a pixel of slack for every `auto`/keyword width
+  (#626, #691), meant for a shrink-to-fit box floored from its text, which
+  let a stretched block's paint fit a word its measure had wrapped: the line
+  ran up to a pixel past the box, and an `overflow-x: auto` ancestor showed a
+  scrollbar (`rinch/src/app/tests/html_view_overflow_3202_tests.rs`). **A paint
+  layout is kept across a width change that moves none of its lines**
+  (#3243, `ifc::WidthKeep`): the unrounded width moves by a fraction of a
+  pixel far more often than the box (an edit in one cell of an auto-layout
+  table moves every column), and rebuilding on every such move cost
+  `dom::table_cell_edit` 29%. Kept are wrapping paragraphs that took no
+  soft wrap, start-aligned left to right, whose widest line (as a measure
+  counts it) fits the new width with 0.01px to spare, and paragraphs that
+  may not wrap whose alignment width (`ifc::aligned_within`) comes out the
+  same; in both the glyph-overflow answer must not change. Since #3249
+  soft-wrapped paragraphs are kept too, start-aligned left to right and not
+  justified, when the new width lies inside the range over which parley's
+  breaker made each decision it made (`parley::Layout::break_fit_range`,
+  Parley Fork item 24), 0.01px inside each end; a paragraph whose lines
+  rinch breaks again after parley (`hang_pass`) or whose tab stops rebuild
+  it takes none. Floats, a
+  percentage `text-indent`, `text-overflow: ellipsis` and `line-clamp`
+  take no keep. A kept layout keeps the widths it was built at (so a
+  restore after eviction builds the same lines); the one thing that differs
+  from a fresh build is each wrapping line's line-box end
+  (`inline_max_coord`), past its text, which is read only as a bound for
+  culling, ink and the hit-test prune. **Soft wraps
   next to atomic inlines follow `white-space`** (#1238): parley allows
   a break after every inline box, and before one whenever the character
   before it wraps. Chrome 155 asks the `white-space` of the element the box
@@ -896,22 +1127,31 @@ both with a fresh layout; its module doc lists what it found.
 
 **Text inside an IFC has no Taffy node** (`crates/rinch-dom/src/text_leaf.rs`,
 module doc). Taffy never lays out text an inline formatting context holds (the
-root is measured as a whole), so such a text node's `taffy_id` is `None`, like
-a comment's. A text node is born without one (`create_text`,
+root is measured as a whole), so such a text node has no layout box
+(`LayoutTree::taffy_of_node` is `None`), like a comment. A text node is born without one (`create_text`,
 `set_text_content`'s replacement); the structural pass, before
 `sync_display_contents`, gives a `NodeContext::Text` leaf to each connected
 text node in its scope that `text_leaf::may_be_taffy_box` says Taffy may lay
-out (a flex or grid item's own text, hidden text, and text inside or after a
-`display: contents` wrapper that holds an in-flow block), attached where an
-append would have put it, so the rest of the pass sees the tree it saw when
-every text node had a leaf. The predicate walks up through non-atomic inline
-elements and through wrappers that hold only inline content (rsx's `if`,
-`match` and `for` wrappers inside a paragraph), working out whether a wrapper
-holds a block from the DOM itself (`ContentsScan`), since
-`contributes_in_flow_block` is the previous pass's until the pass recomputes
-it. Text inside or after a block-holding wrapper in a block container is
-still given a leaf that the anonymous block boxes then claim, so it is made
-and freed once per structural pass over it: the one shape that pays. Where `mark_inline_descendants` used to
+out (a flex or grid item's own text, including text a `display: contents`
+wrapper splices into one), attached where an append would have put it, so the
+rest of the pass sees the tree it saw when every text node had a leaf, less
+the leaves no Taffy compute reaches. The predicate walks up through non-atomic
+inline elements and `display: contents` wrappers to the text's formatting
+container. A block container always makes its text IFC content, so the
+predicate answers "no box" there: either the container is an IFC root
+holding the text, or it also holds an in-flow block and wraps each run of
+inline content in an anonymous block box that is one. That is so whether the
+block is a direct child, inside a `display: contents` wrapper (rsx's `for`
+over block components) or inside a split inline (#3176). It answers "no box"
+for **hidden** text too (a
+`display: none` element at or above the container, #3175: `<style>` text,
+closed menus, hidden tabs), which has no box at all. Showing hidden text
+seeds its subtree (`IfcSeed::Subtree`), so the pass that follows reaches it and
+gives it a leaf only if it is then a flex or grid item's; a leaf made before
+the text was hidden is kept, so hiding and showing makes and frees nothing.
+Until #3175 and #3176 hidden text was given a leaf, and text inside or after
+a block-holding wrapper was given one that the anonymous boxes claimed and
+the marking freed again, once per structural pass over it. Where `mark_inline_descendants` used to
 **detach** a text node it claims, it now **releases** its leaf
 (`release_text_leaf`: `taffy.remove`, `cached_text_parley`). So the
 predicate only decides how often a leaf is made and freed again (counters
@@ -1045,6 +1285,58 @@ whole-window restyle (#2636).
   (it was black on white until the review of #2366), so the host's colour
   inherits, as in Chrome; `HtmlView { paper: true }` restores black on white
   through a zero-specificity class rule.
+
+## A box's Taffy style: base and overrides (stage 2 of the Taffy port)
+
+Every box's stored Taffy style is its **base** with its **overrides**
+applied, and nothing else (`docs/design/taffy-own-storage.md`, stage 2;
+`crates/rinch-dom/src/node/layout_tree/overrides.rs` and `styles.rs`).
+`LayoutTree` has no plain `set_style`: each write says which it is.
+
+- **The base** is a function of the box's kind and its node's state
+  (`RinchDocument::base_taffy_style`, `style_resolution/taffy_base.rs`): the
+  root and `<html>` get `fixed_root_taffy_style`; a text leaf
+  `text_leaf_taffy_style`; an anonymous block box
+  `anonymous_box_taffy_style(container)`; a never-rendered tag (`<style>`,
+  `<script>`, …) `hidden_taffy_style`; a `display: contents` wrapper the
+  splice's style; a measure leaf `measure_leaf_taffy_style`; any other element
+  `taffy_style_from_computed` (which applies the node's table records, so a
+  table's tracks, placements and cell padding are base), `<body>`'s fixed
+  overrides, and a collapsed block's estimated height. A base write
+  (`set_base_style`) clears the overrides.
+- **An override** is a field a pass rewrote after the cascade
+  (`override_style`), recorded per field, last write wins, with the pass in
+  the box's source set: `OutOfFlow` (the out-of-flow sizing, at the style
+  sites and after a compute), `Calc` (`calc_layout`), `Inset` (the inset fast
+  path), `TableBorder` (collapsed borders), `Display` (a text leaf or blank run
+  hidden, a float's `display`), `Contain`. Only the fields in
+  `FieldOverrides` can be overridden; a debug build panics on any other.
+- **The cascade's write** composes base plus the out-of-flow bake
+  (`compose_taffy_style`), compares it with the stored style (`calc()`s
+  resolved) and writes it only when it differs
+  (`sync_composed_taffy_style`, also run by the transition and animation
+  ticks). When it does not differ it writes nothing, but re-records the
+  overrides against the new base (`rebase_overrides`).
+- **A table's rebuild** writes what its records give over the stored style
+  (`restyle_over_base`), so a field another pass overrode stands unless the
+  table wrote it.
+- **A pin is not an override.** An atomic inline measured at a width
+  (`measure_inline_blocks_with` and its callers in the IFC) is written with
+  `set_pinned_style` and put back with `restore_pinned_style` before the
+  measure returns; pins nest, and each puts back what its caller held.
+
+**The check.** `RinchDocument::taffy_style_violations`
+(`style_resolution/style_check.rs`) is part of `tree_check_verdict`, so
+`RINCH_TREE_CHECK=1` fails a test whose stored style is not its base with its
+overrides after any layout. A line reads `S style <what>: … (from <sources>):
+<fields> differ`; for an atomic inline it adds that a pin may have been left
+in place. Boxes whose node is not in the document (detached subtrees, which
+no cascade visits) are skipped. A stale input to the base shows up here: the
+check found that a failed `<img>` reloaded into a picture kept its failure's
+`normal_aligns_as_start` and dropped size, and stayed stretched in a grid
+(`image_scheme_reload_tests::a_reloaded_picture_in_a_grid_stops_stretching_like_its_failure`).
+A new input to a box's Taffy style must be read by its base, and whatever
+changes that input must rewrite the style.
 
 ## Text out of view (eviction)
 
@@ -1225,11 +1517,14 @@ What moved, into `crates/rinch-dom/src/node/cold.rs`:
 
 - **`FormCaches`**, behind `Node::form_caches: OnceCell<Box<_>>`: a form
   control's shaping caches (`select_label_width`, `form_char_metrics`,
-  `form_label_width`, `input_line_metrics`, and `input_text_layout`, a
-  parley `Layout` of ~500 bytes). Written through `&Node` like the `Cell`s
+  `form_label_width`, `input_line_metrics`, `input_text_layout`, a
+  parley `Layout` of ~500 bytes, and `field_lines`, the 1x line boxes and
+  baselines paint stands the device-scale lines on, #3800/#3801). Written through `&Node` like the `Cell`s
   they were, so the box is allocated on a control's first write
   (`Node::form_caches_or_init`); readers ask `Node::form_caches()` and
-  treat `None` as a miss.
+  treat `None` as a miss. It also holds the one non-cache, an `<input>`'s
+  app-written `value` once the runtime wrote a live one
+  (`authored_value`, #3714), written through `&mut Node`.
 - **`RareLayout`**, behind `Option<Box<_>>`: `static_ifc_root`,
   `run_out_of_flow`, `marker_line_floor`, `clamp_lines` and
   `clamp_height`. Read through `Node::rare_layout()` (all defaults when the
@@ -1336,7 +1631,13 @@ do:
   sources apart by address, builds one rule node for all of them. Blocks are
   never written after parsing (a new value parses or finds another), so
   sharing one is safe; the map drops blocks only it holds once it doubles past
-  256.
+  256. Once enough new block text has been parsed since the last release
+  (64 bytes per entry the two caches kept at that release, within 4 and 256
+  KiB: `DeclarationBlocks::release_budget`, #3351), as an SVG chart rewriting
+  `d` every sample does, the frame's end also prunes the cascade-sharing cache
+  and runs the rule tree's GC first, since a replaced block stays while a
+  dead rule node or a cached style names it
+  (`style_resolution/unused_styles.rs`, #3343; numbers in `memory.md`).
 - **One `ComputedValues` per set of cascade inputs**
   (`style_resolution/cascade_sharing.rs`, `NodeTree::cascade_sharing`).
   `cascade_element` builds a `CascadeKey` after matching: the rule node, the

@@ -45,25 +45,33 @@
 
 mod activate;
 mod availability;
-#[cfg(target_os = "linux")]
+#[cfg(freedesktop)]
 mod bounded;
 mod builder;
 mod icon;
 mod image;
-#[cfg(target_os = "linux")]
+#[cfg(freedesktop)]
 mod item;
-#[cfg(target_os = "linux")]
+#[cfg(freedesktop)]
 mod menu;
-#[cfg(target_os = "linux")]
+#[cfg(any(not(freedesktop), test))]
+mod reentry;
+#[cfg(freedesktop)]
+mod runtime;
+#[cfg(freedesktop)]
 mod service;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, freedesktop))]
 mod tests;
-#[cfg(target_os = "linux")]
+#[cfg(freedesktop)]
+mod token;
+#[cfg(freedesktop)]
 mod update;
 
 pub use builder::TrayIconBuilder;
 pub use icon::TrayIcon;
 pub use image::TrayIconImage;
+#[cfg(freedesktop)]
+pub(crate) use token::set_event_loop_on_wayland;
 
 /// Error type for tray operations.
 ///

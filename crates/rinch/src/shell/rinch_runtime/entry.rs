@@ -223,7 +223,11 @@ where
         send_native_event(RinchNativeEvent::ReRender);
     });
 
-    #[cfg(all(target_os = "linux", feature = "system-tray"))]
+    // A stub entry rinch wrote earlier must not hide the app's packaged
+    // launcher once one is installed (#3412).
+    #[cfg(freedesktop)]
+    retire_shadowing_stub(&resolved_app_id(props.app_id.as_deref()));
+    #[cfg(all(freedesktop, feature = "system-tray"))]
     if let Some(id) = props.app_id.as_deref() {
         let _ = DECLARED_APP_ID.set(id.to_string());
     }

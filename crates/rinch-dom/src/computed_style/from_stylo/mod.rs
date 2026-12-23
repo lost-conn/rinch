@@ -6,8 +6,13 @@ mod box_model;
 mod calc;
 pub(crate) mod color;
 mod custom_props;
+pub(crate) mod font_features;
 mod grid;
 mod layout;
+mod scroll_snap;
+mod scroll_spacing;
+pub(crate) mod scrollbar;
+mod svg;
 mod typography;
 pub(crate) mod visual;
 
@@ -17,10 +22,7 @@ use style::properties::ComputedValues;
 
 use box_model::*;
 use color::*;
-use custom_props::{
-    HYPHENS, SCROLLBAR_COLOR, SCROLLBAR_WIDTH, WORD_BREAK, custom_property, text_indent_with,
-    text_paint_from_stylo,
-};
+use custom_props::{HYPHENS, WORD_BREAK, custom_property, text_indent_with, text_paint_from_stylo};
 use grid::*;
 use layout::*;
 use typography::*;
@@ -44,6 +46,7 @@ impl ComputedStyle {
         let border = cv.get_border();
         let background = cv.get_background();
         let font = cv.get_font();
+        let (scrollbar_width, scrollbar_color) = scrollbar::scrollbar_style(cv);
         let text = cv.get_inherited_text();
         let effects = cv.get_effects();
         let inherited_box = cv.get_inherited_box();
@@ -99,6 +102,7 @@ impl ComputedStyle {
             webkit_box_pack: super::WebkitBoxPack::Start,
             webkit_box_align: super::WebkitBoxAlign::Stretch,
             webkit_box_reverse: false,
+            field_sizing_content: false,
             position: position_from_stylo(&box_style.position),
             float: match box_style.float {
                 style::computed_values::float::T::Left => taffy::Float::Left,
@@ -122,10 +126,13 @@ impl ComputedStyle {
                 box_style.scroll_behavior,
                 style::properties::longhands::scroll_behavior::computed_value::T::Smooth
             ),
-            scrollbar_color: custom_property(cv, &SCROLLBAR_COLOR, ScrollbarColorValue::parse)
-                .unwrap_or_default(),
-            scrollbar_width: custom_property(cv, &SCROLLBAR_WIDTH, ScrollbarWidthValue::parse)
-                .unwrap_or_default(),
+            scrollbar_color,
+            scrollbar_width,
+            scroll_padding: scroll_spacing::scroll_padding_from_stylo(cv),
+            scroll_margin: scroll_spacing::scroll_margin_from_stylo(cv),
+            scroll_snap_type: scroll_snap::scroll_snap_type_from_stylo(cv),
+            scroll_snap_align: scroll_snap::scroll_snap_align_from_stylo(cv),
+            scroll_snap_stop_always: scroll_snap::scroll_snap_stop_always_from_stylo(cv),
 
             // Dimensions
             width: size_from_stylo("width", &position_style.width),
@@ -166,6 +173,14 @@ impl ComputedStyle {
             // Gap
             gap_row: gap_from_stylo(&position_style.row_gap),
             gap_column: gap_from_stylo(&position_style.column_gap),
+            gap_row_normal: matches!(
+                position_style.row_gap,
+                style::values::computed::length::NonNegativeLengthPercentageOrNormal::Normal
+            ),
+            gap_column_normal: matches!(
+                position_style.column_gap,
+                style::values::computed::length::NonNegativeLengthPercentageOrNormal::Normal
+            ),
 
             // Inset
             top: inset_from_stylo_generic(&position_style.top),
@@ -319,7 +334,11 @@ impl ComputedStyle {
                 font.font_synthesis_weight,
                 style::values::computed::FontSynthesis::None
             ),
+            font_settings: font_features::font_settings_from_stylo(font),
             line_height: line_height_from_stylo(&font.line_height),
+            // Read from the font by the document, which has the fonts
+            // (`RinchDocument::resolve_normal_line`, #3731).
+            normal_line: None,
             letter_spacing: letter_spacing_from_stylo(&text.letter_spacing, font_size_px),
             word_spacing: word_spacing_from_stylo(&text.word_spacing, font_size_px),
             text_align: text_align_from_stylo(&text.text_align),
@@ -388,8 +407,26 @@ impl ComputedStyle {
                 &position_style.grid_row_end,
             ),
 
+            // Set for SVG elements only, by `set_svg_from_stylo`.
+            svg: None,
+            svg_geometry: None,
+            transform_box: crate::computed_style::svg::TransformBox::ViewBox,
+
             // Display was explicitly set by Stylo
             has_explicit_display: !box_style.display.is_none(),
         }
+    }
+
+    /// Fill [`Self::svg`] and [`Self::svg_geometry`] from `cv`, for an SVG
+    /// element (#3308). `parent` is
+    /// the parent element's style: when the element's SVG properties equal
+    /// its parent's, as most shapes' do, the two share one allocation.
+    pub(crate) fn set_svg_from_stylo(&mut self, cv: &ComputedValues, parent: Option<&Self>) {
+        let own = svg::svg_style_from_stylo(cv);
+        self.svg = Some(match parent.and_then(|p| p.svg.as_ref()) {
+            Some(p) if **p == own => p.clone(),
+            _ => std::sync::Arc::new(own),
+        });
+        self.svg_geometry = Some(svg::svg_geometry_from_stylo(cv));
     }
 }

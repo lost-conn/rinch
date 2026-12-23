@@ -34,69 +34,48 @@ impl RinchDocument {
         if tag == "textarea" {
             self.tree.counts.textarea_elements += 1;
         }
-        let mut node = Node::element(id, tag, self.tree.guard.clone());
+        let node = Node::element(id, tag, self.tree.guard.clone());
         // Use CSS-standard defaults based on element type:
         // Block elements (div, p, h1, etc.): flex-column (emulates block stacking)
         // Inline elements (span, a, etc.): flex-row
+        // An element that is never rendered (`<style>`, `<script>`, the head's
+        // elements) is `display: none` from the start, and its cascade keeps
+        // it so.
         let is_block = matches!(node.display_mode, DisplayMode::Block);
-        let default_style = taffy::Style {
-            display: taffy::Display::Flex,
-            flex_direction: if is_block {
-                taffy::FlexDirection::Column
-            } else {
-                taffy::FlexDirection::Row
-            },
-            flex_wrap: taffy::FlexWrap::NoWrap,
-            ..Default::default()
+        let default_style = if crate::node::is_never_rendered_tag(tag) {
+            crate::node::hidden_taffy_style()
+        } else {
+            taffy::Style {
+                display: taffy::Display::Flex,
+                flex_direction: if is_block {
+                    taffy::FlexDirection::Column
+                } else {
+                    taffy::FlexDirection::Row
+                },
+                flex_wrap: taffy::FlexWrap::NoWrap,
+                ..Default::default()
+            }
         };
-        let replaced = crate::replaced::replaced_context(&node);
-        let taffy_id = if let Some(context) = replaced {
+        let context = match crate::replaced::replaced_context(&node) {
             // `<canvas>`, `<video>`, `<iframe>`: sized from their natural or
             // default object size (#1173). The attributes are not set yet,
             // so a canvas starts at its 300x150 default; a later
             // `width`/`height` write re-syncs it through the cascade.
-            self.tree
-                .taffy
-                .new_box(
-                    crate::node::LayoutBoxId::node(id),
-                    default_style,
-                    Some(context),
-                )
-                .unwrap()
-        } else if tag == "img" {
+            Some(context) => context,
             // Image elements use NodeContext::Image for intrinsic sizing
-            let context = NodeContext::Image(Box::new(ImageMeasure::new(id)));
-            self.tree
-                .taffy
-                .new_box(
-                    crate::node::LayoutBoxId::node(id),
-                    default_style,
-                    Some(context),
-                )
-                .unwrap()
-        } else {
-            self.tree
-                .taffy
-                .new_box(
-                    crate::node::LayoutBoxId::node(id),
-                    default_style,
-                    Some(NodeContext::Element(id)),
-                )
-                .unwrap()
+            None if tag == "img" => NodeContext::Image(Box::new(ImageMeasure::new(id))),
+            None => NodeContext::Element(id),
         };
-        node.taffy_id = Some(taffy_id);
+        // The node's box is named by its id, so the node keeps no id of it.
+        self.tree
+            .taffy
+            .new_box(
+                crate::node::LayoutBoxId::node(id),
+                default_style,
+                Some(context),
+            )
+            .unwrap();
         self.tree.nodes.insert(node);
-
-        // Hidden elements should not participate in layout
-        if matches!(tag, "style" | "script" | "head" | "meta" | "link" | "title") {
-            let _ = self.tree.taffy.set_style(
-                taffy_id,
-                taffy::Style {
-                    display: taffy::Display::None,
-                    ..Default::default()
-                },
-            );
-        }
 
         NodeId(id)
     }

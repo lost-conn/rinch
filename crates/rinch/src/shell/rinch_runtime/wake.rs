@@ -179,6 +179,38 @@ pub(crate) fn send_native_event_for(to: EventFor, event: RinchNativeEvent) {
     }
 }
 
+/// Hand a file dialog to the desktop runtime, for the window of the document
+/// whose code asked (#3146). `None` when it was taken (by the runtime, or by
+/// a `TestApp` on this thread for its test to answer); the ticket back when
+/// no runtime is running to show it, for the caller to show unparented.
+#[cfg(feature = "file-dialogs")]
+pub(crate) fn send_file_dialog(
+    ticket: crate::dialogs::pending::Ticket,
+) -> Option<crate::dialogs::pending::Ticket> {
+    let to = EventFor::Sender(rinch_core::current_dispatching_doc());
+    let event = RinchNativeEvent::ShowFileDialog(ticket);
+    // A `TestApp` on this thread takes it for its test to answer: `None`,
+    // nothing for the caller to show.
+    #[cfg(feature = "testing")]
+    let event = crate::testing::capture_native_event(to, event)?;
+    let RinchNativeEvent::ShowFileDialog(ticket) = event else {
+        unreachable!("a capture hands back the event it was given");
+    };
+    {
+        let mut queue = NATIVE_EVENT_QUEUE.lock().unwrap();
+        // Before `App::run`, in an embed host, or after the run: no runtime
+        // will show it soon, so the caller does, now.
+        if queue.drainer() != Drainer::Runtime {
+            return Some(ticket);
+        }
+        queue.push(to, RinchNativeEvent::ShowFileDialog(ticket));
+    }
+    if let Some(proxy) = GLOBAL_PROXY.get() {
+        proxy.wake_up();
+    }
+    None
+}
+
 /// The two halves of a `proxy_wake_up`: run the queued main-thread work
 /// (`run_queued`: the callbacks, then the deferred-work inboxes they woke),
 /// then the queued native events (`drain_native`, which re-arms the
@@ -317,6 +349,10 @@ pub enum RinchNativeEvent {
     SetWindowPosition(f64, f64),
     /// Resize the window's inner area to this logical size (#1546).
     SetWindowSize(f64, f64),
+    /// The window's smallest inner size, CSS px; `None` for none (#3296).
+    SetWindowMinSize(Option<(f64, f64)>),
+    /// The window's largest inner size, CSS px; `None` for none (#3296).
+    SetWindowMaxSize(Option<(f64, f64)>),
     /// Apply the title `rinch::window::set_window_title` stored (#1770).
     ApplyWindowTitle,
     /// Apply the vsync setting `rinch::window::set_vsync` stored (#2095).
@@ -355,10 +391,23 @@ pub enum RinchNativeEvent {
     SetWindowTitle(String),
     /// End the event loop after this turn (`rinch::exit`, #2416).
     Exit,
-    /// An accessibility action requested by the AT (delivered from the adapter's
-    /// thread; applied to the focused editor on the main thread).
+    /// An accessibility action the AT asked for, from the adapter's thread,
+    /// applied by the window's bridge on the main thread (`crate::a11y`).
     #[cfg(feature = "a11y")]
     A11yAction(accesskit::ActionRequest),
+    /// An assistive technology attached to the window: build its tree.
+    #[cfg(feature = "a11y")]
+    A11yActivate,
+    /// The assistive technology left the window: drop its tree.
+    #[cfg(feature = "a11y")]
+    A11yDeactivate,
+    /// Show a file dialog parented to the sending document's window, which
+    /// ignores input until it closes (#3146, `dialogs::pending`). The
+    /// runtime's own: its ticket is made only by `rinch::dialogs` and
+    /// `rinch::file::FilePicker`.
+    #[cfg(feature = "file-dialogs")]
+    #[doc(hidden)]
+    ShowFileDialog(crate::dialogs::pending::Ticket),
 }
 
 /// Inject a synthetic [`PlatformEvent`] into the rinch event loop.

@@ -277,6 +277,7 @@ mod place;
 mod resolve;
 mod size;
 mod span_fragments;
+mod static_anchor;
 mod static_position;
 
 use crate::computed_style::{DisplayValue, PositionValue};
@@ -284,7 +285,9 @@ use crate::node::{Node, NodeTree, RawNodeId};
 use inline_rect::inline_host;
 use span_fragments::inline_fragments_box;
 
-pub(crate) use inline_rect::{InlineFontBoxes, inline_element_painted_rect};
+pub(crate) use inline_rect::{
+    InlineFontBoxes, inline_element_painted_host_rect, inline_element_painted_rect,
+};
 pub(crate) use overflow::{
     contributes_to_scrollable_overflow, is_scroll_container, overflow_scroller,
 };
@@ -292,13 +295,13 @@ pub(crate) use place::{
     is_laid_out, place_absolute, place_fixed, replace_after_scroll, replace_all,
 };
 pub(crate) use size::{
-    bake_at_style_site, fits_from_static_position, fits_in_layout_parent_later,
-    rebake_after_inset_write,
+    bake_at_style_site, fits_in_layout_parent_later, rebake_after_inset_write,
+    sized_from_static_position,
 };
 pub(crate) use span_fragments::SpanFragments;
+pub(crate) use static_anchor::StaticAnchor;
 pub(crate) use static_position::{
-    StaticAnchor, layout_parent, place_fixed_static, place_static_after_lines, static_axes,
-    static_location,
+    layout_parent, place_fixed_static, place_static_after_lines, static_axes, static_location,
 };
 
 /// The containing block an out-of-flow box resolves against, when it is not the
@@ -425,7 +428,7 @@ impl ContainingBox {
         if !generates_layout_box(node) {
             return inline_fragments_box(tree, cb);
         }
-        let layout = tree.taffy.layout(node.taffy_id?).ok()?;
+        let layout = tree.taffy.layout(tree.taffy.taffy_of_node(node.id)?).ok()?;
         Some(Self {
             width: (layout.size.width - layout.border.left - layout.border.right).max(0.0),
             height: (layout.size.height - layout.border.top - layout.border.bottom).max(0.0),

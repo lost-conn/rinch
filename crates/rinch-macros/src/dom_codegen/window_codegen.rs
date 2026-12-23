@@ -26,6 +26,8 @@ fn changed_by(field: &str) -> &'static str {
         "title" => "`WindowHandle::set_title`",
         "width" | "height" => "`WindowHandle::set_size`",
         "x" | "y" => "`WindowHandle::set_position`",
+        "min_size" => "`WindowHandle::set_min_size`",
+        "max_size" => "`WindowHandle::set_max_size`",
         "output" => "`WindowHandle::set_output`",
         "wayland_layer" => "`WindowHandle::set_layer`",
         "click_through" => "`WindowHandle::set_click_through`",
@@ -91,7 +93,7 @@ pub fn element_to_dom_window(element: &RsxElement, ctx: &mut DomCodegenContext) 
     }
 
     let (content, caps) = super::control_flow::generate_children_closure(&element.children, ctx);
-    let content = wrap_site(&ctx.site_shadows(&caps, &HashSet::new()), content);
+    let content = wrap_site(&ctx.site_shadows(&content, &caps, &HashSet::new()), content);
     quote! {
         rinch::__window_component(
             __scope,

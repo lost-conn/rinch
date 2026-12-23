@@ -37,7 +37,8 @@ Omit `.theme(...)` to get the default theme (blue primary, light mode, small rad
 | `default_radius` | `Option<String>` | `"sm"` | Border radius (xs, sm, md, lg, xl) |
 | `font_family` | `Option<String>` | System fonts | Primary font stack |
 | `font_family_monospace` | `Option<String>` | System mono | Monospace font stack |
-| `dark_mode` | `bool` | `false` | Dark mode |
+| `dark_mode` | `bool` | `false` | Dark mode (ignored while `follow_color_scheme` is on) |
+| `follow_color_scheme` | `bool` | `false` | Dark exactly when [`rinch::color_scheme()`](#following-the-desktops-colour-scheme) is, regenerated when it changes |
 | `component_styles` | `ComponentStyles` | `Unlayered` | How the component sheet joins the cascade: `Unlayered`, `Layered` or `Off` ([Layering and unstyled components](#layering-and-unstyled-components)) |
 
 ## CSS Variables
@@ -80,6 +81,14 @@ var(--rinch-color-option-selected) /* The selected list item: primary tint (prim
 var(--rinch-color-option-selected-hover) /* The selected item under the pointer (primary-1 light, primary at 25% dark) */
 ```
 
+`--rinch-focus-ring-width` is the width of the theme's `:focus-visible`
+outline and of the components' own rings (the Checkbox, Radio and Switch
+shadows, the Slider thumb's, a clickable Stepper step's and a Tree row's
+outline). `Theme::focus_ring(FocusRing::Never)` sets it to `0px`, so no
+component draws a ring then; `Auto` and `Always` set `2px`. An app can set it
+on `:root` to draw thicker or thinner rings everywhere. Isolated content
+(`HtmlView`) is not themed and keeps its browser-like ring.
+
 `option-hover` and `option-selected` are what `Select` paints its hovered and
 selected options with, and `Tree` its hovered and selected rows (a hovered
 selected row is `option-selected-hover`); use them for any list with both states (a taskbar, a
@@ -87,6 +96,7 @@ sidebar) and the two stay distinguishable in both schemes.
 
 ```css
 var(--rinch-color-focus-ring) /* Keyboard focus ring of Checkbox, Radio, Switch (primary-2 light, primary at 50% dark) */
+var(--rinch-focus-ring-width) /* Width of the theme's and the components' focus rings: 2px, 0px under FocusRing::Never */
 var(--rinch-color-mark)       /* Mark and Highlight background (yellow-2 light, yellow-6 at 35% dark) */
 ```
 
@@ -288,7 +298,8 @@ border, padding and font size, so this is about controls you write by hand:
 |---------|-----|---------------|
 | text-state `<input>` (no `type`, `text`, `search`, `email`, `password`, `number`, …) | `padding: 1px 2px`, `border: 2px inset` grey | `13.3333px` Arial, weight and style `normal`, `line-height: normal` |
 | date/time `<input>` | `padding: 0 0 0 1px` (inline start only), the same border | the same, in monospace |
-| `checkbox`, `radio`, `range`, `file`, `image`, `hidden` | none | the same 13.3333px font |
+| `checkbox`, `radio`, `file`, `image`, `hidden` | none | the same 13.3333px font |
+| `range` | no padding or border, `margin: 2px`; an unsized one is a 129x16 content box (Chrome's track; an author `width`/`height` replaces either axis) | the same 13.3333px font |
 | the button types, `color` | none in rinch — Chrome gives `submit`/`reset`/`button` `1px 6px` and a `2px outset` border, `color` `1px 2px` and a `1px solid` one (not modelled yet) | the same 13.3333px font |
 | `<textarea>` | `padding: 2px`, `border: 1px solid` grey | `13.3333px` monospace, `white-space: pre-wrap`, `overflow-wrap: break-word` |
 
@@ -371,8 +382,10 @@ not in that list, such as `text-decoration` or `cursor`, does still reach it.
 There is no `::marker` selector to style it with. On desktop the marker is a
 node in the tree, so `text_content` of an `<li>` includes its glyph or number,
 as it includes any generated box (#1629); `query_selector`, structural selectors
-(`:first-child`, `:nth-child`) and copying a selection skip it. Still not Chrome's: a number is drawn without Chrome's
-tabular digits (its far edge is up to 3px in); an `inside` disc's glyph sits
+(`:first-child`, `:nth-child`) and copying a selection skip it. A number is
+drawn with tabular digits, whatever the item's own `font-variant-numeric`, as
+Chrome's UA `::marker { font-variant-numeric: tabular-nums }` draws it
+(#3379). Still not Chrome's: an `inside` disc's glyph sits
 about 0.12em right of Chrome's shape; a marker whose own line is taller
 than the first line it sits on does not push the item's content down. A later
 block's background pulled up over the item (a negative margin) is painted
@@ -434,6 +447,59 @@ which is what the `span` above relies on.
 field follow the spaced text. The UA stylesheet resets both spacings on the
 controls, so a spacing inherited from a parent does not reach them; declare it
 on the control.
+
+#### OpenType features and variations
+
+The font's OpenType features reach the shaper on desktop (issue #3305), as
+in a browser: `font-feature-settings`, `font-variant-numeric`,
+`font-variant-ligatures`, `font-variant-east-asian`, `font-variant-caps:
+small-caps`, `font-variant-position`, `font-variant-alternates:
+historical-forms` and `font-kerning`, and a variable face's axes through
+`font-variation-settings`. All of them inherit.
+
+```rust
+rsx! {
+    // A live readout whose digits do not shift sideways as they change.
+    span { style: "font-variant-numeric: tabular-nums slashed-zero",
+        {|| format!("{:>6.1} MB/s", rate.get())}
+    }
+}
+```
+
+`font-feature-settings` is applied after the `font-variant-*` properties, so
+it wins for a feature both name (`font-variant-numeric: tabular-nums;
+font-feature-settings: "tnum" 0` is proportional again), and an inline
+element at `normal` inside a featured ancestor turns the features off for
+its own text. A feature the face does not have changes nothing; rinch
+synthesizes none (no fake small capitals or superscripts where the face has
+no `smcp`/`sups`). Not supported: the `font-variant-alternates` functions
+(`stylistic()`, `styleset()`, …), which name `@font-feature-values` rules
+this CSS engine does not parse (use `font-feature-settings: "ss01"`
+instead). Form controls' values and labels are shaped with the features
+too.
+
+`font-optical-sizing: auto`, the initial value, sets the `opsz` axis of a
+face that has one to the font size in CSS pixels, as Chrome does, so a
+variable face draws its caption or display cut at the size it is used at;
+`font-optical-sizing: none` keeps the face's default optical size. A
+`font-variation-settings` naming `"opsz"` wins over either. The font-relative
+units (`ex`, `ch`, `cap`, `ic`) are read from the face at that same optical
+size and variation settings, as Chrome reads them.
+
+`font-stretch` (or its newer name `font-width`) picks among a family's faces
+by width, as in a browser (issue #3687): with a family registered at `100%`
+and a condensed cut at `75%`, `font-stretch: condensed` draws the text in the
+condensed face, and a variable face with a `wdth` axis is set along it. The
+font-relative units read the face the width chose. `font-size-adjust` (`0.6`,
+`ch-width 0.5`, `from-font`, …) scales the face the font-relative units read
+so that its x-height (or the metric named) is that fraction of the font size,
+as Chrome does; `em` keeps the declared size. The text is drawn at the size
+the adjustment gives, each font on its own: in `font-family: A, B` the text
+`A` has no glyph for is drawn in `B` at the size that holds `B`'s x-height at
+that fraction (issue #3700). A `line-height: normal` line grows with it; a
+`line-height: 1.5` stays one and a half times the declared size. A face that
+lacks the metric falls back as Chrome's does (issue #3717): with no `x` its
+ascent stands for the x-height, with no `0` half an em.
 
 #### Scaling the whole UI with `rem`
 
@@ -604,9 +670,9 @@ Measured on the desktop engine:
 | `:link`, `:any-link` | works | `<a>`/`<area>` with an `href` |
 | `:visited` | never matches | rinch tracks no history |
 | `:first-child`, `:nth-child()`, `:not()`, `:is()`, `:where()`, `:root`, `:empty` | works | handled by the selector engine itself |
-| `:has()` | **never matches** | `stylo`'s servo-feature `SelectorParser` answers `parse_has() -> false` (#680), so `div:has(em) { … }` never parses into a relative selector in the first place — an upstream-dependency limitation, not a `rinch-dom` matching bug, and fixing it needs a patched/forked `stylo` (the same shape as the vendored `wgpu` fork) |
+| `:has()`, `:nth-child(… of S)`, `:nth-last-child(… of S)`, `@scope` | works (#3551) | three Stylo preferences turned on in `dom_impl::set_stylo_prefs`, with their restyles on attribute, class, state and child-list changes |
 | `:required`, `:optional`, `:read-only`, `:read-write`, `:placeholder-shown`, `:defined`, `:lang()` | works (#681) | narrower than the full CSS definition — see `Node::tag_supports_required` / `Node::tag_is_readonly_capable`'s docs for the exact scope each leaves out (no `<fieldset disabled>` inheritance, no non-form-control `:read-only`; `:lang()`'s invalidation is a forced self+subtree+later-siblings restyle on a `lang` write, not Stylo's state maps) |
-| `:focus-within` | **never matches** | attempted for #681 and reverted: an eager ancestor-propagated bit went stale under `style_invalidation_twin_tests.rs`'s random-mutation oracle (`.a:focus-within`) whenever a subtree was `Move`d while focus lived elsewhere — see `stylo_impl.rs`'s comment at the pseudo-class match's catch-all |
+| `:focus-within` | **never matches** | attempted for #681 and reverted: an eager ancestor-propagated bit went stale under `style_invalidation_twin_tests/`'s random-mutation oracle (`.a:focus-within`) whenever a subtree was `Move`d while focus lived elsewhere — see `stylo_impl.rs`'s comment at the pseudo-class match's catch-all |
 | `:indeterminate`, `:valid`, `:invalid`, `:in-range`, `:out-of-range`, `:default`, `:target`, `:fullscreen`, `:modal`, `:popover-open`, `:autofill`, `:user-valid`, `:user-invalid` | **never match** | they parse, then fall through to a catch-all `false` — rinch has no constraint validation, no document/fragment concept, and no "default" tracking distinct from current state |
 | `::before`, `::after` | works | |
 | camelCase SVG type selectors (`linearGradient`, `clipPath`) | works (#683) | `is_html_element_in_html_document` answers `false` for SVG content tags (`attr_name::is_svg_content_tag`), so the selector keeps the author's exact spelling instead of being lowercased as if every element were HTML |
@@ -775,6 +841,24 @@ unlayered app `!important`. An app can put its own CSS in layers after these
 the `components` feature; `rinch_components::compose_theme_and_component_css`
 builds the same string for a document you load yourself.
 
+### Component sheets load on demand (desktop)
+
+On the desktop a component's stylesheet is parsed the first time an element
+in the window carries one of its classes, not with the theme: an app that
+uses five components keeps five components' rules, about 1.7 MB less heap
+than all of them (#3315). Nothing about the cascade changes: each sheet takes
+its place between the theme and your own CSS, in the order the whole sheet
+had, so a rule of yours overrides a component rule exactly as before, even
+when the component first appears long after your stylesheet. The trigger is
+the class, not the component, so markup that borrows a component's classes
+(`div { class: "rinch-paper" }`) is styled too. A theme switch keeps the
+sheets already loaded. In the browser the theme goes into the page whole.
+
+The `@keyframes` a component defines (`rinch-loader-spin`,
+`rinch-skeleton-pulse`, `rinch-progress-stripes`, …) come with its sheet. An
+`animation:` of your own that names one runs only once that component's sheet
+is loaded; to animate your own elements, define your own `@keyframes`.
+
 ## Dark Mode
 
 ```rust
@@ -790,6 +874,97 @@ In dark mode, semantic colors flip:
 - Component backgrounds, borders, and hover states all adjust
 
 For dynamic dark mode toggling (e.g., a switch in your app), use `dark_mode_fn` on WASM or re-create the theme and call `update_theme()` on desktop.
+
+### Following the desktop's colour scheme
+
+rinch reads the system's light/dark setting when the app starts and follows it
+while it runs (#3277): on Linux the desktop portal's `color-scheme` setting
+(GNOME, KDE and every desktop with xdg-desktop-portal), on macOS and Windows
+the system appearance, on Android the configuration's night mode, and in the
+browser `prefers-color-scheme`. To make the theme follow it:
+
+```rust
+App::new(app)
+    .theme(ThemeProviderProps {
+        follow_color_scheme: true,
+        ..Default::default()
+    })
+    .run();
+```
+
+The theme is then dark exactly when the scheme is, and is generated again when
+it changes, with no restart. Following is off by default, so an app that never
+asked for a dark theme does not get one.
+
+The scheme itself is the system's unless the app overrides it:
+
+```rust
+// Force one scheme, or `None` to follow the system again (the default).
+App::new(app).color_scheme(Some(ColorScheme::Dark));
+rinch::set_color_scheme(Some(ColorScheme::Light)); // also while running
+
+// Read it reactively: an effect or `{|| …}` re-runs when it changes.
+p { {|| format!("{:?}", rinch::color_scheme())} }
+```
+
+With no system setting and no override the scheme is light. A
+`ThemeProvider`'s `dark_mode_fn` can read it too: `dark_mode_fn: Rc::new(||
+rinch::color_scheme().is_dark())`.
+
+**Your own CSS follows it whether or not the theme does**, as in Chrome:
+
+- `@media (prefers-color-scheme: dark)` matches when the scheme is dark, and a
+  change restyles every open window on its next frame.
+- `light-dark(a, b)` and the system colours (`Canvas`, `CanvasText`, …) take
+  the dark value where the element's `color-scheme` allows it: `color-scheme:
+  light dark` follows the scheme, `light` or `dark` alone fixes it. Without a
+  `color-scheme` (`normal`) they stay light, as in Chrome. The theme sets
+  `color-scheme` to its own mode on `:root`, so under a theme they follow the
+  theme.
+
+**Embedding and tests.** An embedding host ([`RinchContext`](game-engine.md))
+and the test harness read no system setting: tell rinch the host's with
+`rinch::set_system_color_scheme(Some(ColorScheme::Dark))`, from any thread. A
+context's or `TestApp`'s theme with `follow_color_scheme` follows it like an
+app's.
+
+## Transitionable properties (desktop)
+
+rinch runs CSS transitions and `@keyframes` animations itself on the desktop
+(the web backend leaves them to the browser). These properties move:
+
+- `opacity`, `visibility`
+- `color`, `background-color`, the four `border-*-color`s
+- `width`, `height`, `min-width`, `min-height`, `max-width`, `max-height`,
+  `flex-basis`
+- `top`, `right`, `bottom`, `left`
+- `row-gap`, `column-gap`
+- the four `padding-*`s, `margin-*`s and `border-*-width`s, the four corner
+  radii
+- `font-size`, `transform`, `background-position-x` / `-y`
+- SVG: `fill`, `stroke`, `fill-opacity`, `stroke-opacity`, `stroke-width`,
+  `stroke-dasharray`, `stroke-dashoffset`, `cx`, `cy`, `r`, `rx`, `ry`, `x`,
+  `y`, `d`
+
+A shorthand in `transition-property` covers the longhands above that it sets
+(`transition: inset 200ms`, `gap`, `padding`, `border-radius`, …), and when a
+property is named more than once, the last item that names it sets its timing
+(`transition: padding 1s, padding-left 200ms`; `width 1s, all 0s` does not
+transition `width`).
+
+A transition that has started keeps its own duration and delay. Changing the
+`transition` list part way through cancels it only if the list no longer names
+its property (css-transitions-1 §3): `transition: none` or `opacity 1s` cancels
+a running `width` transition, and `width` jumps to its new value. `width 0s`,
+`all 0s`, or no `transition` declaration at all (its initial value is `all 0s`)
+lets it run to the end, as in Chrome. Set a new `width` under one of those and
+the transition is cancelled, so the new value applies at once.
+
+A length and a percentage interpolate with each other (as a `calc()`). A
+keyword against a length does not: `auto`, `max-width: none`, a gap's `normal`
+or a sizing keyword such as `min-content` changes at once, with no transition,
+as in Chrome. To ease from "no limit", start from a length (`max-height: 0` →
+`max-height: 400px`).
 
 ## Reduced motion
 
@@ -842,10 +1017,15 @@ A desktop scroll container paints an overlay thumb on each axis that is
 scrollable and overflowing. Pressing the thumb grabs it where it is, and
 dragging moves it with the pointer; pressing the empty track beside it jumps
 there, a position along the track mapping linearly onto the scroll range.
-Two custom properties style it, and both **inherit**
-— one declaration on a root node restyles every scroll region in the app.
+The CSS `scrollbar-color` and `scrollbar-width` properties style it, as in a
+browser, and so do two rinch custom properties, which both **inherit** — one
+declaration on a root node restyles every scroll region in the app.
 
 ```css
+.panel {
+  scrollbar-color: rgb(120 120 130) rgba(0, 0, 0, 0.15);   /* thumb, track */
+  scrollbar-width: thin;                                   /* auto | thin | none */
+}
 :root {
   --rinch-scrollbar-color: rgba(255, 255, 255, 0.35);              /* thumb */
   --rinch-scrollbar-color: rgb(120 120 130) rgba(0, 0, 0, 0.15);   /* thumb, track */
@@ -853,7 +1033,18 @@ Two custom properties style it, and both **inherit**
 }
 ```
 
-- **`--rinch-scrollbar-color: <thumb> [<track>]`** — any CSS colour. With one
+Where a box's `scrollbar-color` or `scrollbar-width` is not `auto`, it wins;
+where it is `auto` (the default), the `--rinch-` property decides. As in CSS,
+`scrollbar-color` inherits and `scrollbar-width` does not. **The page's own bar
+takes `<html>`'s values, not `<body>`'s** (#3512), as the viewport does in a
+browser: `html { scrollbar-width: none }` hides it, and `body { scrollbar-width:
+none }` does not, unless the body scrolls itself (`body { overflow: auto;
+height: 100% }` under `html { overflow: hidden }`). The `--rinch-` properties
+reach the page's bar as any element's: `<body>` inherits them from `<html>`
+unless it sets its own.
+
+- **`--rinch-scrollbar-color: <thumb> [<track>]`** — any CSS colour (the
+  real `scrollbar-color` takes exactly two). With one
   colour only the thumb is painted, which is rinch's default overlay look; with
   two, a track is painted behind it for the full length of the bar. `auto`
   (the initial value) keeps the built-in default described below.
@@ -918,14 +1109,14 @@ Where desktop still differs from a browser:
   `height: auto` child carrying `margin-bottom` — is not counted; a browser
   counts it.
 
-### Why not `scrollbar-color` / `scrollbar-width`?
+### Why the `--rinch-` properties?
 
-Those are the real CSS properties, and they are what these mirror — but they are
-**gecko-only in Stylo**. That is a codegen-time filter rather than a `#[cfg]`,
-so the servo build rinch uses emits no parser entry for either and drops the
-declaration. The `--rinch-` custom properties go through Stylo's custom-property
-cascade instead, which the servo build supports fully. If Stylo ever ships the
-real properties for servo, they will be honoured alongside these.
+They came first: until Stylo 0.21 the real `scrollbar-color` and
+`scrollbar-width` were **gecko-only**, a codegen-time filter that made the servo
+build rinch uses drop the declaration, while custom properties cascade fully
+there. Stylo now parses the real ones, and rinch reads them since #3512; the
+`--rinch-` properties keep working beside them, and stay the way to give one
+inherited bar width to a whole app (`scrollbar-width` does not inherit).
 
 Neither affects layout: rinch's bar is an overlay drawn on top of content and
 takes no space, so `thin` and `none` change what you see, not where anything
@@ -988,22 +1179,28 @@ Until joeleaver/rinch#1278, `box-sizing` was ignored and every box was sized as 
 
 For `width`, `height`, `min-width`/`min-height`, `max-width`/`max-height` and
 `flex-basis`, rinch supports lengths, percentages, `calc()` mixing the two,
-`auto` and `none`. The intrinsic sizing keywords are supported on **`width`,
-`height` and `flex-basis`** (#691), and parse but lay out as `auto` on
-**`min-*`/`max-*`** (#1275).
+`auto` and `none`, and the intrinsic sizing keywords: on **`width`, `height`
+and `flex-basis`** since #691, on **`min-*`/`max-*`** since #1275.
 
 | Value | `width` / `height` / `flex-basis` | `min-*` / `max-*` |
 |---|---|---|
 | `<length>`, `<percentage>`, `calc()` of the two | Supported | Supported |
 | `auto`, `none` | Supported | Supported |
-| `max-content` | Supported | Laid out as `auto` |
-| `min-content` | Supported | Laid out as `auto` |
-| `fit-content` | Supported | Laid out as `auto` |
-| `stretch`, `-webkit-fill-available` | Supported | Laid out as `auto` |
-| `fit-content(<length-percentage>)` | `auto` — Chrome 153 does not accept it on these properties either | Laid out as `auto` |
+| `max-content` | Supported | Supported |
+| `min-content` | Supported | Supported |
+| `fit-content` | Supported | Supported |
+| `stretch`, `-webkit-fill-available` | Supported | Supported |
+| `fit-content(<length-percentage>)` | `auto` — Chrome 153 does not accept it on these properties either | `auto` (Chrome 159 does not accept it either) |
 | `anchor-size(…)` | Laid out as `auto` | Laid out as `auto` |
 
-They are checked against Chrome 153 in block, flex (both axes, and
+A `min-height` keyword on a grid item that spans flexible (`1fr`) rows holds
+the item at its content's height, but does not grow the rows: the item
+overflows its area, as in Chrome 159. A length `min-height`, or
+`grid-template-rows: minmax(min-content, 1fr)`, grows them. The
+`min-*`/`max-*` numbers are pinned against Chrome 159 in
+`crates/rinch-dom/tests/it/block_flex_and_grid/min_max_sizing_keywords_tests.rs`.
+
+The `width`/`height`/`flex-basis` keywords are checked against Chrome 153 in block, flex (both axes, and
 `flex-basis`), grid, `inline-block`/`inline-flex`, `absolute` and `fixed`
 contexts (`crates/rinch-dom/tests/it/block_flex_and_grid/intrinsic_sizing_twin_tests.rs`). What still
 differs, each with its issue:
@@ -1033,35 +1230,7 @@ differs, each with its issue:
   A box that fits within a pixel of its containing block is left unwrapped
   (a 380.9px line in a 380px block overflows by that pixel).
 
-For `min-*`/`max-*` rinch prints one line on stderr per property and keyword
-per process, so the substitution is visible rather than silent:
-
-```text
-[rinch] `min-width: max-content` is not implemented; it lays out as `auto`,
-which matches a browser only where `auto` already gives the same used size
-(issues #626, #1275). Reported once per property and value per process.
-```
-
 **Grid tracks** take the keywords too: `grid-template-columns: max-content`
 and `min-content` size a column the way a browser does, and
 `fit-content(<length-percentage>)` is converted for tracks.
 
-### When `auto` is the right answer for `min-*`/`max-*`
-
-On `min-*`/`max-*`, where every keyword is still laid out as `auto`, whether
-that changes anything depends on the box. Measured against
-Chrome 150, for a box whose content is 300px wide inside an 800px containing
-block:
-
-| The box | `auto` gives | `max-content`/`min-content`/`fit-content` | `stretch` |
-|---|---|---|---|
-| `min-width` / `max-width` | no constraint | **wrong** — should constrain to 300 | correct |
-| `min-height` | none | correct | **wrong** — should fill the containing block |
-| `max-height` | none | correct | correct |
-
-A float shrink-wraps too, as in a browser: `float: left` on the same box gives
-300.
-
-Where a `min-*`/`max-*` keyword is wrong, a declared length or percentage is
-the workaround: `min-height: 100%` gives `min-height: stretch`'s used size as
-long as the box has no margin, border or padding on that axis.

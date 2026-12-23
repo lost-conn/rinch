@@ -99,9 +99,11 @@ impl RinchDocument {
     }
 
     /// Write `node_id`'s Taffy style again from its computed values, as the
-    /// cascade writes it (`apply_stylo_styles_to_taffy`): the body's
-    /// overrides, an out-of-flow box's containing-block size
-    /// (`bake_at_style_site`), a collapsed block's estimated height. A
+    /// cascade writes it (`apply_stylo_styles_to_taffy`, through
+    /// [`Self::compose_taffy_style`]): the body's overrides, an out-of-flow
+    /// box's containing-block size (`bake_at_style_site`), a collapsed block's
+    /// estimated height. Every override the box held is dropped, as the
+    /// cascade's write drops them. A
     /// `display: contents` wrapper's style is `sync_display_contents`'s, and is
     /// left alone. For a site that changes what an already-cascaded box's
     /// style is built from (a table's placement, a cell's height).
@@ -109,7 +111,7 @@ impl RinchDocument {
         let Some(node) = self.tree.nodes.get_live(node_id) else {
             return;
         };
-        let Some(t) = node.taffy_id else {
+        let Some(t) = self.tree.taffy.taffy_of_node(node.id) else {
             return;
         };
         if !node.is_element()
@@ -117,15 +119,8 @@ impl RinchDocument {
         {
             return;
         }
-        let mut style = self.taffy_style_from_computed(node_id);
-        if node_id == self.tree.body_id {
-            crate::node::body_taffy_overrides(&mut style);
-        }
-        crate::out_of_flow::bake_at_style_site(&mut self.tree, node_id, &mut style);
-        if let Some(est_h) = self.tree.nodes[node_id].estimated_height {
-            style.size.height = taffy::Dimension::length(est_h);
-        }
-        let _ = self.tree.taffy.set_style(t, style);
+        let composed = self.compose_taffy_style(node_id);
+        self.store_composed_taffy_style(t, composed);
         self.tree.invalidation.layout_dirty = true;
     }
 
@@ -185,6 +180,16 @@ impl RinchDocument {
         // compute (#2412).
         if self.tree.nodes[node_id].display_mode == DisplayMode::Inline {
             style.inset = taffy::Rect::auto();
+        }
+        // A `<rect>`'s `width` and `height` are its SVG geometry, which its
+        // `<svg>` paints (#3308): nothing lays the element out, so they size
+        // no Taffy box, and a change or a transition of them runs no layout
+        // (`TransitionProperty::affects_layout_of`).
+        if self.tree.nodes[node_id]
+            .tag()
+            .is_some_and(crate::svg_hints::sizes_by_geometry)
+        {
+            style.size = taffy::Size::auto();
         }
         // A block container does not stretch a replaced element to its width
         // (CSS 2.1 §10.3.4); Taffy's block layout reads this flag (#1173, and
@@ -297,7 +302,7 @@ impl RinchDocument {
                 + px(cs.border_top_width)
                 + px(cs.border_bottom_width);
         }
-        style.min_size.height = taffy::LengthPercentageAuto::length(floor.max(declared));
+        style.min_size.height = taffy::Dimension::length(floor.max(declared));
     }
 
     /// A cell whose `height` became or stopped being a fixed length, or a box
@@ -354,10 +359,10 @@ impl RinchDocument {
             style.size.height = taffy::Dimension::auto();
         }
         if percent(style.min_size.height.into_raw()) {
-            style.min_size.height = taffy::LengthPercentageAuto::auto();
+            style.min_size.height = taffy::Dimension::auto();
         }
         if percent(style.max_size.height.into_raw()) {
-            style.max_size.height = taffy::LengthPercentageAuto::auto();
+            style.max_size.height = taffy::Dimension::auto();
         }
     }
 

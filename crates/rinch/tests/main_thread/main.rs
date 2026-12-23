@@ -94,6 +94,15 @@ mod game_viewport_input;
 mod input_routing;
 #[cfg(any(feature = "gpu-renderer", feature = "embed"))]
 mod multi_context;
+// The shared UI thread, for every module above that is built: each is
+// gated on one of these features (or a narrower set), and with none of them
+// (`--features components,theme`) the program holds no test that needs it.
+#[cfg(any(
+    feature = "gpu-renderer",
+    feature = "embed",
+    feature = "windowing",
+    feature = "worker"
+))]
 mod ui_thread;
 #[cfg(feature = "windowing")]
 mod video_sink_offthread_drop;
@@ -105,13 +114,13 @@ mod window_component_2416;
 #[cfg(feature = "worker")]
 mod worker_1772;
 
-#[path = "../support/program_modules.rs"]
-mod program_modules;
-
 /// Every file under `tests/main_thread/` is reached by a `mod` line: cargo builds
 /// only those, so a file without one would silently never run.
 #[test]
 fn every_file_is_a_module() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/main_thread");
-    program_modules::assert_every_file_is_a_module(&root, 30);
+    rinch_core::test_program::assert_every_file_is_a_module_in(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/main_thread",
+        30,
+    );
 }

@@ -35,6 +35,7 @@
 //! This module is enabled when the `fine-grained` feature is active.
 //! Components must accept a `&mut RenderScope` parameter and return a `NodeHandle`.
 
+mod block_items;
 pub(crate) mod captures;
 mod component;
 pub mod component_codegen;
@@ -44,6 +45,9 @@ mod handler_owner;
 pub mod helpers;
 pub mod html;
 mod html_events;
+mod item_places;
+mod macro_args;
+mod view_items;
 mod window_codegen;
 
 use std::collections::HashSet;
@@ -57,6 +61,8 @@ use crate::node::RsxNode;
 use crate::tags;
 
 use captures::{collect_capture_idents, is_move_closure, shadow_clones};
+use control_flow::NestedView;
+use view_items::{Frame, ViewItems};
 
 /// Context for DOM code generation.
 pub struct DomCodegenContext {
@@ -74,7 +80,7 @@ pub struct DomCodegenContext {
     /// a body that runs more than once — a branch, an arm, a per-item view, an
     /// effect — which is what makes a name from *outside* it contested
     /// (issue #223). See [`captures`].
-    closure_frames: Vec<HashSet<String>>,
+    closure_frames: Vec<Frame>,
     /// Whether the code being generated is in a **caller-owned region**
     /// (issue #3030): the children of a re-rendering component, down to the
     /// next `for`/`if`/`match` body — code the caller wrote but that runs
@@ -87,6 +93,14 @@ pub struct DomCodegenContext {
     /// `caller_region` as it was when each frame of `closure_frames` was
     /// pushed, restored when it pops.
     saved_regions: Vec<bool>,
+    /// Set by [`generate_component_children`] for the one child it is about
+    /// to generate, and taken by [`generate_child_code`]: that child is one of
+    /// a component's `children`, not a child of an element.
+    component_child: bool,
+    /// The generated bodies of the `for` views nested in the views being
+    /// generated, for those views' second pass (issue #3577; see
+    /// `control_flow::for_loop`).
+    nested_views: Vec<NestedView>,
 }
 
 impl DomCodegenContext {
@@ -94,9 +108,11 @@ impl DomCodegenContext {
         Self {
             var_counter: 0,
             in_effect: false,
-            closure_frames: vec![HashSet::new()],
+            closure_frames: vec![Frame::default()],
             caller_region: false,
             saved_regions: Vec::new(),
+            component_child: false,
+            nested_views: Vec::new(),
         }
     }
 
@@ -108,7 +124,30 @@ impl DomCodegenContext {
     pub(crate) fn push_closure_frame(&mut self, bound: HashSet<String>) {
         self.saved_regions
             .push(std::mem::take(&mut self.caller_region));
-        self.closure_frames.push(bound);
+        self.closure_frames.push(Frame { bound, items: None });
+    }
+
+    /// [`Self::push_closure_frame`] for a `for` view, which also records the
+    /// sites that name its item (issue #3127; see [`view_items`]).
+    pub(crate) fn push_view_frame(&mut self, bound: HashSet<String>, items: ViewItems) {
+        self.push_closure_frame(bound);
+        if let Some(frame) = self.closure_frames.last_mut() {
+            frame.items = Some(items);
+        }
+    }
+
+    /// Leave a frame [`Self::push_view_frame`] entered, returning what it
+    /// recorded about its item.
+    pub(crate) fn pop_view_frame(&mut self) -> Option<ViewItems> {
+        let items = self.closure_frames.last_mut().and_then(|f| f.items.take());
+        self.pop_closure_frame();
+        items
+    }
+
+    /// A fresh number, for names that must differ between generated scopes.
+    pub(crate) fn next_id(&mut self) -> usize {
+        self.var_counter += 1;
+        self.var_counter
     }
 
     /// Enter the children of a re-rendering component: a closure frame that
@@ -117,7 +156,7 @@ impl DomCodegenContext {
     pub(crate) fn push_caller_frame(&mut self) {
         self.saved_regions.push(self.caller_region);
         self.caller_region = true;
-        self.closure_frames.push(HashSet::new());
+        self.closure_frames.push(Frame::default());
     }
 
     /// Leave the frame the last `push_closure_frame` or `push_caller_frame`
@@ -140,7 +179,13 @@ impl DomCodegenContext {
             return;
         };
         if let Some(frame) = self.closure_frames.last_mut() {
-            captures::collect_pat_idents(&local.pat, frame);
+            let mut names = HashSet::new();
+            captures::collect_pat_idents(&local.pat, &mut names);
+            // A `let` that rebinds an item name hides the item (issue #3127).
+            if let Some(items) = &mut frame.items {
+                names.iter().for_each(|name| items.unbind(name));
+            }
+            frame.bound.extend(names);
         }
     }
 
@@ -153,7 +198,7 @@ impl DomCodegenContext {
             && !self
                 .closure_frames
                 .last()
-                .is_some_and(|frame| frame.contains(name))
+                .is_some_and(|frame| frame.bound.contains(name))
     }
 
     /// The shadow-clone prologue for one closure-construction site.
@@ -162,15 +207,24 @@ impl DomCodegenContext {
     /// sites of the same construct also capture. A name is cloned when it is
     /// contested either way, and left alone otherwise — see [`captures`] for
     /// why both cases are provably `Copy` today.
+    ///
+    /// `site` is the closure the site builds, as it will be emitted: on a
+    /// `for` view's frame, an item binding it names may be read from a clone
+    /// made at the top of the view (issue #3127; see [`view_items`]).
     pub(crate) fn site_shadows(
         &self,
+        site: &TokenStream2,
         caps: &[syn::Ident],
         shared: &HashSet<String>,
     ) -> TokenStream2 {
-        shadow_clones(caps.iter().filter(|id| {
-            let name = id.to_string();
-            shared.contains(&name) || self.is_outer_capture(&name)
-        }))
+        let base = caps
+            .iter()
+            .filter(|id| {
+                let name = id.to_string();
+                shared.contains(&name) || self.is_outer_capture(&name)
+            })
+            .collect();
+        self.site_prologue(site, base)
     }
 
     /// Generate a unique variable name.
@@ -193,6 +247,30 @@ impl Default for DomCodegenContext {
     }
 }
 
+/// Generate the code that builds a component's `children` into `template`,
+/// the `<template>` element the component later reads them from.
+///
+/// Each child written in the caller's `rsx!` stays **one** entry of the
+/// component's `children` slice: a `{vec}` or `{option}` is one wrapper node
+/// (`IntoNode::into_node`), as it always was. A component may split its
+/// children by position — `ContextMenu` takes `children[0]` as its target and
+/// the rest as menu items — so flattening a list there would hand it a
+/// different set of children (review of #3274). Only an element's children
+/// go in bare.
+pub(crate) fn generate_component_children(
+    children: &[RsxNode],
+    template: &syn::Ident,
+    ctx: &mut DomCodegenContext,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            ctx.component_child = true;
+            generate_child_code(child, template, ctx)
+        })
+        .collect()
+}
+
 /// Generate child code for a parent element.
 ///
 /// Control flow elements use marker-based rendering and insert directly
@@ -202,6 +280,8 @@ pub(crate) fn generate_child_code(
     parent_var: &syn::Ident,
     ctx: &mut DomCodegenContext,
 ) -> TokenStream2 {
+    // Taken here, so the flag reaches this child only, never its descendants.
+    let component_child = std::mem::take(&mut ctx.component_child);
     match child {
         RsxNode::IfBlock(if_block) => {
             // Native if/else inserts marker + content directly into parent
@@ -226,6 +306,36 @@ pub(crate) fn generate_child_code(
             // Reactive components insert directly into parent (like control flow)
             // to avoid display:contents wrapper divs that Taffy can't layout
             component_codegen::generate_reactive_component_stmt(element, parent_var, ctx)
+        }
+        RsxNode::Expr(expr)
+            if !component_child && !is_literal_expr(expr) && get_closure_expr(expr).is_none() =>
+        {
+            // An expression child goes straight into its parent element
+            // (`IntoNode::append_into`): a `Vec`/`Option` of nodes takes no
+            // wrapper, which inside an `<svg>` would be an unpainted HTML
+            // `<div>` (#3274). While it is evaluated, its parent is declared
+            // the destination, so a wrapper the expression itself builds (an
+            // `rsx!` with control flow at its root) suits the parent.
+            let dest = ctx.next_var("dest");
+            quote! {
+                let #dest = rinch::core::dom::build_into(__scope, &#parent_var);
+                rinch::core::IntoNode::append_into(#expr, __scope, &#parent_var);
+                ::core::mem::drop(#dest);
+            }
+        }
+        RsxNode::Element(element) if !component_child && element.is_rinch_component() => {
+            // A component built for this parent: a wrapper at its root (control
+            // flow at the root of its `rsx!`) suits the parent (#3274). Not for
+            // another component's child: its `<template>` is not where it ends up.
+            let child_var = ctx.next_var("child");
+            let dest = ctx.next_var("dest");
+            let child_dom = node_to_dom(child, ctx);
+            quote! {
+                let #dest = rinch::core::dom::build_into(__scope, &#parent_var);
+                let #child_var = #child_dom;
+                ::core::mem::drop(#dest);
+                #parent_var.append_child(&#child_var);
+            }
         }
         _ => {
             let child_var = ctx.next_var("child");
@@ -364,12 +474,16 @@ pub fn node_to_dom(node: &RsxNode, ctx: &mut DomCodegenContext) -> TokenStream2 
                 // reads through the effect's own capture — so it takes the site
                 // shadow but no per-fire one.
                 let caps = collect_capture_idents(closure);
-                let site_shadows = ctx.site_shadows(&caps, &no_siblings());
                 let fire_shadows = if is_move_closure(closure) {
                     shadow_clones(caps.iter())
                 } else {
                     quote! {}
                 };
+                let site_shadows = ctx.site_shadows(
+                    &quote! { move || { #fire_shadows (#closure)() } },
+                    &caps,
+                    &no_siblings(),
+                );
                 quote! {
                     {
                         let #text_var = __scope.create_text("");
@@ -377,9 +491,10 @@ pub fn node_to_dom(node: &RsxNode, ctx: &mut DomCodegenContext) -> TokenStream2 
                         #site_shadows
                         __scope.create_effect(move || {
                             #fire_shadows
-                            __text_clone.set_text(
-                                &::std::string::ToString::to_string(&(#closure)())
-                            );
+                            // Formatted without a `String` of its own (#3275).
+                            rinch::core::dom::with_formatted(&(#closure)(), |__v| {
+                                __text_clone.set_text(__v)
+                            });
                         });
                         #text_var
                     }
@@ -392,15 +507,15 @@ pub fn node_to_dom(node: &RsxNode, ctx: &mut DomCodegenContext) -> TokenStream2 
                 }
             }
         }
-        // Native control flow at top level: wrap in display:contents div
+        // Native control flow at top level: wrap in a transparent wrapper (a
+        // `<g>` in SVG content, else a `display:contents` div, #3274)
         // since these need a parent to insert into.
         RsxNode::IfBlock(if_block) => {
             let wrapper_var = ctx.next_var("cf_wrapper");
             let inner = control_flow::generate_if_block(if_block, &wrapper_var, ctx);
             quote! {
                 {
-                    let #wrapper_var = __scope.create_element("div");
-                    #wrapper_var.set_attribute("style", "display:contents");
+                    let #wrapper_var = rinch::core::dom::create_contents_wrapper(__scope);
                     #inner
                     #wrapper_var
                 }
@@ -411,8 +526,7 @@ pub fn node_to_dom(node: &RsxNode, ctx: &mut DomCodegenContext) -> TokenStream2 
             let inner = control_flow::generate_for_loop(for_loop, &wrapper_var, ctx);
             quote! {
                 {
-                    let #wrapper_var = __scope.create_element("div");
-                    #wrapper_var.set_attribute("style", "display:contents");
+                    let #wrapper_var = rinch::core::dom::create_contents_wrapper(__scope);
                     #inner
                     #wrapper_var
                 }
@@ -423,8 +537,7 @@ pub fn node_to_dom(node: &RsxNode, ctx: &mut DomCodegenContext) -> TokenStream2 
             let inner = control_flow::generate_match_block(match_block, &wrapper_var, ctx);
             quote! {
                 {
-                    let #wrapper_var = __scope.create_element("div");
-                    #wrapper_var.set_attribute("style", "display:contents");
+                    let #wrapper_var = rinch::core::dom::create_contents_wrapper(__scope);
                     #inner
                     #wrapper_var
                 }

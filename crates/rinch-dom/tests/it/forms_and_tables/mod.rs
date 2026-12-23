@@ -10,6 +10,7 @@ mod compressible_replaced_min_content_tests;
 mod compressible_shrink_to_fit_tests;
 #[cfg(feature = "software-renderer")]
 mod control_element_children_tests;
+mod control_normal_line_3720_tests;
 mod form_control_intrinsic_height_tests;
 mod form_control_intrinsic_width_tests;
 #[cfg(feature = "software-renderer")]
@@ -20,8 +21,10 @@ mod inline_table_cell_tests;
 mod inline_table_cell_vertical_align_2514_tests;
 mod input_value_sanitization_1554_tests;
 mod legacy_attribute_values_tests;
+mod picker_and_select_height_3791_tests;
 mod presentational_size_hints_review_tests;
 mod presentational_size_hints_tests;
+mod range_intrinsic_size_3738_tests;
 mod regress_017_table_columns_tests;
 mod select_author_sizing_1129_tests;
 #[cfg(feature = "software-renderer")]
@@ -54,6 +57,9 @@ mod table_row_height_tests;
 mod table_row_heights_2312_tests;
 mod table_width_distribution_2306_tests;
 mod textarea_calc_em_715_tests;
+mod textarea_field_sizing_3203_tests;
+mod textarea_field_sizing_wrap_width_3203_tests;
+mod textarea_line_bounds_3264_tests;
 #[cfg(feature = "software-renderer")]
 mod textarea_line_break_2387_tests;
 mod ua_form_control_defaults_tests;

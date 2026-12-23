@@ -31,16 +31,28 @@ pub(super) fn inline_host(tree: &NodeTree, root_id: RawNodeId) -> Option<(RawNod
 
 /// The rect a flowed inline element is painted over, in window space at
 /// `scale` (`RinchDocument::inline_element_rect`, which this measures for):
-/// the union of its fragments, each its own font's ascent and descent
-/// (`font_box`) around its line's baseline, grown by its padding and border
-/// on the sides they close, carried through its host's painted transform,
-/// less the host's scroll.
+/// [`inline_element_host_rect`] carried through its host's painted transform.
 fn inline_element_rect_with(
     tree: &NodeTree,
     span_id: RawNodeId,
     scale: f64,
     font_box: &mut dyn FnMut(&ComputedStyle) -> (f32, f32),
 ) -> Option<(f64, f64, f64, f64)> {
+    let (host, rect) = inline_element_host_rect(tree, span_id, scale, font_box)?;
+    Some(crate::paint::rect_from_painted_box(tree, host, scale, rect))
+}
+
+/// The host a flowed inline element's lines are placed in
+/// ([`inline_host`]), and the element's rect in the host's border box at
+/// `scale`: the union of its fragments, each its own font's ascent and
+/// descent (`font_box`) around its line's baseline, grown by its padding and
+/// border on the sides they close, less the host's scroll.
+fn inline_element_host_rect(
+    tree: &NodeTree,
+    span_id: RawNodeId,
+    scale: f64,
+    font_box: &mut dyn FnMut(&ComputedStyle) -> (f32, f32),
+) -> Option<(RawNodeId, (f64, f64, f64, f64))> {
     let span = tree.get(span_id)?;
     let root_id = span.ifc_root?;
     let inline = tree.get(root_id)?.text_layout.as_ref()?;
@@ -73,10 +85,8 @@ fn inline_element_rect_with(
     let bottom = f.bottom + cs.padding_bottom.to_px() + bb;
     let (host, (ox, oy)) = inline_host(tree, root_id)?;
     let (sx, sy) = tree.get(host)?.scroll_offset;
-    Some(crate::paint::rect_from_painted_box(
-        tree,
+    Some((
         host,
-        scale,
         (
             ((ox + left) as f64 - sx) * scale,
             ((oy + top) as f64 - sy) * scale,
@@ -99,13 +109,25 @@ pub(crate) fn inline_element_painted_rect(
     span_id: RawNodeId,
     scale: f64,
 ) -> Option<(f64, f64, f64, f64)> {
+    let (host, rect) = inline_element_painted_host_rect(tree, span_id, scale)?;
+    Some(crate::paint::rect_from_painted_box(tree, host, scale, rect))
+}
+
+/// [`inline_element_painted_rect`] before its host's transform: the host,
+/// and the rect in the host's border box (`paint::PositionCache`, which
+/// knows the host's place).
+pub(crate) fn inline_element_painted_host_rect(
+    tree: &NodeTree,
+    span_id: RawNodeId,
+    scale: f64,
+) -> Option<(RawNodeId, (f64, f64, f64, f64))> {
     let mut font = |style: &ComputedStyle| {
         tree.out_of_flow
             .inline_font_boxes
             .get(tree.font_generation, style)
             .unwrap_or((style.font_size * 0.95, style.font_size * 0.25))
     };
-    inline_element_rect_with(tree, span_id, scale, &mut font)
+    inline_element_host_rect(tree, span_id, scale, &mut font)
 }
 
 /// The ascent and descent of each font an inline element is set in
@@ -121,21 +143,45 @@ pub(crate) struct InlineFontBoxes {
     state: std::cell::RefCell<InlineFontBoxesState>,
 }
 
-type FontBoxKey = (u32, crate::computed_style::FontStyleValue);
+/// Weight, style, width, and the `font-size-adjust` with the font size it
+/// applies to (`0` without one; [`InlineFontBoxes::key`]).
+type FontBoxKey = (u32, crate::computed_style::FontStyleValue, u32, u64);
 
-/// One family's recorded fonts: `(weight, style)` and its box per em.
+/// One family's recorded fonts: `(weight, style, width, adjustment)` and its
+/// box per em.
 type FamilyFontBoxes = Vec<(FontBoxKey, (f32, f32))>;
 
 #[derive(Debug, Default)]
 struct InlineFontBoxesState {
     generation: u64,
-    /// By family, then by size, weight and style.
+    /// By family, then by weight, style and width.
     by_family: HashMap<String, FamilyFontBoxes>,
 }
 
 impl InlineFontBoxes {
     fn key(style: &ComputedStyle) -> FontBoxKey {
-        (style.font_weight.to_bits(), style.font_style)
+        (
+            style.font_weight.to_bits(),
+            style.font_style,
+            style.font_settings.width().ratio().to_bits(),
+            Self::adjust_key(style),
+        )
+    }
+
+    /// `0` without a `font-size-adjust`. With one, a hash of it, the
+    /// optical sizing and variations it reads the aspect at, and the font
+    /// size: the used size is not proportional to the computed one (the
+    /// aspect is read at the used size's optical size, and the used size is
+    /// rounded), so a box per em holds at that size only (#3700).
+    fn adjust_key(style: &ComputedStyle) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if style.font_settings.size_adjust().is_none() {
+            return 0;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        style.font_settings.hash_into(&mut h);
+        style.font_size.to_bits().hash(&mut h);
+        h.finish() | 1
     }
 
     /// The font box of `style`'s font, if recorded in `generation`: the
@@ -157,7 +203,7 @@ impl InlineFontBoxes {
 
     /// The font box of `style`'s font, measured with `measure` and recorded
     /// (per em) when it is not recorded in `generation`. At most one entry
-    /// per family, weight and style.
+    /// per family, weight, style and width.
     fn get_or_measure(
         &self,
         generation: u64,
@@ -186,7 +232,8 @@ impl InlineFontBoxes {
     }
 }
 
-/// The ascent and descent of `style`'s **primary font** at its size: the
+/// The ascent and descent of `style`'s **primary font** at its size (the
+/// size its `font-size-adjust` gives it, #3700): the
 /// face its stack resolves a Latin `x` to (as a text control's metrics are
 /// read, `form_control::char_metrics`). `(0, 0)` when no face answers.
 pub(super) fn font_box(
@@ -207,6 +254,21 @@ pub(super) fn font_box(
     if style.font_style != crate::computed_style::FontStyleValue::Normal {
         builder.push_default(parley::style::StyleProperty::FontStyle(
             style.font_style.to_parley(),
+        ));
+    }
+    // Matched on the width too (#3687).
+    builder.push_default(parley::style::StyleProperty::FontWidth(
+        style.font_settings.width(),
+    ));
+    // At the size the adjustment sets (#3700), which is found at the
+    // optical sizing and the variations the text is drawn with.
+    if let Some(adjust) = style.font_settings.size_adjust() {
+        builder.push_default(parley::style::StyleProperty::FontSizeAdjust(Some(adjust)));
+        builder.push_default(parley::style::StyleProperty::FontOpticalSizing(
+            style.font_settings.optical_sizing(),
+        ));
+        builder.push_default(parley::style::StyleProperty::FontVariations(
+            style.font_settings.parley_variations(),
         ));
     }
     let mut layout = builder.build(PROBE);

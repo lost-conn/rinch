@@ -4,6 +4,7 @@
 //! [`TestApp::advance_time`] drive.
 
 use super::*;
+use crate::size_limits::{SizeLimit, SizeLimits};
 
 impl TestApp {
     // ── The event loop ──────────────────────────────────────────────────
@@ -159,10 +160,42 @@ impl TestApp {
                 }
                 self.paint_now();
             }
+            // Inside the window's size limits (#3296), as the shell keeps
+            // it; no zoom here (`TestApp` applies none).
             WindowRequest::SetSize(width, height) if !self.app.is_content_sized() => {
+                let (width, height) = self.size_limits().clamp((width, height));
                 self.resize(width.round() as u32, height.round() as u32);
             }
+            WindowRequest::SetMinSize(size) => self.set_size_limit(SizeLimit::Min, size),
+            WindowRequest::SetMaxSize(size) => self.set_size_limit(SizeLimit::Max, size),
             _ => {}
+        }
+    }
+
+    /// The window's size limits, CSS px (the props', as the shell reads
+    /// them).
+    fn size_limits(&self) -> SizeLimits {
+        self.app
+            .window_props
+            .as_ref()
+            .map_or_else(SizeLimits::default, SizeLimits::of)
+    }
+
+    /// A limit changed at run time: stored in the props, and a window
+    /// outside the limits resized into them, as the shell's
+    /// `set_window_size_limit` does.
+    fn set_size_limit(&mut self, which: SizeLimit, size: Option<(f64, f64)>) {
+        which.store(
+            self.app.window_props.get_or_insert_with(Default::default),
+            size,
+        );
+        if self.app.is_content_sized() {
+            return;
+        }
+        let now = (f64::from(self.size.0), f64::from(self.size.1));
+        let (width, height) = self.size_limits().clamp(now);
+        if (width, height) != now {
+            self.resize(width.round() as u32, height.round() as u32);
         }
     }
 
@@ -235,6 +268,17 @@ impl TestApp {
 
     /// `handle_event` alone, keeping what the app asked for.
     fn dispatch(&mut self, event: PlatformEvent) -> bool {
+        // A file dialog of this window's is open: its input waits, as the
+        // shell's `dispatch_event` drops it (#3146).
+        #[cfg(feature = "file-dialogs")]
+        if super::file_dialogs::drops(self.app.doc_key(), &event) {
+            // As the shell does: the gesture before a dropped wheel names
+            // no wheel (#3658).
+            if matches!(event, PlatformEvent::MouseWheel { .. }) {
+                self.app.scroll_gesture_had_no_wheel();
+            }
+            return false;
+        }
         // The shell sets the surface's size before the `Resized` its
         // `SurfaceResized` makes.
         if matches!(event, PlatformEvent::Resized { .. }) {
@@ -263,20 +307,41 @@ impl TestApp {
         }
     }
 
-    /// Keep `actions`; answer whether they ask for a frame.
+    /// Keep `actions` for [`TestApp::take_actions`], all but the frame
+    /// requests; answer whether they ask for a frame.
+    ///
+    /// A frame request is served by the turn that asked for it, as the shell
+    /// serves it, so it is not kept: a test playing an animation asks for one
+    /// every frame, and keeping them grew its heap without bound until the
+    /// test took them (#3375).
     pub(super) fn note(&mut self, actions: Vec<AppAction>) -> bool {
-        let redraw = actions.contains(&AppAction::RequestRedraw);
-        self.actions.extend(actions);
+        let mut redraw = false;
+        for action in actions {
+            if action == AppAction::RequestRedraw {
+                redraw = true;
+            } else {
+                self.actions.push(action);
+            }
+        }
         redraw
     }
 
-    /// One turn of the desktop loop after an event: the wake's queues
-    /// (`proxy_wake_up`), `AboutToWait`, and the frame if anything asked for
-    /// one — `redraw_asked` is whether the event itself did (the shell's
-    /// `process_actions` requests that redraw before the loop turns). What the
+    /// One turn of the desktop loop after an event, in winit's order (its
+    /// X11, Wayland and Android `single_iteration`): the wake's queues
+    /// (`proxy_wake_up`), the frame if anything asked for one, then
+    /// `AboutToWait`, and a frame for what that asked. `redraw_asked` is
+    /// whether the event itself asked (the shell's `process_actions` requests
+    /// that redraw, and winit delivers it before `about_to_wait`). What the
     /// drain left to draw asks for the frame too, as `proxy_wake_up` decides
     /// it (`RinchApp::wake_wants_frame`: a signal that changed nothing on
     /// screen asks for none, #2608). Answers whether this turn painted.
+    ///
+    /// The frame comes **before** `AboutToWait`, as on the desktop. With it
+    /// after, `AboutToWait`'s transition tick met the event's dirty nodes
+    /// before any frame had cleared them and re-synced their form-control
+    /// measure, which the desktop never does: a `field-sizing: content`
+    /// textarea grew as it was typed into here and stayed one row tall in a
+    /// real window (#3256).
     pub(super) fn turn(&mut self, redraw_asked: bool) -> bool {
         // The timers due now (their native thread queues them as main-thread
         // callbacks), the main-thread callbacks, then the work other threads
@@ -284,14 +349,17 @@ impl TestApp {
         self.fire_due_timers();
         rinch_core::drain_main_callbacks();
         let ran = self.app.run_deferred_work();
+        let mut painted = false;
+        if (redraw_asked || self.app.wake_wants_frame(ran > 0)) && self.visible {
+            self.paint();
+            painted = true;
+        }
         let asked = self.dispatch(PlatformEvent::AboutToWait);
         let resized = self.follow_content_size();
-        let painted = if (redraw_asked || asked || resized || self.app.wake_wants_frame(ran > 0))
-            && self.visible
-        {
+        if (asked || resized) && self.visible {
             self.paint();
-            true
-        } else {
+            painted = true;
+        } else if !painted {
             // An idle window gives its buffers back (#2843), as
             // `proxy_wake_up` serves the trim when no frame is coming.
             if let Some(presentation) = &mut self.presentation {
@@ -300,8 +368,7 @@ impl TestApp {
                     crate::window_perf::trimmed(&self.app);
                 }
             }
-            false
-        };
+        }
         // Each open child's part of the turn, short of painting (#2793).
         for child in &mut self.children {
             child.turn();
@@ -389,7 +456,7 @@ impl TestApp {
             presentation
         });
         let generation = self.app.pixels_generation();
-        presentation.present_frame(&[], w, h, generation, rinch_core::timer::now());
+        presentation.present_frame(&[], w, h, generation, None, rinch_core::timer::now());
         if presentation.take_trimmed() {
             crate::window_perf::trimmed(&self.app);
         }

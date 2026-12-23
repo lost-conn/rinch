@@ -24,8 +24,12 @@ impl NodeTree {
     /// frame's minify budget (#2456): the next frame owes it a repaint, which
     /// a host whose loop runs only when something is dirty must ask about
     /// (`App::has_dirty_nodes` does).
+    ///
+    /// Also true when paint drew a picture at a size the level its cache
+    /// holds does not fit (#3234, `ImageCache::has_noted_draws`): the next
+    /// layout reduces or regrows it.
     pub fn has_deferred_minify(&self) -> bool {
-        !self.damage.minify_deferred.borrow().is_empty()
+        !self.damage.minify_deferred.borrow().is_empty() || self.image_cache.has_noted_draws()
     }
 
     /// Mark the nodes [`Self::has_deferred_minify`] names paint-dirty
@@ -67,23 +71,14 @@ impl NodeTree {
 
         // Create root (document) node
         let root_id = nodes.vacant_key();
-        let mut root = Node::document(root_id, guard.clone());
+        let root = Node::document(root_id, guard.clone());
         let root_taffy = taffy
             .new_box(
                 super::LayoutBoxId::node(root_id),
-                taffy::Style {
-                    display: taffy::Display::Flex,
-                    flex_direction: taffy::FlexDirection::Column,
-                    size: taffy::Size {
-                        width: taffy::Dimension::percent(1.0),
-                        height: taffy::Dimension::percent(1.0),
-                    },
-                    ..Default::default()
-                },
+                super::fixed_root_taffy_style(),
                 Some(NodeContext::Element(root_id)),
             )
             .unwrap();
-        root.taffy_id = Some(root_taffy);
         nodes.insert(root);
 
         // Create html element
@@ -93,19 +88,10 @@ impl NodeTree {
         let html_taffy = taffy
             .new_box(
                 super::LayoutBoxId::node(html_id),
-                taffy::Style {
-                    display: taffy::Display::Flex,
-                    flex_direction: taffy::FlexDirection::Column,
-                    size: taffy::Size {
-                        width: taffy::Dimension::percent(1.0),
-                        height: taffy::Dimension::percent(1.0),
-                    },
-                    ..Default::default()
-                },
+                super::fixed_root_taffy_style(),
                 Some(NodeContext::Element(html_id)),
             )
             .unwrap();
-        html.taffy_id = Some(html_taffy);
         taffy.add_child(root_taffy, html_taffy).unwrap();
         nodes.insert(html);
         nodes[root_id].children.push(html_id);
@@ -130,7 +116,6 @@ impl NodeTree {
                 Some(NodeContext::Element(body_id)),
             )
             .unwrap();
-        body.taffy_id = Some(body_taffy);
         taffy.add_child(html_taffy, body_taffy).unwrap();
         nodes.insert(body);
         nodes[html_id].children.push(body_id);
@@ -170,6 +155,7 @@ impl NodeTree {
             animations: Animations::new(),
             images: PendingImages::new(),
             counts: ElementCounts::new(),
+            a11y_changes: None,
             taffy_attach_faults: 0,
         }
     }

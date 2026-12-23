@@ -27,10 +27,25 @@ pub enum Scene {
     /// A notes app going from note to note: each step shows a new `Editor`
     /// with a different 200-block document in place of the last one.
     Notes,
+    /// An open mail's pictures, as an HTML mail shows them (#3234): photos
+    /// drawn 776px wide (1600x1200 and 4032x3024 JPEG files, the same again
+    /// as `data:` URLs, as a mail's inline parts arrive) and 512x512 avatars
+    /// drawn at 40px. Scrolled.
+    Photos,
+    /// A system monitor (`monitor.rs`): 20 inline-SVG graphs each taking a
+    /// point a step into a 300-point history that fills, then scrolls, and
+    /// labels that change every step. One step is one second of the app.
+    Monitor,
+    /// rinchmon's scrolling graphs as a CSS animation (#3317): eight small
+    /// layers sliding by an infinite `@keyframes translateX` (window-wide
+    /// with `MEM_PROBE_KEYFRAMES_FULL=1`). The steps do nothing:
+    /// it is for counting frames and CPU (`RINCH_PERF=1`, `/proc`) while it
+    /// runs, against the display's refresh rate.
+    Keyframes,
 }
 
 impl Scene {
-    pub const ALL: [Scene; 8] = [
+    pub const ALL: [Scene; 11] = [
         Scene::Text,
         Scene::Markup,
         Scene::Images,
@@ -39,6 +54,9 @@ impl Scene {
         Scene::Resize,
         Scene::Gallery,
         Scene::Notes,
+        Scene::Photos,
+        Scene::Monitor,
+        Scene::Keyframes,
     ];
 
     pub fn name(self) -> &'static str {
@@ -51,6 +69,9 @@ impl Scene {
             Scene::Resize => "resize",
             Scene::Gallery => "gallery",
             Scene::Notes => "notes",
+            Scene::Photos => "photos",
+            Scene::Monitor => "monitor",
+            Scene::Keyframes => "keyframes",
         }
     }
 
@@ -63,12 +84,16 @@ impl Scene {
         match self {
             Scene::Zoo => zoo_sections().len() * zoo_rounds(),
             Scene::Resize => RESIZES.len(),
+            Scene::Monitor => crate::monitor::STEPS,
+            // 30 s at the default period.
+            Scene::Keyframes => 120,
             Scene::Text
             | Scene::Markup
             | Scene::Images
             | Scene::Editor
             | Scene::Gallery
-            | Scene::Notes => 24,
+            | Scene::Notes
+            | Scene::Photos => 24,
         }
     }
 }
@@ -96,7 +121,8 @@ fn zoo_rounds() -> usize {
         .max(1)
 }
 
-fn zoo_sections() -> Vec<ui_zoo::Section> {
+/// ui-zoo's sections but the media and network ones.
+pub fn zoo_sections() -> Vec<ui_zoo::Section> {
     ui_zoo::Section::ALL
         .iter()
         .copied()
@@ -119,6 +145,7 @@ pub fn build(scene: Scene, scope: &mut RenderScope) -> NodeHandle {
         Scene::Text | Scene::Resize => scroller(scope, text_page),
         Scene::Markup => scroller(scope, markup_page),
         Scene::Images => scroller(scope, image_page),
+        Scene::Photos => scroller(scope, photo_page),
         Scene::Editor => scroller(scope, |__scope, root| {
             let editor = create_editor();
             let html = editor_document();
@@ -144,17 +171,20 @@ pub fn build(scene: Scene, scope: &mut RenderScope) -> NodeHandle {
             PAGE.with(|p| p.set(Some(page)));
             notes(scope, page)
         }
+        Scene::Monitor => crate::monitor::build(scope),
+        Scene::Keyframes => keyframes(scope),
     }
 }
 
 /// Takes step `i` (from 0) of the scene.
 pub fn step(scene: Scene, i: usize) {
     match scene {
-        Scene::Text | Scene::Markup | Scene::Images | Scene::Editor => SCROLLER.with(|s| {
-            if let Some(s) = s.borrow().as_ref() {
-                s.set_scroll_top(s.scroll_top() + 700.0);
-            }
-        }),
+        Scene::Text | Scene::Markup | Scene::Images | Scene::Editor | Scene::Photos => SCROLLER
+            .with(|s| {
+                if let Some(s) = s.borrow().as_ref() {
+                    s.set_scroll_top(s.scroll_top() + 700.0);
+                }
+            }),
         Scene::Zoo => {
             if let Some(section) = SECTION.with(Cell::get) {
                 let sections = zoo_sections();
@@ -166,10 +196,45 @@ pub fn step(scene: Scene, i: usize) {
                 page.set(i + 1);
             }
         }
+        Scene::Monitor => crate::monitor::step(i),
+        Scene::Keyframes => {}
         Scene::Resize => {
             let (w, h) = RESIZES[i];
             if let Some(window) = WindowHandle::main() {
                 window.set_size(w, h);
+            }
+        }
+    }
+}
+
+/// The keyframes scene: eight small graphs, each a striped layer sliding
+/// left by an infinite `@keyframes` animation, as rinchmon's graphs scroll.
+/// `MEM_PROBE_KEYFRAMES_FULL=1` makes them as wide as the window, so every
+/// frame repaints it whole.
+#[component]
+fn keyframes() -> NodeHandle {
+    let full = std::env::var_os("MEM_PROBE_KEYFRAMES_FULL").is_some();
+    let (graph, layer) = if full {
+        ("height: 80px; margin: 8px", "width: 1600px; height: 80px")
+    } else {
+        (
+            "width: 320px; height: 40px; margin: 8px",
+            "width: 640px; height: 40px",
+        )
+    };
+    let css = format!(
+        "@keyframes probe-slide {{ from {{ transform: translateX(0); }} \
+         to {{ transform: translateX(-200px); }} }} \
+         .probe-graph {{ {graph}; overflow: hidden; }} \
+         .probe-layer {{ {layer}; \
+         background: repeating-linear-gradient(90deg, #4a90d9 0 10px, #fff 10px 20px); \
+         animation: probe-slide 4s linear infinite; }}"
+    );
+    rsx! {
+        div {
+            style { {css} }
+            for i in 0..8usize {
+                div { key: i, class: "probe-graph", div { class: "probe-layer" } }
             }
         }
     }
@@ -366,6 +431,69 @@ fn png_file(n: usize) -> String {
             ])
         });
         img.save(&path).expect("write a PNG");
+    }
+    path.display().to_string()
+}
+
+/// The photos scene's page: a mail's text with its photos and, above it,
+/// the avatars of a thread's people.
+fn photo_page(scope: &mut RenderScope, root: &NodeHandle) {
+    let avatars = scope.create_element("div");
+    avatars.set_attribute("style", "display: flex; flex-wrap: wrap; gap: 4px;");
+    for n in 0..20 {
+        let img = scope.create_element("img");
+        img.set_attribute("src", &photo_file(n, 512, 512, "png"));
+        img.set_attribute("style", "width: 40px; height: 40px; border-radius: 20px;");
+        avatars.append_child(&img);
+    }
+    root.append_child(&avatars);
+    // (width, height, as a `data:` URL)
+    let photos = [
+        (1600, 1200, false),
+        (4032, 3024, false),
+        (1600, 1200, true),
+        (4032, 3024, true),
+        (1600, 1200, false),
+        (1600, 1200, true),
+    ];
+    for (k, (w, h, data_url)) in photos.into_iter().enumerate() {
+        let p = scope.create_element("p");
+        p.append_child(&scope.create_text(&words(k, 80)));
+        root.append_child(&p);
+        let path = photo_file(100 + k, w, h, "jpg");
+        let src = if data_url {
+            use base64::Engine;
+            let bytes = std::fs::read(&path).expect("read a JPEG");
+            format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        } else {
+            path
+        };
+        let img = scope.create_element("img");
+        img.set_attribute("src", &src);
+        img.set_attribute("style", "display: block; width: 776px; height: auto;");
+        root.append_child(&img);
+    }
+}
+
+/// The path of a `w` x `h` photo-like picture `n` (smooth gradients and some
+/// grain, so it encodes as a photo does), written on first use.
+fn photo_file(n: usize, w: u32, h: u32, ext: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("mem-probe-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("photo-{n}.{ext}"));
+    if !path.exists() {
+        let img = ::image::RgbImage::from_fn(w, h, |x, y| {
+            let grain = (x.wrapping_mul(7919) ^ y.wrapping_mul(104729)) % 13;
+            ::image::Rgb([
+                ((x * 255 / w + n as u32 * 37 + grain) % 256) as u8,
+                ((y * 255 / h + grain) % 256) as u8,
+                (((x + y) * 255 / (w + h) + n as u32 * 11) % 256) as u8,
+            ])
+        });
+        img.save(&path).expect("write a photo");
     }
     path.display().to_string()
 }

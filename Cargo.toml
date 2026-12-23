@@ -38,6 +38,7 @@ rinch-html = { path = "crates/rinch-html" }
 rinch-tabler-icons = { path = "crates/rinch-tabler-icons" }
 rinch-storage = { path = "crates/rinch-storage" }
 rinch-dom = { path = "crates/rinch-dom", default-features = false }
+rinch-a11y = { path = "crates/rinch-a11y" }
 rinch-editor-core = { path = "crates/rinch-editor-core" }
 rinch-editor-collab = { path = "crates/rinch-editor-collab" }
 rinch-editor-view = { path = "crates/rinch-editor-view" }
@@ -101,11 +102,54 @@ rinch-android = { path = "crates/rinch-android" }
 # scene draws, and the resolver lets go of its upload and pending lists after
 # each render, so a picture or frame rinch drops is freed with the renderer
 # alive (the atlas held up to 256 MiB of dead pixels per renderer).
-# Pinned at #16's head (433e3e6e), on top of #15's merge into `rinch-patch`.
+# And a COLR glyph skrifa cannot paint (joeleaver/vello-fork#17, #3155):
+# `GlyphSources::get` names COLR only for a glyph whose paint graph skrifa
+# walks without an error, so a broken one draws from its bitmap or outline
+# instead of panicking, and a paint error part-way closes the layers it opened.
+# And its single compute pass (joeleaver/vello-fork#18, #2688): consecutive
+# dispatches of a recording share one compute pass, where each had its own.
+# wgpu-core records a pass as two Vulkan command buffers and RADV keeps a
+# command stream for each, so a frame's ~15 passes became 3 and a system
+# monitor's settled VRAM fell from 89 to 75-76 MiB (`memory-gpu.md`).
+# And its image atlas starting at 256, not 1024 (joeleaver/vello-fork#19):
+# 4 MiB of VRAM an app with few glyphs never filled; it grows by doubling
+# within a resolve when a scene needs more. With rinch's 4 MiB allocator
+# blocks the monitor scene settles at 69.6-69.9 MiB (`memory-gpu.md`).
+# And its learned bump sizes (joeleaver/vello-fork#20, #3300): each renderer
+# sizes its bump buffers from what its own frames needed. Before learning, a
+# frame gets the rules (`BumpSizes::initial`); after, twice the need per rule
+# unit, never under the densest recorded frame. A size past a rule is held
+# only where a frame needed it. An overflow goes back to the rules and its
+# redraw fits. The engine frees a shrunk buffer. The monitor scene settles at
+# 59.6-59.8 MiB of VRAM, down from 69.6-69.8 (`memory-gpu.md`).
+# And its reused bump download (joeleaver/vello-fork#23, #3299): the buffer the
+# bump counters are read back through goes back to the renderer's pool once
+# read, so a frame after the first makes no download buffer; before, one was
+# created and freed every frame. It saves no memory.
+# And its COLR glyphs drawn to the spec (joeleaver/vello-fork#26, #3153):
+# COLR's blend modes (`multiply`, `screen`, ...) blend instead of drawing
+# source-over, sweep gradients turn counter-clockwise instead of mirrored, and
+# a bare `fill` under a clip box covers the glyph wherever it is drawn
+# (`docs/internals/app-and-windows.md`, "COLR to the spec").
+# And its gradients sampled at pixel centres (joeleaver/vello-fork#27, #3564):
+# the fine shader's linear, radial and sweep arms evaluate a gradient at each
+# pixel's centre, as CSS, Chrome and tiny-skia do, where they used its top-left
+# corner; rinch's half-pixel brush shift for gradients (`centre_sampling`) is
+# gone with it. #27 also holds COLR sweeps, brush transforms, every blend mode
+# and clip boxes to Chrome's pixels (#3592).
+# And its degenerate sweeps and blurred rects (joeleaver/vello-fork#28): a
+# sweep whose start and end angles coincide is drawn as Skia draws it, not as
+# nothing (#3593); a ramp ending in a hard stop pads with its last colour; a
+# blurred rounded rect is evaluated at pixel centres (#3594); and the COLR
+# Porter-Duff composites are held to Chrome (#3600).
+# And its hard stops drawn where they are (joeleaver/vello-fork#29, #3613): the
+# ramp marks each hard stop's place within its sample, so a gradient's colour
+# changes at the hard stop, not up to half a sample (1/1022 of the line) off.
+# Pinned at #29's merge into `rinch-patch` (865e6072), over #28's merge.
 # A dependency, not a [patch], so an app on rinch gets it with nothing to
 # copy; apps use `rinch::vello`. Pinned by rev so a push to the fork's branch
 # never changes rinch.
-vello = { git = "https://github.com/joeleaver/vello-fork", rev = "433e3e6e5a325e05bebcfe0e4b12cda07216b205" }
+vello = { git = "https://github.com/joeleaver/vello-fork", rev = "865e6072d888b0e30deb2afc0ae550d311cf312a" }
 wgpu = "30"
 
 # Windowing and input: winit 0.31.0-beta.4 from joeleaver/winit-fork, branch
@@ -140,7 +184,9 @@ wgpu = "30"
 # (WindowExtWayland::activate_with_token, #2817, joeleaver/winit-fork#13);
 # and on Windows a character outside the BMP that SendInput sends as two
 # VK_PACKET presses, one surrogate each, reported whole as the second press's
-# text (#2850, joeleaver/winit-fork#14).
+# text (#2850, joeleaver/winit-fork#14); and Occluded for a window that
+# cannot be seen on Wayland (suspended), X11 (unmapped) and Windows
+# (minimized), which pauses its animations (#3328, joeleaver/winit-fork#16).
 # Wayland drag and drop is
 # upstream's own since beta.4. A dependency, not a [patch], so an app on rinch needs no
 # patch lines (an app that uses winit itself can name this rev, for one winit
@@ -153,17 +199,28 @@ wgpu = "30"
 # an unmaintained crate (RUSTSEC-2026-0192), into every app's graph (#2434).
 # The decorations look the same; GNOME, which has no server-side decorations,
 # still gets titled ones. Keep the four flags in step with winit's `default`.
-winit = { git = "https://github.com/joeleaver/winit-fork", rev = "debcf476b05eb00181f8dc23219fdf7d3c96ed53", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-skrifa"] }
+winit = { git = "https://github.com/joeleaver/winit-fork", rev = "f18ecc97926cd1b9280391b4dd74b8bca08cceb8", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-skrifa"] }
 
-# Menus
-muda = "0.15"
+# Menus. 0.17.2 is the first with a backend on the BSDs (GTK 3, as on Linux;
+# #3716). Since 0.21 it links no libxdo.
+muda = "0.22"
 
-# System tray
-tray-icon = "0.19"
-ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio"] }
+# System tray on Windows and macOS (Linux and the BSDs use ksni, below). Its
+# one default feature is the `libappindicator` backend for Linux and the BSDs,
+# where rinch does not build it, so it is off. tray-icon's menus are muda's
+# types: move the two together.
+tray-icon = { version = "0.28", default-features = false }
+# 0.3.7 is the first with `current_xdg_activation_token` (#3115). The async
+# API, on a runtime of rinch's own (`tray::runtime`), not `blocking`: a click
+# waiting for its token must leave a thread free to read it.
+ksni = { version = "0.3.8", default-features = false, features = ["tokio"] }
 
-# File dialogs
-rfd = "0.15"
+# File dialogs. On Linux rfd's portal backend (ashpd) on tokio, the one
+# ashpd runtime the workspace agrees on: rinch-screen-capture's ashpd is on
+# tokio, and rfd's default `async-std` beside it fails ashpd's build (#3322).
+# rinch runs the dialogs inside a tokio runtime of its own
+# (`dialogs::portal_runtime`).
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
 # Clipboard
 arboard = "3"
@@ -173,19 +230,33 @@ rinch-clipboard = { path = "crates/rinch-clipboard" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 # Text layout. parley 0.12.0 from joeleaver/parley-fork, branch
-# `rinch-patch` (fork PRs #6 to #19), pinned to one commit: v0.12.0 plus the commits listed in
+# `rinch-patch` (fork PRs #6 to #27), pinned to one commit: v0.12.0 plus the commits listed in
 # docs/internals/dependencies.md "Parley Fork". A dependency, not a patch; its
 # workspace's `parlance` is the one `rinch` names too (crates/rinch/Cargo.toml),
 # so the two pins move together.
-parley = { version = "0.12.0", git = "https://github.com/joeleaver/parley-fork", rev = "3f0748fb598fc40ed09a7447f960c22f992e41f9", features = ["complex-scripts", "bytemuck"] }
+parley = { version = "0.12.0", git = "https://github.com/joeleaver/parley-fork", rev = "a47151f2987d1fb508f3c8881ddb1ac410520a0d", features = ["complex-scripts", "bytemuck"] }
 
-# CSS engine (Stylo from Firefox/Servo)
-stylo = "0.22"
-stylo_traits = "0.22"
-stylo_dom = "0.22"
-stylo_atoms = "0.22"
-stylo_static_prefs = "0.22"
-servo_arc = "0.5"
+# CSS engine: Stylo 0.22.0 (selectors 0.41.0, servo_arc 0.5.0) from
+# joeleaver/stylo-fork, branch `rinch-patch`, pinned to one commit: upstream's
+# v0.22.0 tag plus the commits listed in docs/internals/dependencies.md
+# "Stylo Fork". Every Stylo-family crate comes from this one checkout; the
+# `[patch.crates-io]` entry for `selectors` below must name the same rev.
+stylo = { version = "0.22.0", git = "https://github.com/joeleaver/stylo-fork", rev = "7456f6cbb3141d8c5c0e019a765eb800c1f23a77" }
+stylo_traits = { version = "0.22.0", git = "https://github.com/joeleaver/stylo-fork", rev = "7456f6cbb3141d8c5c0e019a765eb800c1f23a77" }
+stylo_dom = { version = "0.22.0", git = "https://github.com/joeleaver/stylo-fork", rev = "7456f6cbb3141d8c5c0e019a765eb800c1f23a77" }
+stylo_atoms = { version = "0.22.0", git = "https://github.com/joeleaver/stylo-fork", rev = "7456f6cbb3141d8c5c0e019a765eb800c1f23a77" }
+stylo_static_prefs = { version = "0.22.0", git = "https://github.com/joeleaver/stylo-fork", rev = "7456f6cbb3141d8c5c0e019a765eb800c1f23a77" }
+servo_arc = { version = "0.5.0", git = "https://github.com/joeleaver/stylo-fork", rev = "7456f6cbb3141d8c5c0e019a765eb800c1f23a77" }
+selectors = { version = "0.41.0", git = "https://github.com/joeleaver/stylo-fork", rev = "7456f6cbb3141d8c5c0e019a765eb800c1f23a77" }
+
+# CRDT for collaborative editing (rinch-editor-collab, and rinch-editor-view's
+# tests): yrs 0.28.2 from joeleaver/yrs-fork, branch `rinch-patch`, pinned to one
+# commit: upstream's v0.28.2 tag plus the commits listed in
+# docs/internals/dependencies.md "yrs Fork" (#3485: deleting and collecting
+# nested shared types without recursing; #3640: nested `Any` values capped at
+# 256 levels when decoded). A dependency, not a patch; both crates name it
+# from here, so `Cargo.lock` holds one yrs.
+yrs = { version = "0.28.2", git = "https://github.com/joeleaver/yrs-fork", rev = "6c272c93a8d9349d2037158dcd32b74784b3ffb7" }
 
 # Utilities
 thiserror = "1"
@@ -195,6 +266,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Hot reload
 notify = "7"
 
-# No [patch.crates-io]: the wgpu fork was removed (#1955; rinch renders to an
-# Rgba8Unorm intermediate, whose STORAGE_BINDING WebGPU guarantees), and winit
-# is the dependency above (#1962).
+# One [patch.crates-io] entry, for `selectors` alone: `css-inline` (rinch-html)
+# depends on crates.io's `selectors` 0.41, and without the patch the build
+# would hold a second copy beside the Stylo fork's (dependencies.md "Stylo
+# Fork"). Same repository and rev as the workspace line above. The wgpu fork
+# was removed (#1955; rinch renders to an Rgba8Unorm intermediate, whose
+# STORAGE_BINDING WebGPU guarantees), and winit is the dependency above (#1962).
+[patch.crates-io]
+selectors = { git = "https://github.com/joeleaver/stylo-fork", rev = "7456f6cbb3141d8c5c0e019a765eb800c1f23a77" }

@@ -350,6 +350,145 @@ rinch-rtc = { workspace = true, features = ["media"] }
   nothing corrupt is shown meanwhile.
   Pictures under 16 pixels a side are scaled up.
 
+### Devices: pickers, the speaker and hot-plug
+
+`media::audio_inputs()`, `media::video_inputs()` and `media::audio_outputs()`
+list microphones, cameras and speakers for a picker
+(`DeviceInfo { id, name, is_default }`). Each list is what a browser's
+`enumerateDevices` gives a page: every device the app can open, with the
+system's default first and flagged `is_default`, so a picker can preselect
+it. `device: None` opens that default. Listing starts no capture.
+
+On the Linux desktop that means every sink and source of PulseAudio or
+PipeWire (not the monitors of the sinks, which are not microphones),
+opened by name through the sound server; and every V4L2 node that
+captures video, named by its USB product (a UVC camera's second,
+metadata-only node is not a camera). Without a sound server, audio goes
+through ALSA: one entry per sound card. In the browser, the list is the
+browser's own, and its first entry of each kind (Chrome's `"default"`) is
+the flagged one.
+
+Remote audio plays on one output for the whole app. Choose it with
+`media::set_audio_output(Some(id))`, or go back to the system default with
+`None`:
+
+```rust
+use rinch_rtc::media;
+
+let outputs = media::audio_outputs().await;
+media::set_audio_output(Some(&outputs[1].id)).await?;
+media::on_audio_output_lost(|id| {
+    // `id` was unplugged: remote audio already plays on the default.
+});
+media::on_devices_changed(|| {
+    // Something was plugged in or out: list the devices again.
+});
+```
+
+- The choice applies to every remote track, and to tracks that arrive later.
+  Changing it during a call drops no track: on desktop the new output opens
+  before the old one closes, and the tracks' buffers carry on into it. On the
+  web each remote `<audio>` gets `setSinkId`.
+- The change happens when the returned future is awaited. An id that is not
+  an output now fails with `MediaError::DeviceNotFound`, and the choice stays
+  as it was. A browser without `setSinkId` (Firefox before
+  116, older Safari) fails with `MediaError::NotSupported`.
+- If the chosen output goes away, whether it was playing or only chosen,
+  playback falls back to the default, `media::audio_output()` becomes `None`,
+  and then `on_audio_output_lost` gets the lost id. Choosing another output
+  from the handler moves playback there.
+- `on_devices_changed` covers microphones, cameras and outputs. The web uses
+  the browser's `devicechange`. Desktop has no notification that works on every
+  system, so rinch lists the devices every 2 seconds, on a thread of its own,
+  while a listener is registered or an output is chosen.
+- A microphone unplugged during a call ends its `LocalTrack`: `on_ended`
+  fires, as it does in a browser.
+- Both callbacks live until the component that registered them unmounts.
+- On the web Firefox lists no `audiooutput` devices until the page has had
+  microphone permission, and some versions never list them.
+- `examples/video-call`'s speaker picker (`src/speaker.rs`) uses all of it.
+
+### Audio levels and who is speaking
+
+Every audio track, local or remote, reports its level about 20 times a
+second (`media::LEVEL_INTERVAL_MS`, 50 ms) to `on_level`, with a simple
+voice-activity flag. Use it for a microphone meter, a "you are muted but
+talking" hint, or a speaking ring around a participant's tile.
+
+```rust
+use rinch_rtc::media::{AudioLevel, VadOptions};
+
+mic.on_level(move |l: AudioLevel| meter.set(l.dbov));
+remote.set_vad(VadOptions { threshold_dbov: -50.0, hang_ms: 400 });
+remote.on_level(move |l| speaking.set(l.speaking));
+```
+
+- `dbov` is the RMS of the last 50 ms in dBov: 0 is full scale, a
+  full-scale sine is about -3, speech at a normal level is roughly -40 to
+  -20, and `media::SILENCE_DBOV` (-127) is digital silence.
+- A remote track is measured after decode and before `set_volume` and
+  `set_playing`: a muted participant still shows as speaking if they are.
+- `speaking` turns on when the level crosses `VadOptions::threshold_dbov`
+  (default -45) and stays on until the level has been under it for
+  `hang_ms` (default 300), so the gaps between words do not flicker it.
+  It is a level detector: it tells a talking person from a quiet room, not
+  speech from music or a fan.
+- A local track reports what it sends: muted with `set_enabled(false)`, or
+  fed nothing by its source, it reads silence. A remote track whose packets
+  stop (the far side stopped sending, the network dropped) reads silence
+  too, not its last level.
+- Measuring runs only while a callback is kept. It is dropped when the
+  component that registered it unmounts or the track ends; `on_level` on a
+  track that has already ended does nothing.
+- In a background tab, browsers slow page timers to about once a second,
+  and the web's levels with them (the hang counts levels, so it stretches
+  too).
+- Desktop measures the samples themselves; the web uses an `AnalyserNode`
+  on the track (about 43 ms of samples each 50 ms). The two agree to a
+  decibel or so on a steady signal.
+
+### Echo cancellation, noise suppression and gain control
+
+A microphone track has all three on by default, on desktop as in a browser,
+so a call on speakers does not send the far side its own voice back.
+
+```rust
+use rinch_rtc::media::{AudioProcessing, LocalTrack, MicrophoneOptions};
+
+// Opened with everything off: music, or a studio microphone.
+let mic = LocalTrack::microphone(MicrophoneOptions {
+    processing: AudioProcessing::OFF,
+    ..Default::default()
+})
+.await?;
+
+// Changed mid-call, one switch at a time.
+mic.set_audio_processing(AudioProcessing {
+    echo_cancellation: true,
+    ..AudioProcessing::OFF
+})
+.await?;
+assert_eq!(mic.audio_processing().map(|p| p.echo_cancellation), Some(true));
+```
+
+- **Desktop** runs WebRTC's own audio processing (AEC3, its noise
+  suppressor and AGC2, through the pure-Rust `sonora` crate) on the
+  microphone. The echo canceller's reference is everything the call plays,
+  so it needs no setup and finds the speaker-to-microphone delay itself.
+  It adapts within a few seconds of the far side talking.
+- **The web** asks the browser, through the track's `echoCancellation`,
+  `noiseSuppression` and `autoGainControl` constraints, and
+  `applyConstraints` for a change. A browser may refuse a change (the
+  future's error), and some apply one only to a newly opened track;
+  `audio_processing()` reports what was asked, not what the browser did.
+- Only microphones have it: `set_audio_processing` on an `audio_source`
+  track is `NotSupported`, and `audio_processing()` is `None`. An app that
+  feeds its own audio processes it itself.
+- Gain control is digital: it never touches the system's microphone
+  volume. It raises speech, not steady sounds, which it treats as noise.
+- A microphone's [level](#audio-levels-and-who-is-speaking) is measured
+  after the processing: it is the level of what the track sends.
+
 ### H.264 and its patents: `media` or `media-cisco-openh264`
 
 H.264 is patented. How a desktop build gets its encoder decides who
@@ -443,10 +582,6 @@ Both carry `data-rtc-view` with the same view id. On desktop the div also
 carries `data-viewport`, the compositor's key for a video surface, and
 `data-viewport-ready="true"` once a frame has arrived.
 
-**Desktop audio has no echo cancellation** (M5). Browsers cancel echo for
-microphone audio, but desktop capture does not. Two desktop peers on
-speakers will hear themselves, so desktop calls want headphones.
-
 The usual signalling, callback and lifetime rules apply. Media callbacks run
 on the UI thread and are dropped when the component that registered them
 unmounts. Closing the peer ends its remote tracks.
@@ -474,6 +609,76 @@ the user has interacted with the page. Start a call from a click.
 - A remote track that pauses (its sender went inactive) and comes back is
   the same `RemoteTrack`: it mutes, then unmutes. `on_track` does not fire
   again.
+
+### Screen share
+
+`LocalTrack::screen` opens the system's screen picker and returns a video
+track of what the person picked, ready for `add_track` like a camera:
+
+```rust
+use rinch_rtc::media::{Direction, LocalTrack, MediaError, MediaKind, ScreenOptions};
+
+match LocalTrack::screen(ScreenOptions::default()).await {
+    Ok(screen) => {
+        let tx = peer.add_transceiver(MediaKind::Video, Direction::SendOnly)?;
+        tx.sender().replace_track(Some(&screen)).await?;
+        let stop = move || {
+            // The person pressed the desktop's or browser's "Stop sharing".
+            tx.stop();
+            // ...then offer again (your signalling), so the far side's
+            // track ends too.
+        };
+        // A share stopped while the picker's answer was on its way comes
+        // back already ended, and `on_ended` does not fire for an ended
+        // track (as in a browser).
+        if screen.ended() { stop() } else { screen.on_ended(stop); }
+    }
+    Err(MediaError::PermissionDenied) => { /* they closed the picker */ }
+    Err(e) => { /* NotSupported: no screen share here */ }
+}
+```
+
+- **Where it works.** In the browser it is `getDisplayMedia`, which a browser
+  allows only from a click or key press: call it from the handler. On the
+  Linux desktop it is the XDG desktop portal's picker (GNOME, KDE and
+  wlroots desktops, X11 or Wayland) with a PipeWire stream, behind the
+  **`media-screen`** feature (with `media` or `media-cisco-openh264`).
+  Without the feature, and on macOS and Windows for now (#3265), it is
+  `MediaError::NotSupported`. It builds with the file dialogs' feature in one
+  app (#3322).
+- **PipeWire is loaded when it is needed, not linked** (#3325). An app
+  built with `media-screen` needs nothing of PipeWire to build or to start:
+  libpipewire (`libpipewire-0.3.so.0`) is opened when the first share opens.
+  On a machine without it, `LocalTrack::screen` is `NotSupported` before any
+  picker shows. Ask beforehand with `LocalTrack::can_share_screen()`, and
+  leave the Share button out when it is an error:
+
+  ```rust
+  let can_share = LocalTrack::can_share_screen().is_ok();
+  ```
+
+  It is also `NotSupported` on macOS and Windows, without the feature, and in
+  a browser without `getDisplayMedia` (outside a secure context, most
+  phones). It does not ask the desktop whether a ScreenCast portal runs, so a
+  share can still fail there with `MediaError::Backend`.
+- **What is sent.** `ScreenOptions` caps the picture (default 1920×1080, the
+  shape kept, never enlarged) and the frame rate (default 15), and says
+  whether the pointer is drawn (`cursor`, default on). The encoder is set
+  for screen content (the browser's `contentHint = "detail"`, openh264's
+  screen-content mode, libvpx's screen mode) with a higher default bitrate
+  than a camera's at the same size, so text stays sharp; a still screen
+  costs almost nothing.
+- **Closing the picker** is `MediaError::PermissionDenied`, as a browser's
+  `NotAllowedError` is.
+- **Stopping.** When the person stops sharing from the system's own controls,
+  the track ends: `on_ended` fires and its senders send nothing more.
+  `stop()` or dropping the track ends the share from the app's side (the
+  desktop's sharing indicator goes away).
+- **The far side's track does not end by itself**, as in a browser: the
+  sender just goes quiet. Stop the transceiver in `on_ended` and negotiate
+  again, as above; the far `RemoteTrack`'s `on_ended` fires once the new
+  offer and answer are applied, between any two peers. Or keep the
+  transceiver and `replace_track` a camera onto it.
 
 ### A whole call: the examples
 

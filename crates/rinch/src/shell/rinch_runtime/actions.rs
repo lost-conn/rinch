@@ -18,11 +18,8 @@ impl RinchRuntime {
                 // redraws it once it has its renderer.
                 #[cfg(feature = "gpu-renderer")]
                 AppAction::RequestRedraw if self.awaits_gpu(role) => {}
-                AppAction::RequestRedraw => {
-                    if let Some(w) = &self.w(role).window {
-                        w.request_redraw();
-                    }
-                }
+                // Paced to the display on the software renderer (#3317).
+                AppAction::RequestRedraw => self.w(role).request_frame(),
                 // The window's app agreed to its close (its close button,
                 // `close_current_window`, a debug `close_app`): the process
                 // ends with the main window, and DevTools just closes.
@@ -251,6 +248,17 @@ impl RinchRuntime {
             }
         }
 
+        // A file dialog this window parented is open: its input waits
+        // (#3146).
+        #[cfg(feature = "file-dialogs")]
+        if self.file_dialog_holds(role, &platform_event) {
+            // The `ScrollGesture` before a dropped wheel went through (its
+            // `Ended` must): it names no wheel now (#3658).
+            if matches!(platform_event, PlatformEvent::MouseWheel { .. }) {
+                self.w(role).app.scroll_gesture_had_no_wheel();
+            }
+            return;
+        }
         let size = self.w(role).window_size();
         let scale = self.w(role).scale_factor();
         let actions = self.w(role).app.handle_event(platform_event, size, scale);
@@ -296,9 +304,12 @@ impl RinchRuntime {
             self.w(role).sync_ime();
         }
 
-        // Push the focused editor's accessibility tree to the AT when it changed.
+        // Send each window's accessibility changes (nothing while no
+        // assistive technology listens).
         #[cfg(feature = "a11y")]
-        self.main.sync_a11y();
+        for role in self.roles() {
+            self.w(role).sync_a11y();
+        }
 
         // Drive the focused editor's caret blink, and wake for a resting
         // pointer's `title` tooltip (#1646) and a file drop's deadline (#1962).
@@ -330,8 +341,9 @@ impl RinchRuntime {
 impl RinchRuntime {
     /// Blink the focused editor's caret by arming a `WaitUntil` wake for the next
     /// phase toggle (see [`crate::editor::caret_blink_tick`]), for a pending
-    /// `title` tooltip's deadline, or for a file drop's (ending the drops past
-    /// theirs), whichever is sooner. Owns the event loop's control flow:
+    /// `title` tooltip's deadline, for a file drop's (ending the drops past
+    /// theirs), or for a CSS animation's next visible change (#3318),
+    /// whichever is sooner. Owns the event loop's control flow:
     /// `WaitUntil` while any is due, `Wait` otherwise.
     ///
     /// *Which* editor blinks is [`RinchApp::blinking_editor_id`]'s decision, not
@@ -366,6 +378,9 @@ impl RinchRuntime {
                 self.run_file_drag_steps(role, expired, event_loop);
             }
             wake = soonest(wake, self.w(role).os_file_drag.next_deadline());
+            // A CSS animation whose next frames would draw nothing new sleeps
+            // until its next visible change or boundary (#3318): the seventh.
+            wake = soonest(wake, self.w(role).app.animation_deadline());
         }
         // A window created maximized is read once more when the maximize
         // wait's grace ends (#1884): the fourth. Settled, the wait has no
@@ -377,6 +392,12 @@ impl RinchRuntime {
             .is_some_and(|d| std::time::Instant::now() >= d)
         {
             self.main.settle_maximize_wait();
+        }
+        // A software window's frame deferred to its refresh (#3317): asked
+        // for once due, else woken for.
+        let now = std::time::Instant::now();
+        for role in self.roles() {
+            wake = soonest(wake, self.w(role).release_due_frame(now));
         }
         let wake = match (wake, self.main.maximize_wait.deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -496,18 +517,11 @@ impl ShellWindow {
     /// last-applied state so it only issues a `request_ime_update` on a real
     /// change. This is the single place the winit IME surface is touched; every
     /// text target (editor, `<input>`, …) feeds it through [`RinchApp::ime_state`].
-    ///
-    /// An editor that ended a composition itself has the input method switched off
-    /// and on again, which is how winit has every platform drop what it composes.
     pub(super) fn sync_ime(&mut self) {
         use winit::window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData};
 
         let Some(w) = &self.window else { return };
         let desired = self.app.ime_state();
-        if self.app.take_ime_restart() && self.ime_applied.enabled && desired.enabled {
-            self.ime_applied.restart_to(desired);
-            let _ = w.window.request_ime_update(ImeRequest::Disable);
-        }
 
         // The caret's box is in CSS pixels; winit's logical units are the
         // display's, which the app's zoom makes larger.
@@ -549,56 +563,38 @@ impl ShellWindow {
         }
     }
 
-    /// Push the focused editor's accessibility tree to the AT when its document or
-    /// selection changed since the last push (the AT consumes a full snapshot). The
-    /// per-platform bridge is created lazily on first editor focus; on Linux it is
-    /// the AT-SPI adapter, elsewhere a no-op. The whole method compiles to nothing
-    /// without the `a11y` feature.
+    /// Send the window's accessibility changes after layout: nothing while
+    /// no assistive technology listens (`crate::a11y`). The bridge is made
+    /// on the first turn the window has an OS window; DevTools (handle 0)
+    /// has none.
     #[cfg(feature = "a11y")]
-    fn sync_a11y(&mut self) {
-        let Some(handle) = self
-            .app
-            .focused_editor_id()
-            .and_then(|id| crate::editor::editor_for_doc(self.app.doc_key(), id))
-        else {
-            return;
-        };
-        let state = handle.state();
-        let unchanged = matches!(
-            &self.a11y_last,
-            Some((doc, sel)) if doc.same_ref(&state.doc) && *sel == state.selection
-        );
-        if unchanged {
-            return;
+    pub(super) fn sync_a11y(&mut self) {
+        if self.a11y.is_none() && self.window.is_some() && self.handle != 0 {
+            let mut a11y = crate::a11y::WindowA11y::new(self.handle);
+            // A `Focused` event that came before this turn reached no
+            // adapter, and one starts out unfocused (no focus is read out
+            // until the window says it has it), so seed it from the app's
+            // own record of the window's focus.
+            a11y.set_window_focused(self.app.window_focused);
+            // Its screen bounds are not read here: the activation sends them
+            // (`A11yActivate`), and only while an assistive technology
+            // listens does a move send them again (#3706).
+            self.a11y = Some(a11y);
         }
-        let bridge = self
-            .a11y
-            .get_or_insert_with(crate::editor::a11y::AccesskitBridge::new);
-        bridge.update(&state);
-        self.a11y_last = Some((state.doc.clone(), state.selection.clone()));
+        let scale = self.scale_factor();
+        if let Some(a11y) = self.a11y.as_mut() {
+            a11y.sync(&self.app, &self.title, scale);
+        }
     }
 
-    /// Apply an AT-requested action to the focused editor. A screen reader moving
-    /// the caret/selection arrives as `SetTextSelection`; `Focus` is advisory (the
-    /// focus arbiter owns focus). Runs on the main thread (from the native-event
-    /// queue) after the adapter thread forwarded the request.
+    /// Tell the window's bridge the OS moved or resized the window (#3677):
+    /// it sends the new screen bounds while an assistive technology listens,
+    /// and otherwise only notes them stale for its activation (#3706).
+    /// Nothing before the bridge is made: its activation sends them then.
     #[cfg(feature = "a11y")]
-    pub(super) fn apply_a11y_action(&mut self, req: accesskit::ActionRequest) {
-        use accesskit::{Action, ActionData};
-        let Some(handle) = self
-            .app
-            .focused_editor_id()
-            .and_then(|id| crate::editor::editor_for_doc(self.app.doc_key(), id))
-        else {
-            return;
-        };
-        if req.action == Action::SetTextSelection
-            && let Some(ActionData::SetTextSelection(ak_sel)) = &req.data
-            && let Some(sel) =
-                rinch_editor_core::a11y::accesskit_selection_to_model(&handle.doc(), ak_sel)
-        {
-            handle.set_selection(sel);
-            send_native_event(RinchNativeEvent::ReRender);
+    pub(super) fn note_a11y_bounds(&mut self) {
+        if let (Some(a11y), Some(window)) = (self.a11y.as_mut(), self.window.as_ref()) {
+            a11y.window_moved(window.raw());
         }
     }
 }
@@ -608,179 +604,5 @@ impl ShellWindow {
 mod frame_check_2781_tests;
 
 #[cfg(test)]
-mod pointer_lock_2092_tests {
-    //! The shell's half of a pointer lock (#2092): winit's device motion,
-    //! summed over a turn and handed to the app as one `PointerMotion` only
-    //! when something listens, and the lock a hidden window gives back.
-    use super::*;
-    use crate::pointer_lock::test_host::install;
-    use crate::render_surface::{RenderSurfaceHandle, SurfaceEvent, create_render_surface};
-    use crate::window::{PointerLockError, PointerLockMode, pointer_lock, request_pointer_lock};
-    use rinch_core::Component;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    thread_local! {
-        static SURFACE: RefCell<Option<RenderSurfaceHandle>> = const { RefCell::new(None) };
-    }
-
-    fn component(scope: &mut RenderScope) -> NodeHandle {
-        let root = scope.create_element("div");
-        let surface = SURFACE.with(|s| s.borrow().clone()).unwrap();
-        let canvas = crate::render_surface::RenderSurface {
-            surface: Some(surface),
-        }
-        .render(scope, &[]);
-        root.append_child(&canvas);
-        root
-    }
-
-    /// The `PointerMotion` steps a surface heard.
-    type Heard = Rc<RefCell<Vec<(f32, f32)>>>;
-
-    fn device_motion(dx: f64, dy: f64) -> DeviceEvent {
-        DeviceEvent::PointerMotion { delta: (dx, dy) }
-    }
-
-    /// A runtime whose app has mounted a surface, and what the surface heard.
-    fn runtime() -> (RinchRuntime, RenderSurfaceHandle, Heard) {
-        crate::window::set_pointer_lock_host(None);
-        let surface = create_render_surface();
-        SURFACE.with(|s| *s.borrow_mut() = Some(surface.clone()));
-        let mut runtime = RinchRuntime::new("t", 640, 480, component, &[]);
-        runtime.main.app.mount_component(640.0, 480.0);
-        let heard: Heard = Rc::default();
-        let h = heard.clone();
-        surface.set_event_handler(move |e| {
-            if let SurfaceEvent::PointerMotion { dx, dy } = e {
-                h.borrow_mut().push((dx, dy));
-            }
-        });
-        (runtime, surface, heard)
-    }
-
-    #[test]
-    fn device_motion_nobody_wants_is_dropped() {
-        let (mut runtime, _surface, _heard) = runtime();
-        runtime.main.note_device_event(&device_motion(5.0, 5.0));
-        assert!(runtime.main.take_pointer_motion().is_none());
-    }
-
-    #[test]
-    fn device_motion_is_summed_and_reaches_the_locked_surface() {
-        let (mut runtime, surface, heard) = runtime();
-        let _log = install(Ok(Some(PointerLockMode::Locked)));
-        surface.request_pointer_lock().unwrap();
-        for (dx, dy) in [(3.0, -1.0), (0.5, 2.25), (-10.0, 0.0)] {
-            runtime.main.note_device_event(&device_motion(dx, dy));
-        }
-        // Not motion: ignored.
-        runtime.main.note_device_event(&DeviceEvent::MouseWheel {
-            delta: winit::event::MouseScrollDelta::LineDelta(0.0, 1.0),
-        });
-        let motion = runtime
-            .main
-            .take_pointer_motion()
-            .expect("the turn's motion");
-        assert!(runtime.main.take_pointer_motion().is_none(), "taken once");
-        runtime.main.app.handle_event(motion, (640, 480), 1.0);
-        assert_eq!(*heard.borrow(), [(-6.5, 1.25)]);
-        crate::window::set_pointer_lock_host(None);
-    }
-
-    /// A confined pointer that moved while locked: when the lock ends, its
-    /// real position is the app's next move, so hover is not left stale.
-    #[test]
-    fn the_position_a_lock_held_back_is_restored_when_it_ends() {
-        let (mut runtime, surface, _heard) = runtime();
-        let _log = install(Ok(Some(PointerLockMode::Confined)));
-        surface.request_pointer_lock().unwrap();
-        runtime.main.held_pointer_move = Some((310.0, 205.0, SurfacePointer::mouse(false)));
-        runtime.main.restore_held_pointer_move();
-        assert!(
-            runtime.main.pending_pointer_move.is_none(),
-            "still locked: held"
-        );
-        crate::window::exit_pointer_lock();
-        runtime.main.restore_held_pointer_move();
-        assert_eq!(
-            runtime.main.pending_pointer_move.map(|(x, y, _)| (x, y)),
-            Some((310.0, 205.0))
-        );
-        assert!(runtime.main.held_pointer_move.is_none());
-        crate::window::set_pointer_lock_host(None);
-    }
-
-    /// Hiding the window destroys it: the lock is given back first, through
-    /// it, and nothing can lock until a window is shown again.
-    #[test]
-    fn hiding_the_window_releases_the_lock() {
-        let (mut runtime, _surface, _heard) = runtime();
-        let log = install(Ok(Some(PointerLockMode::Locked)));
-        request_pointer_lock().unwrap();
-        runtime.hide_window();
-        assert_eq!(pointer_lock(), None);
-        assert_eq!(log.borrow().unlocks, 1);
-        assert_eq!(request_pointer_lock(), Err(PointerLockError::Unsupported));
-    }
-}
-
-/// #2416 stage 3a: the DevTools window is one of the runtime's windows, and a
-/// close asked of a window is that window's.
-#[cfg(test)]
-mod windows_3a_tests {
-    use super::*;
-
-    fn component(scope: &mut RenderScope) -> NodeHandle {
-        scope.create_element("div")
-    }
-
-    fn devtools_window() -> ShellWindow {
-        ShellWindow::new(RinchApp::new(component), "DevTools", 480, 600)
-    }
-
-    #[test]
-    fn the_roles_are_the_open_windows_main_first() {
-        let mut runtime = RinchRuntime::new("t", 800, 600, component, &[]);
-        assert_eq!(runtime.roles().collect::<Vec<_>>(), [WindowRole::Main]);
-        runtime.devtools = Some(devtools_window());
-        assert_eq!(
-            runtime.roles().collect::<Vec<_>>(),
-            [WindowRole::Main, WindowRole::DevTools]
-        );
-        // Each role names its own window.
-        assert_eq!(runtime.w(WindowRole::Main).title, "t");
-        assert_eq!(runtime.w(WindowRole::DevTools).title, "DevTools");
-    }
-
-    #[test]
-    fn the_main_windows_close_ends_the_loop() {
-        let mut runtime = RinchRuntime::new("t", 800, 600, component, &[]);
-        runtime.devtools = Some(devtools_window());
-        assert!(runtime.close_soon(WindowRole::Main));
-        assert!(!runtime.devtools_closing, "DevTools is not closed with it");
-        runtime.settle_devtools_close();
-        assert!(runtime.devtools.is_some());
-    }
-
-    #[test]
-    fn devtools_close_closes_devtools_after_the_handler() {
-        let mut runtime = RinchRuntime::new("t", 800, 600, component, &[]);
-        runtime.ensure_devtools_store();
-        runtime.devtools_store.unwrap().visible.set(true);
-        runtime.devtools = Some(devtools_window());
-        assert!(
-            !runtime.close_soon(WindowRole::DevTools),
-            "the loop goes on"
-        );
-        // Still there for the rest of the handler that asked …
-        assert!(runtime.devtools.is_some());
-        assert_eq!(runtime.w(WindowRole::DevTools).title, "DevTools");
-        // … and gone once it returns.
-        runtime.settle_devtools_close();
-        assert!(runtime.devtools.is_none());
-        assert!(!runtime.devtools_closing);
-        assert!(!runtime.devtools_store.unwrap().visible.get());
-        assert_eq!(runtime.roles().collect::<Vec<_>>(), [WindowRole::Main]);
-    }
-}
+#[path = "actions_tests.rs"]
+mod tests;

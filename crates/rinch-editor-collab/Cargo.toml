@@ -17,11 +17,14 @@ rinch-editor-core = { workspace = true }
 #
 # `sync` is a marker feature (`sync = []` — it pulls in no dependencies, so it cannot
 # affect the wasm build) and it does NOT gate the `yrs::sync` module, which is always
-# there. What it does is make `Subscription` `Send`/`Sync` and tighten observer closures
-# to match. We need that: `CollabDoc` holds the update subscription that feeds the
-# broadcast outbox, and `CollabSession` must stay `Send` because a server holds one
-# across an `.await`. The `Send` bound is pinned by a static assertion in `lib.rs`.
-yrs = { version = "0.27", features = ["sync"] }
+# there. What it does is make the observers a document stores `Send`/`Sync` and tighten
+# observer closures to match. We need that: `CollabDoc`'s document holds the update
+# observer that feeds the broadcast outbox, and `CollabSession` must stay `Send` because a
+# server holds one across an `.await`. The `Send` bound is pinned by a static assertion in `lib.rs`.
+#
+# From the workspace: the yrs fork, pinned by rev (root `Cargo.toml`, and
+# docs/internals/dependencies.md "yrs Fork").
+yrs = { workspace = true, features = ["sync"] }
 thiserror.workspace = true
 
 [features]
@@ -33,6 +36,9 @@ thiserror.workspace = true
 test-util = []
 
 [dev-dependencies]
+# `rinch_core::test_program`: the `every_file_is_a_module` guard of the test
+# program (`tests/it/main.rs`), shared by every crate (#3196).
+rinch-core = { workspace = true, features = ["test-util"] }
 pretty_assertions = "1"
 # Turns `test-util` on for this crate's own test/bench targets. Cargo unifies it into the
 # lib build whenever those targets are in the resolve — so it is also on for the lib that

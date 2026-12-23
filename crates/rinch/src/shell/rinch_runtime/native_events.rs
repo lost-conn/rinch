@@ -1,6 +1,7 @@
 //! Draining and handling the queued native events.
 
 use super::*;
+use crate::size_limits::SizeLimit;
 
 impl RinchRuntime {
     /// Drain queued native events (debug commands, window controls, injected
@@ -136,6 +137,12 @@ impl RinchRuntime {
             // windowless app's or a closed sender's (#3042).
             RinchNativeEvent::RegisterFonts => {
                 self.register_queued_fonts();
+                return;
+            }
+            // Its window's if it is open, else unparented (#3146).
+            #[cfg(feature = "file-dialogs")]
+            RinchNativeEvent::ShowFileDialog(ticket) => {
+                self.show_file_dialog(to, &ticket);
                 return;
             }
             _ => {}
@@ -350,34 +357,15 @@ impl RinchRuntime {
                 return;
             }
             RinchNativeEvent::SetWindowSize(width, height) => {
-                let size = Size::Logical(LogicalSize::new(width, height));
-                // A live layer surface's size goes with the turn's other
-                // layer changes, in one commit (#2464).
-                if self.w(role).window.is_some() && self.w(role).stage_layer_size(size) {
-                    return;
-                }
-                match &self.w(role).window {
-                    Some(w) => {
-                        if let Some(physical) = w.raw().request_surface_size(size) {
-                            // Resized at once: winit sends no
-                            // `SurfaceResized` for it, so hand one to the
-                            // window's own path (renderer, layout, publish).
-                            self.window_event_for(
-                                role,
-                                event_loop,
-                                WindowEvent::SurfaceResized(physical),
-                            );
-                        }
-                    }
-                    None => {
-                        self.w(role).saved_geometry.size = Some(size);
-                        window_geometry::publish_hidden(
-                            self.w(role).facts_key,
-                            None,
-                            Some((width, height)),
-                        );
-                    }
-                }
+                self.request_window_size(role, width, height, event_loop);
+                return;
+            }
+            RinchNativeEvent::SetWindowMinSize(size) => {
+                self.set_window_size_limit(role, SizeLimit::Min, size, event_loop);
+                return;
+            }
+            RinchNativeEvent::SetWindowMaxSize(size) => {
+                self.set_window_size_limit(role, SizeLimit::Max, size, event_loop);
                 return;
             }
             RinchNativeEvent::ApplyWindowTitle => {
@@ -476,9 +464,28 @@ impl RinchRuntime {
             RinchNativeEvent::OpenWindow(_)
             | RinchNativeEvent::Exit
             | RinchNativeEvent::RegisterFonts => return,
+            #[cfg(feature = "file-dialogs")]
+            RinchNativeEvent::ShowFileDialog(_) => return,
             #[cfg(feature = "a11y")]
             RinchNativeEvent::A11yAction(req) => {
-                self.main.apply_a11y_action(req);
+                self.apply_a11y_action(role, req, event_loop);
+                return;
+            }
+            #[cfg(feature = "a11y")]
+            RinchNativeEvent::A11yActivate => {
+                // This turn's `about_to_wait` sends the whole tree.
+                let w = self.w(role);
+                if let Some(a11y) = w.a11y.as_mut() {
+                    a11y.activate(&w.app, w.window.as_ref().map(|win| win.raw()));
+                }
+                return;
+            }
+            #[cfg(feature = "a11y")]
+            RinchNativeEvent::A11yDeactivate => {
+                let w = self.w(role);
+                if let Some(a11y) = w.a11y.as_mut() {
+                    a11y.deactivate(&w.app);
+                }
                 return;
             }
         };
@@ -496,15 +503,27 @@ impl RinchRuntime {
             }
             let actions = self.w(role).rezoom();
             self.process_actions(role, actions, event_loop);
+            // A size limit is CSS px: more of the display at a larger zoom.
+            // A window without limits has nothing to re-send.
+            if !self.w(role).css_size_limits().is_none() {
+                self.enforce_size_limits(role, event_loop);
+            }
         }
     }
 
-    fn dispatch_to_app(
+    pub(super) fn dispatch_to_app(
         &mut self,
         role: WindowRole,
         event: PlatformEvent,
         event_loop: &dyn ActiveEventLoop,
     ) {
+        // An `InjectedPlatformEvent`'s press or key waits for a file dialog
+        // as a real one does (#3146). (The rinch-debug server's commands
+        // drive the app directly and are not held.)
+        #[cfg(feature = "file-dialogs")]
+        if self.file_dialog_holds(role, &event) {
+            return;
+        }
         let size = self.w(role).window_size();
         let scale = self.w(role).scale_factor();
         let actions = self.w(role).app.handle_event(event, size, scale);
@@ -551,7 +570,7 @@ fn request_attention(window: &dyn winit::window::Window) {
 /// `WindowExtWayland::activate_with_token`). False when it could not be
 /// sent: not a Wayland window, or a compositor without `xdg_activation_v1`.
 fn activate_with_token(window: &dyn winit::window::Window, token: &str) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(freedesktop)]
     {
         use winit::platform::wayland::WindowExtWayland;
         match window

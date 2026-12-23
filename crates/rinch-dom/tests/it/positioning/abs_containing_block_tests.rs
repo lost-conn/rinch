@@ -1143,13 +1143,13 @@ fn a_bake_is_undone_when_the_box_between_stops_generating_a_box() {
         .doc
         .tree
         .taffy
-        .style(c.doc.tree.get(id).unwrap().taffy_id.unwrap())
+        .style(c.doc.tree.taffy.taffy_of_node(id).unwrap())
         .unwrap();
     assert_eq!(
         (ts.size.width, ts.min_size.height, ts.padding.left),
         (
             taffy::Dimension::percent(0.5),
-            taffy::LengthPercentageAuto::percent(0.5),
+            taffy::Dimension::percent(0.5),
             taffy::LengthPercentage::percent(0.05)
         ),
         "the Taffy style is the computed style's own again"

@@ -24,6 +24,22 @@ use super::{
 /// (`form_control::field_line_offset`, #2939).
 pub(crate) type InputLineMetrics = (f32, f32, f32, f32, f32);
 
+/// Which generated box a pseudo-element node is ([`Node::generated`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum GeneratedBox {
+    /// Not a generated `::before` / `::after` box: a list marker (a
+    /// pseudo-element node with no pseudo style), or any other node.
+    #[default]
+    None,
+    /// A `::before`: its element's first child box.
+    Before,
+    /// An `::after`: its element's **last** child box. Every other generated
+    /// box (a `::before`, a list marker) is the first. The insertion verbs
+    /// read it to keep a child they insert between the two (#1629,
+    /// `RinchDocument::clamp_between_generated`).
+    After,
+}
+
 /// A node in the DOM tree.
 pub struct Node {
     /// This node's ID (its slab key).
@@ -125,8 +141,6 @@ pub struct Node {
     /// its next delta, so a run of sub-pixel deltas (a slow touchpad) still
     /// adds up rather than snapping back to where it started (#1543).
     pub scroll_remainder: (f64, f64),
-    /// Taffy layout node ID.
-    pub taffy_id: Option<taffy::NodeId>,
     /// Computed layout result.
     pub layout: LayoutResult,
     /// For an atomic inline with an entry in
@@ -340,7 +354,7 @@ pub struct Node {
     ///   **broken around** block-level content (CSS 2.1 §9.2.1.1), which is
     ///   #513's subject; and
     /// * whether a `display: contents` wrapper is *transparent* to the
-    ///   surrounding inline formatting context, which `ifc.rs`'
+    ///   surrounding inline formatting context, which `ifc/`'
     ///   `contents_is_inline_transparent` answers by a per-call subtree walk —
     ///   so a chain of nested wrappers is rescanned once per ancestor.
     ///
@@ -390,11 +404,15 @@ pub struct Node {
     /// Pseudo-element nodes are synthetic children created during style resolution
     /// and are cleaned up before re-resolution to avoid duplicates.
     pub is_pseudo_element: bool,
-    /// Whether this generated box is an `::after` — its element's **last**
-    /// child box. Every other generated box (a `::before`, a list marker)
-    /// is the first. The insertion verbs read it to keep a child they insert
-    /// between the two (#1629, `RinchDocument::clamp_between_generated`).
-    pub(crate) is_generated_after: bool,
+    /// Which generated `::before` / `::after` box this pseudo-element node
+    /// is, set when `resolve_pseudo_element` mints it and never cleared;
+    /// [`GeneratedBox::None`] for a list marker and for every other node.
+    /// [`Node::is_generated_box`] reads it, so the box is recognised — kept
+    /// across its originator's cascade (#1023) and left alone by the style
+    /// walk (#1004) — whatever has happened to its cached Stylo data, which
+    /// every full restyle drops on every node (#3433). One byte, where a
+    /// second `bool` padded `Node` by a word.
+    pub(crate) generated: GeneratedBox,
     /// This node is the `outside` list marker `resolve_list_marker` generated
     /// for its parent `<li>` (#1356): a box out of flow that
     /// [`crate::list_marker`] places beside the item's first line box,

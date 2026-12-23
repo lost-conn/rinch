@@ -27,12 +27,12 @@ impl RinchDocument {
         // content that is minted or freed still invalidates its root
         // regardless, in the cascade; a box that still generates is kept.
         let node_ids: Vec<RawNodeId> = self.tree.nodes.iter().map(|(id, _)| id).collect();
+        // A generated box's style is cleared with the rest: the box is
+        // recognised by a flag, not by its style (`Node::is_generated_box`,
+        // #3433), and its originator's cascade below gives it the new one in
+        // place (#1023).
         for &nid in &node_ids {
-            // A generated box keeps its pseudo style: its originator's cascade
-            // replaces it, and finds the box by it (#1023).
-            if !self.tree.nodes[nid].is_generated_box() {
-                self.tree.nodes[nid].stylo_element_data.clear();
-            }
+            self.tree.nodes[nid].stylo_element_data.clear();
         }
         // Disable transitions during full restyle — theme changes should apply
         // instantly. Without this, elements with `transition: color` would start
@@ -179,7 +179,7 @@ impl RinchDocument {
     /// *ahead* of a leaf sitting in slot 0. The leaf stands in for inline
     /// content scattered through DOM order, so no single slot for it is right;
     /// the IFC canonicalization rebuilds the whole list leaf-first on the next
-    /// `ifc_dirty` pass regardless (`ifc.rs`), and every mutation entry point
+    /// `ifc_dirty` pass regardless (`ifc/`), and every mutation entry point
     /// sets that flag. Ordering against the leaf is therefore transient in a
     /// way that attachment is not.
     ///
@@ -198,7 +198,7 @@ impl RinchDocument {
         parent_id: RawNodeId,
         dom_index: usize,
     ) -> usize {
-        let Some(parent_taffy) = self.tree.nodes[parent_id].taffy_id else {
+        let Some(parent_taffy) = self.tree.taffy.taffy_of_node(parent_id) else {
             return 0;
         };
         let Ok(attached) = self.tree.taffy.children(parent_taffy) else {
@@ -213,7 +213,7 @@ impl RinchDocument {
         let mut contribution: Vec<taffy::NodeId> = Vec::new();
         for i in (0..dom_index.min(children.len())).rev() {
             contribution.clear();
-            Self::collect_taffy_contribution(&self.tree.nodes, children[i], &mut contribution);
+            Self::collect_taffy_contribution(&self.tree, children[i], &mut contribution);
             // The *last* slot this sibling occupies. `max` rather than "the
             // position of the last contributed id" is **defensive, not
             // demonstrated**: the contribution is collected in DOM pre-order,

@@ -2,9 +2,14 @@
 //!
 //! Each module runs in a page of its own (`it/support/page_frame.rs`).
 
+mod context_menu_chorded_move_3516;
+mod context_menu_keyboard_3386;
 mod context_menu_portal;
+mod context_menu_press_kinds_3509;
+mod context_menu_repeat_press_3488;
 mod context_menu_suppression;
 mod context_menu_viewport_1761;
+mod dblclick_3341;
 mod draggable_child_click_2133;
 mod drop_point_1822;
 mod element_wheel;
@@ -15,6 +20,7 @@ mod render_surface_key_fallthrough_482;
 mod render_surface_pacing_1768;
 mod render_surface_pointer_events;
 mod render_surface_renewal_2813;
+mod repeat_press_fixture;
 mod scroll_lock;
 mod sortable_2091;
 mod sortable_2154;

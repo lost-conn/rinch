@@ -11,20 +11,29 @@
 //! with the nodes whose style is equal and copied on write.
 
 mod anonymous;
+pub mod font_settings;
 mod from_stylo;
 mod initial;
 mod queries;
+pub(crate) use from_stylo::font_features::{font_size_adjust, font_width};
 pub(crate) use from_stylo::{
     font_family_from_stylo as font_family_css, font_style_from_stylo as font_style_css,
 };
 mod shared;
+pub mod svg;
+pub mod svg_path;
+mod svg_serde;
 pub(crate) mod taffy_conversion;
 mod text_layout;
+#[cfg(debug_assertions)]
+mod text_layout_drift;
 pub mod values;
 
+pub use font_settings::FontSettings;
 pub(crate) use from_stylo::color::{
     absolute_from_peniko, color_from_computed, color_from_specified, color_from_stylo,
 };
+pub(crate) use from_stylo::scrollbar::{combine as combine_scrollbar, declared_scrollbar};
 pub use shared::SharedComputedStyle;
 pub use values::*;
 
@@ -166,6 +175,13 @@ pub struct ComputedStyle {
     /// inherited.
     #[serde(skip)]
     pub webkit_box_reverse: bool,
+    /// `field-sizing: content` (#3203): a `<textarea>` is sized by its
+    /// value's laid-out lines rather than its `rows` and `cols`
+    /// (`crate::textarea_sizing`). Stylo's servo build drops the property;
+    /// it reaches the cascade as `--rinch-field-sizing`
+    /// (`crate::field_sizing`) and is read from the element's own winning
+    /// declaration. Not inherited.
+    pub field_sizing_content: bool,
     /// A table cell whose parent box is an inline (CSS 2.1 §17.2.1): CSS
     /// wraps it in an anonymous `inline-table` on the line, which rinch,
     /// with no anonymous table box, lays out as the cell itself at `display:
@@ -189,15 +205,38 @@ pub struct ComputedStyle {
     pub overflow_y: OverflowValue,
     /// `scroll-behavior: smooth` (#2291): a programmatic scroll of this box
     /// (a `scroll_top` write, a scroll-into-view) animates. Not inherited.
-    /// The page scroller takes the root element's, as Chrome's viewport does
-    /// ([`crate::NodeTree::scroll_behavior_smooth`]).
+    /// The page scroller (`<body>`) stores the root element's, as Chrome's
+    /// viewport uses it, unless it is a scroll container of its own (#3512).
     pub scroll_behavior_smooth: bool,
-    /// How the overlay scrollbar of a scroll container is drawn. Both come
-    /// from `--rinch-*` custom properties rather than the real CSS
-    /// `scrollbar-color` / `scrollbar-width`, which the servo build of Stylo
-    /// compiles out — see [`ScrollbarColorValue`].
+    /// How the overlay scrollbar of a scroll container is drawn: the real
+    /// `scrollbar-color` / `scrollbar-width` where they are not `auto`, the
+    /// `--rinch-*` custom properties otherwise (`values::scrollbar`). The
+    /// page scroller stores the root element's real values, as Chrome's
+    /// viewport uses them, unless it is a scroll container of its own
+    /// (#3512).
     pub scrollbar_color: ScrollbarColorValue,
     pub scrollbar_width: ScrollbarWidthValue,
+    /// `scroll-padding` (css-scroll-snap-1 §5.1): what a scroll into view
+    /// keeps clear inside this scroll container's scrollport. Not
+    /// inherited. The page scroller stores the root element's, as Chrome's
+    /// viewport uses it, unless it is a scroll container of its own
+    /// (`taffy_sync::root_element`).
+    pub scroll_padding: ScrollPaddingValue,
+    /// `scroll-margin` (css-scroll-snap-1 §5.2): how far around this box a
+    /// scroll into view brings into the scrollport. Not inherited.
+    pub scroll_margin: ScrollMarginValue,
+    /// `scroll-snap-type` (css-scroll-snap-1 §6.1), `None` for `none`: a
+    /// scroll container that snaps (`crate::scroll_snap`). Not inherited.
+    /// The page scroller stores the root element's, as Chrome's viewport
+    /// uses it, unless it is a scroll container of its own
+    /// (`taffy_sync::root_element`).
+    pub scroll_snap_type: Option<ScrollSnapTypeValue>,
+    /// `scroll-snap-align` (§6.2): where this box asks its snap container to
+    /// rest. Not inherited.
+    pub scroll_snap_align: ScrollSnapAlignValue,
+    /// `scroll-snap-stop: always` (§6.3): a paging key does not pass this
+    /// box. Not inherited.
+    pub scroll_snap_stop_always: bool,
 
     // Dimensions
     pub width: DimensionValue,
@@ -245,9 +284,17 @@ pub struct ComputedStyle {
     pub margin_bottom: LengthPercentageAutoValue,
     pub margin_left: LengthPercentageAutoValue,
 
-    // Spacing - gap
+    // Spacing - gap. `normal` is laid out as `0`, which is what these hold
+    // for it; the two flags below keep the keyword itself.
     pub gap_row: LengthPercentageValue,
     pub gap_column: LengthPercentageValue,
+    /// Whether `row-gap` computed to `normal` (and [`Self::gap_row`] holds
+    /// the `0` it lays out as). Layout never reads it: it is how a
+    /// transition tells `normal` from a length, which it does not
+    /// interpolate with, as in Chrome (#3399).
+    pub gap_row_normal: bool,
+    /// [`Self::gap_row_normal`] for `column-gap`.
+    pub gap_column_normal: bool,
 
     // Positioning (inset)
     pub top: LengthPercentageAutoValue,
@@ -438,7 +485,20 @@ pub struct ComputedStyle {
     /// longhand: `font-synthesis-style` and the `font-synthesis` shorthand
     /// are Gecko-only there (#2345).
     pub font_synthesis_weight: bool,
+    /// The OpenType features and variation-axis values the text is shaped
+    /// with (#3305): `font-feature-settings`, the `font-variant-*`
+    /// longhands, `font-kerning` and `font-variation-settings`, folded into
+    /// the lists parley takes. Inherited.
+    pub font_settings: FontSettings,
     pub line_height: LineHeightValue,
+    /// The primary font's metrics `line-height: normal` resolves against
+    /// (#3731), read in the cascade from the element's first available font
+    /// (the first family of its `font-family` with a face, the generic
+    /// fallback when none has one). `None` before a cascade has read them
+    /// (a default or hand-built style), where `normal` is `1.2em`. Read it
+    /// through [`ComputedStyle::normal_line_px`] and
+    /// [`ComputedStyle::line_height_px`].
+    pub normal_line: Option<NormalLine>,
     pub letter_spacing: f32, // in pixels, 0.0 means normal
     pub word_spacing: f32,   // in pixels, 0.0 means normal
     pub text_align: TextAlignValue,
@@ -458,7 +518,7 @@ pub struct ComputedStyle {
     /// `None` is `auto`: the font's own underline metric, which is what every
     /// node gets, because `text-underline-offset` is gecko-only in this Stylo
     /// build and the declaration is discarded before `from_stylo` runs. The
-    /// field and its two consumers in `ifc.rs` are kept, tested and inert,
+    /// field and its two consumers in `ifc/` are kept, tested and inert,
     /// waiting for a parse route.
     ///
     /// `Some(px)` is measured from the **alphabetic baseline** — the zero
@@ -472,7 +532,7 @@ pub struct ComputedStyle {
     ///
     /// **parley's `underline_offset` is the same quantity with the opposite
     /// sign** — baseline-*up*, since `paint/text/draw.rs` draws the line at
-    /// `gy - offset`. So the two `ifc.rs` consumers negate on the way out, and
+    /// `gy - offset`. So the two `ifc/` consumers negate on the way out, and
     /// that sign is the entire conversion: both spellings replace the font
     /// metric, so nothing per-font is involved. The fixtures in
     /// `crates/rinch-dom/tests/it/text_and_fonts/underline_offset_tests.rs` pin the direction and
@@ -539,6 +599,28 @@ pub struct ComputedStyle {
     /// Grid item row placement (`grid-row`) — the `rowspan` analogue.
     #[serde(skip)]
     pub grid_row: taffy::Line<taffy::GridPlacement<String>>,
+
+    /// SVG's paint properties (#3308): `Some` on SVG elements only (the
+    /// `<svg>` and the tags only SVG has), set where the cascade knows the
+    /// element (`RinchDocument::adjust_cascaded_style`). Shared: a shape's
+    /// usually equals its parent's. Flattened into the style's JSON, one
+    /// key per property in its CSS spelling (#3333, `svg_serde`).
+    #[serde(flatten, serialize_with = "svg_serde::paint")]
+    pub svg: Option<std::sync::Arc<svg::SvgStyle>>,
+
+    /// SVG's geometry properties (#3308): `Some` on SVG elements only, as
+    /// [`Self::svg`]. Every element with the initial geometry (a group, a
+    /// `<line>`, the `<svg>`) shares one allocation. Flattened into the
+    /// style's JSON as [`Self::svg`] is.
+    #[serde(flatten, serialize_with = "svg_serde::geometry")]
+    pub svg_geometry: Option<std::sync::Arc<svg::SvgGeometry>>,
+
+    /// `transform-box` (#3308, part 3): the box an SVG element's `transform`
+    /// and `transform-origin` resolve against. Read by the SVG painter only;
+    /// an HTML box's reference is its border box whatever this says. Carried
+    /// through the cascade by `crate::transform_box` (Gecko-only in Stylo).
+    #[serde(skip)]
+    pub transform_box: svg::TransformBox,
 
     // Parsing metadata
     /// Whether display was explicitly set in CSS (affects flex defaults).

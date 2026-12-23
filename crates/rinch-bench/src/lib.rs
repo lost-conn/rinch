@@ -33,6 +33,11 @@
 //! `docs/src/guide/performance.md#ci-regression-job`.
 
 pub mod alloc;
+mod opsz;
+mod size_adjust;
+
+pub use opsz::*;
+pub use size_adjust::*;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -100,7 +105,7 @@ const LIST_CSS: &str = "
 /// `body > div.list (flex column) > LIST_ROWS × div.row`, each row holding
 /// `span > text`, a `display: contents` wrapper around a second text (what
 /// `rsx!` emits for every `{|| …}` and `if`/`for`/`match`) and an
-/// `inline-block` chip: the shape `perf_counter_baselines.rs` pins, at 500
+/// `inline-block` chip: the shape `perf_counter_baselines/` pins, at 500
 /// rows.
 pub struct ListFixture {
     pub doc: RinchDocument,
@@ -2079,7 +2084,7 @@ const SCROLLER_CSS: &str = "
 
 /// A 400px scroller of `LIST_ROWS` 20px rows (each `div > span > text`),
 /// scrolled to the middle, with a `:hover` rule on the rows: the shape
-/// `perf_stats_tests.rs` pins the pointer-move path on.
+/// `perf_stats_tests/` pins the pointer-move path on.
 fn mount_scroller() -> RinchApp {
     let out: Rc<RefCell<Option<NodeHandle>>> = Rc::new(RefCell::new(None));
     let out2 = out.clone();

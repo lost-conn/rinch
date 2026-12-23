@@ -76,7 +76,7 @@ use crate::RinchDocument;
 use crate::computed_style::{
     ComputedStyle, DimensionValue, LengthPercentageAutoValue, LengthPercentageValue, PositionValue,
 };
-use crate::node::RawNodeId;
+use crate::node::{OverrideSource, RawNodeId};
 
 impl ComputedStyle {
     /// Whether any Taffy-consumed field of this style carries a mixed calc
@@ -153,8 +153,8 @@ fn patch_lpa(
 /// Same for sizes — floored at zero, a box cannot be negative-sized. Against
 /// an indefinite basis a percentage size behaves as `auto` (CSS 10.5), so the
 /// whole `Calc` does too, replacing the seed rather than keeping it.
-/// Generic over the target type because Taffy 0.14 stores `size`/`flex_basis`
-/// as a `Dimension` and `min_size`/`max_size` as a `LengthPercentageAuto`.
+/// Generic over the target type (every slot it patches is a `Dimension` since
+/// the fork made `min_size`/`max_size` one, #1275).
 fn patch_dim<T>(target: &mut T, v: DimensionValue, basis: Option<f32>)
 where
     T: taffy::style_helpers::FromLength + taffy::style_helpers::TaffyAuto,
@@ -175,7 +175,7 @@ impl RinchDocument {
         let mut current = self.tree.get(node_id)?.parent?;
         loop {
             let node = self.tree.get_live(current)?;
-            if node.taffy_id.is_some() {
+            if self.tree.taffy.taffy_of_node(node.id).is_some() {
                 return Some(current);
             }
             current = node.parent?;
@@ -228,7 +228,7 @@ impl RinchDocument {
                 // What Taffy does with the auto depends on the parent's
                 // layout mode — read the parent's *Taffy* style, which
                 // carries rinch's element-default display/direction.
-                let Some(p_taffy) = self.tree.get_live(p).and_then(|n| n.taffy_id) else {
+                let Some(p_taffy) = self.tree.taffy.taffy_of_node(p) else {
                     return false;
                 };
                 let Ok(p_style) = self.tree.taffy.style(p_taffy) else {
@@ -248,8 +248,10 @@ impl RinchDocument {
                         } else {
                             // Auto cross size: definite when stretched to a
                             // definite container axis.
-                            let own_align = node
-                                .taffy_id
+                            let own_align = self
+                                .tree
+                                .taffy
+                                .taffy_of_node(node.id)
                                 .and_then(|t| self.tree.taffy.style(t).ok())
                                 .and_then(|s| s.align_self);
                             let stretched = match own_align.or(p_align_items) {
@@ -286,11 +288,27 @@ impl RinchDocument {
     /// corrected it — one layout late.
     pub(crate) fn resolve_layout_calcs(&mut self) -> (bool, bool) {
         let mut targets: Vec<(RawNodeId, taffy::NodeId)> = Vec::new();
+        // Every node is visited each layout, so each test is ordered by what
+        // rules most nodes out cheapest. Most text nodes have no box (one
+        // inside an inline formatting context never does), so for them the
+        // box lookup goes first; every element has one, so for an element
+        // the style test (about twenty field reads) goes first and the box
+        // is looked up only for the few that pass it.
+        let wants = |node: &crate::node::Node| {
+            node.computed_style.has_layout_calc() || Self::caption_margins_need_layout(node)
+        };
         for (id, node) in &self.tree.nodes {
-            if let Some(taffy_id) = node.taffy_id
-                && (node.computed_style.has_layout_calc()
-                    || Self::caption_margins_need_layout(node))
-            {
+            let taffy_id = if node.is_text() {
+                self.tree
+                    .taffy
+                    .taffy_of_node(node.id)
+                    .filter(|_| wants(node))
+            } else if wants(node) {
+                self.tree.taffy.taffy_of_node(node.id)
+            } else {
+                None
+            };
+            if let Some(taffy_id) = taffy_id {
                 targets.push((id, taffy_id));
             }
         }
@@ -308,7 +326,10 @@ impl RinchDocument {
             let mut ts = before.clone();
             self.patch_layout_calcs(id, taffy_id, &mut ts);
             if before != ts {
-                let _ = self.tree.taffy.set_style(taffy_id, ts);
+                let _ = self
+                    .tree
+                    .taffy
+                    .override_style(taffy_id, OverrideSource::Calc, ts);
                 changed = true;
                 // Inside an atomic inline (the node itself excluded: its own
                 // style is read by the compute of the IFC around it)? Only

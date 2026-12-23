@@ -32,7 +32,12 @@ pub fn styles() -> String {
     border-radius: var(--rinch-radius-md);
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
     padding: var(--rinch-spacing-xs);
-    width: var(--rinch-dropdown-menu-width, auto);
+    /* `floating/` sets --rinch-floating-auto-width to `max-content` on a
+       placed dropdown whose width is its content's (#3690): it then keeps
+       its measured width as its `max-width` and narrows with its content.
+       Reset here so a dropdown nested inside does not inherit it. */
+    width: var(--rinch-dropdown-menu-width, var(--rinch-floating-auto-width, auto));
+    --rinch-floating-auto-width: initial;
     min-width: 160px;
     /* #474: `DropdownMenu { z_index }` publishes --rinch-dropdown-menu-z-index
        on the root; the backdrop below derives its level from the same number,
@@ -166,7 +171,7 @@ pub fn styles() -> String {
    context, which is the shape of every `Modal` (201), `Drawer` (201) and
    `Notification` (300) a popup might be opened inside.
 
-   Pinned in `rinch/src/app/mod.rs`'s `popup_backdrop_hit_tests`, which mounts
+   Pinned in `rinch/src/app/tests/popup_backdrop_hit_tests.rs`, which mounts
    this stylesheet: a tap on an item runs the item, a tap outside the clipping
    shell dismisses, and a tap on the app's own fixed chrome dismisses. The last
    two fail against the `absolute` spelling — they are the measurement of what
@@ -334,3 +339,6 @@ pub fn styles() -> String {
 .rinch-dropdown-menu--shadow-xl .rinch-dropdown-menu__sub-dropdown { box-shadow: var(--rinch-shadow-xl); }
 "#.to_string()
 }
+
+/// Classes that make this sheet needed (`super::CATALOG`, #3315).
+pub const TRIGGERS: &[&str] = &["rinch-dropdown-menu"];

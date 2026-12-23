@@ -29,7 +29,7 @@
 //!
 //! The end-to-end half — that a custom property surviving this merge really
 //! does still move the computed `z-index` through Stylo — is
-//! `rinch`'s `app::overlay_z_index_tests::a_caller_style_prop_does_not_cost_the_
+//! `rinch`'s `app::tests::overlay_z_index_tests::a_caller_style_prop_does_not_cost_the_
 //! overlay_its_level`.
 
 use std::cell::RefCell;
@@ -419,7 +419,7 @@ fn a_reactive_style_prop_wins_a_collision_from_its_first_re_fire() {
 
 /// `style:` given a **non-closure, non-literal** expression is its own codegen
 /// arm, and nothing else here reaches it. There is a real caller:
-/// `examples/tree-demo/src/main.rs` passes `style: {icon_style.as_str()}`.
+/// `examples/tree-demo/src/dnd.rs` passes `style: {icon_style.as_str()}`.
 ///
 /// Note what it takes to make this discriminate. The bare expression is wrapped
 /// in an effect that *is* reactive — it tracks whatever it reads — so the
@@ -613,7 +613,7 @@ fn a_duplicate_in_a_style_prop_collapses_the_same_way_for_the_other_author() {
 /// This is the measurement issue #647 reported, run through the real macro, the
 /// real component, the real stylesheet and the real cascade — it computed 200,
 /// the pre-#474 default. `rinch`'s
-/// `app::overlay_z_index_tests::a_caller_style_prop_does_not_cost_the_overlay_its_level`
+/// `app::tests::overlay_z_index_tests::a_caller_style_prop_does_not_cost_the_overlay_its_level`
 /// is the same claim one layer down: it applies the merge by hand because
 /// `rsx!` cannot expand inside the `rinch` crate, so it pins the merge and
 /// **not** the codegen — with both codegen files reverted it stays green. This

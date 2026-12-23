@@ -18,6 +18,25 @@
 //! `--nodes ROWS` measures memory per DOM node instead, headless: it builds
 //! a list document of `ROWS` rows and prints one JSON line (`nodes.rs`).
 //!
+//! `--high-water ROWS` measures what a document keeps of nodes it freed,
+//! headless (`high_water.rs`, issue #3231).
+//!
+//! `--overflow none|auto|hidden|clip [--rows N] [--transform CSS]` measures
+//! what making a window-sized grid an overflow container costs the heap,
+//! headless (`overflow.rs`, issues #3660 and #3737).
+//!
+//! `--text-residency text|markup|zoo [--scrolls N]` measures the shaped
+//! text a document holds, by why it is unseen, headless (`residency.rs`).
+//!
+//! `--theme-sheets small|zoo --install whole|on-demand` measures the heap a
+//! theme's stylesheets take, installed whole or as elements use them,
+//! headless (`theme_sheets.rs`, issue #3315).
+//!
+//! `--scene monitor` is a system monitor's window, sampled at fixed points
+//! of its scene with VRAM, GTT, wgpu's allocations, resident memory by
+//! mapping and glibc's arenas (`monitor.rs`, `monitor_probe.rs`); it steps
+//! once a second, `--period 20` fills its history in seconds.
+//!
 //! With `--features dhat-heap` the heap is dhat's, which also writes
 //! `dhat-heap.json`: every allocation site with its bytes at the heap's peak
 //! and at the end (`examples/mem-probe/dhat-top.py` lists them).
@@ -28,15 +47,31 @@
 #[cfg(all(target_os = "linux", not(feature = "dhat-heap")))]
 mod alloc;
 #[cfg(target_os = "linux")]
+mod gpu_mem;
+#[cfg(target_os = "linux")]
 mod heap;
+#[cfg(target_os = "linux")]
+mod high_water;
+#[cfg(target_os = "linux")]
+mod maps;
+#[cfg(target_os = "linux")]
+mod monitor;
+#[cfg(target_os = "linux")]
+mod monitor_probe;
 #[cfg(target_os = "linux")]
 mod nodes;
 #[cfg(target_os = "linux")]
+mod overflow;
+#[cfg(target_os = "linux")]
 mod probe;
+#[cfg(target_os = "linux")]
+mod residency;
 #[cfg(target_os = "linux")]
 mod sample;
 #[cfg(target_os = "linux")]
 mod scenes;
+#[cfg(target_os = "linux")]
+mod theme_sheets;
 
 #[cfg(target_os = "linux")]
 fn main() {

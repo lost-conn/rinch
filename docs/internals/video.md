@@ -19,7 +19,12 @@ a frame is composited is in `game-engine.md`.
   (`search::file_of`, from the address of one of its functions), so a library
   found by its soname can be named by path afterwards.
 - `release.rs`: mpv 0.33 and 0.34 have one client API version, and only
-  `mpv-version` tells them apart, which needs an initialized core.
+  `mpv-version` tells them apart, which needs an initialized core. A library
+  whose core cannot be made or initialized, or does not answer, is
+  `LibmpvError::CannotStart` with the step and mpv's reason, not an unknown
+  release (#3123). Once that core has been made, a refused library is leaked
+  as an accepted one is: mpv's code has run, and what it or a dependency left
+  behind could call into it after an unload.
 - `locale.rs`: `mpv_create` answers null unless `LC_NUMERIC` is "C" or
   "C.UTF-8" (it compares the name, so "C.utf8" is refused, which is what
   `tests/locale.rs` uses). The locale is asked for afterwards, never set.
@@ -63,7 +68,18 @@ While a seek is in progress (`VideoPlayer::seeking`):
   `eof-reached` is reported, and must still be polled to report it).
 
 A seek after the end clears `finished` and leaves the state `Paused`, as mpv
-is; if mpv is still at the end when the seek is over, it is `Ended` again.
+is; if mpv is still at the end when the seek is over, it is `Ended` again. A
+paused seek past the end rests `Paused` on the last picture: mpv does not say
+`eof-reached` until it plays. A refused seek sets `position` from `time-pos`,
+which mpv does not have during a load: the position the seek set then stands
+until the next report.
+
+If the event thread ends (SHUTDOWN, or a poisoned lock), the channel is
+disconnected and `poll_updates` forgets the seek in progress: nothing would
+end it, and the player would ask to be polled for good.
+
+`untrusted_polling` does not ask mpv while the state is `Playing` or
+`Loading`: it would lock the core every frame of a load (#3136).
 
 ## Untrusted players
 
@@ -85,7 +101,8 @@ Three layers, each of which is tested to hold alone where it can be:
    `render_sw_frame`) and `mpv_player/refusal.rs` (`settle`), for what is
    decoded all the same.
 
-None of them bounds memory: each limit is of one picture (#3121).
+None of them bounds memory: each limit is of one picture. An isolated player
+(below) does.
 
 **A paused player is polled until its file is settled**: until the first of it
 is decoded (PLAYBACK_RESTART), it ended or it was refused.
@@ -121,17 +138,96 @@ Traps found while making it:
 - **`pause`'s first report can come after the error** of a file that failed at
   once, and overwrote it. An untrusted player keeps a failure
   (`MpvPlayer::reject`) until the next source.
+- **Every event is matched to a playlist entry**, read as `playlist/0/id`
+  after `loadfile`. A source whose entry mpv does not give is refused
+  (`take_entry`): no event could be taken as its, so it would neither play
+  nor be refused, polled for good (#3123).
 - **Events are late.** After a new source is set, reports about the last one are
   still queued: a failure and FILE_LOADED are matched by playlist entry id, and a file
   is refused for its size only after its FILE_LOADED, by the size mpv gives
   then. (`path` does not tell: it was seen naming the new file while `dwidth`
   was still the old one's.)
 
+## Isolated players (#3121)
+
+`src/native/isolated/`, Linux only; the design and what was rejected is
+`docs/design/video-isolated-decoder.md`. The app's side is `parent.rs`
+(`IsolatedPlayer`, a `VideoPlayerBackend`), with `parent/read.rs` (reading and
+checking the child's reports) and `parent/exit.rs` (ending, reaping and saying
+why); the decoder's `child.rs`, which runs
+an ordinary untrusted `MpvPlayer` (`mpv_player::create_from_file`) and reports
+on it. `process.rs` starts it: the app's binary by `/proc/self/exe`, with the
+socket's number in `RINCH_VIDEO_DECODER`, `RLIMIT_DATA` hard and soft,
+`RLIMIT_CORE` 0 and `PR_SET_PDEATHSIG`. `wire.rs` is the protocol over a
+`SOCK_SEQPACKET` pair; the file's descriptor and the frame buffer (a sealed
+memfd of two slots, `frames.rs`) cross by `SCM_RIGHTS`.
+
+- **The app's signals are written by the app's process.** A `State` report is
+  a whole snapshot, taken only if it answers the last control sent (`ack`):
+  one from before would undo what `play()` just set. `has_frame` is never the
+  child's.
+- **The child exits after its player reports `Error`**, so a failed file
+  leaves no process behind. The parent tells a child that closed after an
+  `Error` from one that died (the reason then names the signal or status, and
+  the memory limit).
+- **A player not polled must still learn that its child died.** A paused or
+  ended player answers `Polling::Done` and leaves `ACTIVE_PLAYERS`, so nothing
+  reads its socket. `watch.rs` waits on each child's pidfd on a thread, and
+  has the player polled, on the host thread that made it (`HostThread`), when
+  it exits. The child sets close-on-exec on its socket, so nothing it starts
+  keeps the socket open past its end. The tests poll only
+  through `poll_active_players` and that wake, as the app does; polling the
+  player directly hid this. Each test thread is a host
+  (`rinch_core::mark_host_thread`, as `TestApp` makes one) and drains the
+  main-thread queue, so the wake travels the production path (#3620).
+- **Only `create` waits for the child** (#3620): for its `Ready`, so that what
+  the child refuses is creation's error, as with an in-process player. A
+  child started by `set_source` owes `Ready` (`Decoder::ready`), which a poll
+  reads; until then the player asks to be polled, and the timeout runs from
+  its start. A child that closed its socket goes to `IsolatedPlayer::exiting`
+  (`process::Ending`): a thread waits on its pidfd for the 200 ms grace and
+  kills it then (`Process::end`), its exit wakes the player as any exit does,
+  and each poll asks `try_wait` once. The reason the player shows waits for its
+  exit status. The kill is not left to polls alone: a paused player, or one
+  polled once by hand, is not polled again. Before Linux 5.3 (no pidfd) there
+  is neither thread, and the grace and the exit are found by polls only.
+- **A child heartbeats** every 500 ms while its player needs polling, and is
+  silent while it does not (the app would not read them: they filled the
+  socket). The parent kills one it has not heard from for the timeout while it
+  polls; an idle child's clock starts at the next command. `SIGSTOP` is how
+  the test hangs one.
+- **`pause` across sources is mpv's**: a new process is started paused if the
+  last was paused or ended (keep-open pauses at the end), and not after an
+  error (`IsolatedPlayer::paused`).
+- **A Rust program goes on after the first `SIGSEGV` sent by `kill`**: std's
+  handler resets it and returns, which ends the process only when a fault
+  raised it. The crash test sends `SIGABRT`.
+- **RLIMIT_DATA failures are soft.** FFmpeg's allocations fail and it gives up
+  on the file: the capped file in the test ends in mpv's "no audio or video data
+  played", not a killed process. Both are handled; the test pins only that the
+  child's `VmData` stayed under the cap and the player is in `Error`.
+- **The library is passed by its real path** (`Libmpv::file`, from `dladdr`),
+  so the child loads the very file the app checked.
+
+Its tests (`isolated/tests.rs`) run this test binary again as the decoder: the
+`decoder_process` "test" is the call `main` would make, and `lying_decoder`
+offers a frame over the limits. `tests/lifecycle_tests.rs` has fakes that never
+answer, refuse `Init`, or close their socket and stop themselves (`SIGSTOP`, so
+the test can see that they have closed it). `mp4_index_bomb` is a 600-byte MP4 whose index
+FFmpeg builds at about 300 MB; the test measures a decoder with room for it and
+caps the next one halfway.
+
 ## Tests
 
 `src/native/tests/` plays files built byte by byte (`media.rs`). Each hostile
 file is also played by a trusted player, which must fall for it: without that, a
 file that does nothing would pass. `ao=null` is set on every core.
+
+`mpv_player/tests.rs` has what needs the player's private state: the event
+thread's end, the core's lock while polling, the playlist entry.
+`decoders.rs`'s VC-1 control shows nothing on an FFmpeg with one VC-1
+decoder, so an AAC file whose setup FFmpeg's `aac` refuses is the control
+that holds everywhere: every FFmpeg has `aac_fixed` too.
 
 `pinned.rs` writes every option and value out a second time: a test that walks
 `OPTIONS` cannot see that a row is gone. `each_alone.rs` sets one option on a

@@ -7,161 +7,124 @@
 //! `ActionInvoked` and `NotificationClosed` signals name that id, and are
 //! translated back to rinch's.
 //!
-//! **Why a current-thread tokio runtime** (the reasoning #1521's portal
-//! backend gives): `zbus` runs its internal tasks on its own executor in
-//! `async-io` mode and on `tokio::spawn` in tokio mode, and another crate in
-//! the app (the `system-tray` feature's `ksni`) can switch it to tokio mode.
-//! Running everything inside a tokio runtime is right in both.
+//! Action buttons (#3307) go out under keys of rinch's own,
+//! `rinch-action-<index>` ([`action_key`]), so an app's action id can never be
+//! the reserved `default`; `ActionInvoked` with one of them is
+//! [`Event::Action`]. A server without the `actions` capability ignores the
+//! list (the specification allows it), so the notification shows without
+//! buttons; `GetCapabilities` ([`crate::notification::query_capabilities`])
+//! tells the app.
+//!
+//! The worker thread and its runtime are [`super::linux`]'s; this module is
+//! the loop that talks to the server once that has chosen it.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use futures_lite::StreamExt;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use ordered_stream::OrderedStreamExt;
+use tokio::sync::mpsc::UnboundedReceiver;
+use zbus::message::Sequence;
 use zbus::zvariant::Value;
 use zbus::{Connection, Proxy};
 
-use crate::notification::{Backend, DismissReason, Event, NotificationError, Request, Sink};
+use super::click_tokens::with_token;
+use super::freedesktop_ids::Ids;
+use super::linux::Cmd;
+use crate::notification::{Capabilities, DismissReason, Event, NotificationError, Request, Sink};
 
 const DEST: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const IFACE: &str = "org.freedesktop.Notifications";
 /// The action key the specification reserves for a click on the body.
 const DEFAULT_ACTION: &str = "default";
+/// The prefix of the keys rinch gives action buttons.
+const ACTION_PREFIX: &str = "rinch-action-";
 
-enum Cmd {
-    Show(Request),
-    Close(u64),
+/// The key of the action button at `index`.
+pub(crate) fn action_key(index: usize) -> String {
+    format!("{ACTION_PREFIX}{index}")
 }
 
-pub(crate) struct FreedesktopBackend {
-    tx: UnboundedSender<Cmd>,
+/// What an `ActionInvoked` key means for one of rinch's notifications:
+/// `None` for a key rinch never sent.
+pub(crate) fn action_event(key: &str) -> Option<Event> {
+    if key == DEFAULT_ACTION {
+        return Some(Event::Clicked);
+    }
+    let index = key.strip_prefix(ACTION_PREFIX)?;
+    // Only the form `action_key` writes: no sign, no leading zero.
+    if index.is_empty() || (index.len() > 1 && index.starts_with('0')) {
+        return None;
+    }
+    if !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    index.parse().ok().map(Event::Action)
 }
 
-impl FreedesktopBackend {
-    /// Start the worker. `address` is a D-Bus address to use instead of the
-    /// session bus (tests run a private one).
-    pub(crate) fn start(address: Option<String>, sink: Sink) -> Result<Self, NotificationError> {
-        let (tx, rx) = unbounded_channel::<Cmd>();
-        std::thread::Builder::new()
-            .name("rinch-notifications".into())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        tracing::warn!("notifications: no runtime: {e}");
-                        return;
-                    }
-                };
-                rt.block_on(run(address, rx, sink));
-            })
-            .map_err(|e| NotificationError::Platform(e.to_string()))?;
-        Ok(FreedesktopBackend { tx })
+/// The action list `Notify` is sent: the default action when anyone listens
+/// for a click, then each button under its [`action_key`].
+pub(crate) fn notify_actions(req: &Request) -> Vec<String> {
+    let mut actions = Vec::with_capacity(2 + 2 * req.actions.len());
+    if req.wants_click {
+        // The label is what a server that draws buttons shows; the default
+        // action is usually a click on the body and its label is not drawn.
+        actions.push(DEFAULT_ACTION.to_string());
+        actions.push("Open".to_string());
     }
-}
-
-impl Backend for FreedesktopBackend {
-    fn show(&self, req: Request) -> Result<(), NotificationError> {
-        self.tx
-            .send(Cmd::Show(req))
-            .map_err(|_| NotificationError::Platform("the notification thread has stopped".into()))
+    for (i, label) in req.actions.iter().enumerate() {
+        actions.push(action_key(i));
+        actions.push(label.clone());
     }
-
-    fn close(&self, id: u64) {
-        let _ = self.tx.send(Cmd::Close(id));
-    }
-}
-
-/// Server id ↔ rinch id, shared with the signal tasks.
-///
-/// A server id means something only to the server that issued it: a
-/// notification server that restarts (plasmashell, dunst, mako) numbers from
-/// the start again, and its ids then name other notifications. So every
-/// mapping records the **unique bus name** of the server that answered its
-/// `Notify`, a signal is matched on (sender, id), and when the well-known name
-/// changes owner every mapping of another owner is ended
-/// ([`Ids::owner_changed`]): those notifications went with their server.
-#[derive(Default)]
-struct Ids {
-    by_server: HashMap<(String, u32), u64>,
-    by_local: HashMap<u64, (String, u32)>,
-    /// Signals for a server id not (yet) mapped: a server may close a
-    /// notification before its `Notify` reply has been read (one that drops
-    /// everything while "do not disturb" is on). Signals for other apps'
-    /// notifications land here too, so it is bounded.
-    early: Vec<((String, u32), Event)>,
-}
-
-const EARLY_CAP: usize = 32;
-
-impl Ids {
-    /// The rinch id a signal from `sender` about `server` is for, forgetting
-    /// the pair (a click or a close ends a notification). An unknown pair
-    /// keeps `ev` for [`Ids::insert`].
-    fn take(&mut self, sender: &str, server: u32, ev: Event) -> Option<u64> {
-        let key = (sender.to_string(), server);
-        let Some(local) = self.by_server.remove(&key) else {
-            if self.early.len() == EARLY_CAP {
-                self.early.remove(0);
-            }
-            self.early.push((key, ev));
-            return None;
-        };
-        self.by_local.remove(&local);
-        Some(local)
-    }
-
-    /// Map `(sender, server)` to `local`, or answer the event that arrived
-    /// first. A pair still mapped to an older notification means that one is
-    /// gone (its id was reused); it is answered in `stale`.
-    fn insert(
-        &mut self,
-        sender: &str,
-        server: u32,
-        local: u64,
-        stale: &mut Vec<u64>,
-    ) -> Option<Event> {
-        let key = (sender.to_string(), server);
-        if let Some(i) = self.early.iter().position(|(k, _)| *k == key) {
-            return Some(self.early.remove(i).1);
-        }
-        if let Some(old) = self.by_server.insert(key.clone(), local) {
-            self.by_local.remove(&old);
-            stale.push(old);
-        }
-        self.by_local.insert(local, key);
-        None
-    }
-
-    /// The well-known name now belongs to `owner` (`None`: nobody). Every
-    /// notification mapped under another owner ended with its server:
-    /// forget it and answer it.
-    fn owner_changed(&mut self, owner: Option<&str>) -> Vec<u64> {
-        let gone: Vec<u64> = self
-            .by_local
-            .iter()
-            .filter(|(_, (o, _))| Some(o.as_str()) != owner)
-            .map(|(l, _)| *l)
-            .collect();
-        for l in &gone {
-            if let Some(key) = self.by_local.remove(l) {
-                self.by_server.remove(&key);
-            }
-        }
-        self.early.retain(|((o, _), _)| Some(o.as_str()) == owner);
-        gone
-    }
+    actions
 }
 
 struct Live {
     proxy: Proxy<'static>,
+    /// The task reading this connection's signals and owner changes. It
+    /// ends when the connection does, after handling everything the
+    /// connection had read, and then ends the connection's notifications
+    /// ([`Ids::lost`], #3645). `None` once [`Live::retire`] has waited for it.
+    bus: Option<tokio::task::JoinHandle<()>>,
 }
 
-async fn connect(address: Option<&str>) -> zbus::Result<Connection> {
+impl Live {
+    /// Whether the bus task has ended: the connection is gone, and what it
+    /// mapped has been ended.
+    fn is_dead(&self) -> bool {
+        self.bus.as_ref().is_none_or(|bus| bus.is_finished())
+    }
+
+    /// Give up on this connection, which failed (#3645). Its socket is shut,
+    /// so the bus task's stream ends once it has read what the socket still
+    /// held, and the task is waited for: a click or a close the bus had
+    /// delivered is still reported as such, and every other notification of
+    /// the connection is ended by the time this returns. Aborting the task
+    /// instead lost what it had not handled yet, and left the rest to the
+    /// next `show`.
+    async fn retire(mut self) {
+        // Shutting a socket the peer already closed fails; the stream ends
+        // either way. What the kernel still buffers is read before the end.
+        let _ = self.proxy.connection().clone().close().await;
+        if let Some(bus) = self.bus.take() {
+            let _ = bus.await;
+        }
+    }
+}
+
+impl Drop for Live {
+    /// A connection dropped without [`Live::retire`] (the backend is gone)
+    /// takes its bus task with it: nobody is left to report to.
+    fn drop(&mut self) {
+        if let Some(bus) = &self.bus {
+            bus.abort();
+        }
+    }
+}
+
+/// A connection to `address`, else the session bus.
+pub(super) async fn connect(address: Option<&str>) -> zbus::Result<Connection> {
     match address {
         Some(a) => zbus::connection::Builder::address(a)?.build().await,
         None => Connection::session().await,
@@ -181,90 +144,138 @@ async fn open(
     let proxy = Proxy::new(&conn, DEST, PATH, IFACE)
         .await
         .map_err(|e| NotificationError::Platform(e.to_string()))?;
-    let mut actions = proxy
-        .receive_signal("ActionInvoked")
+    // One stream for all of the interface's signals, so they are read in the
+    // order the server sent them: an `ActivationToken` comes just before the
+    // `ActionInvoked` it is for (#3115), and two streams on two tasks could
+    // hand the click over first.
+    let signals = proxy
+        .receive_all_signals()
         .await
         .map_err(|e| NotificationError::Platform(e.to_string()))?;
-    let mut closed = proxy
-        .receive_signal("NotificationClosed")
+    // The service's owner changes, joined with the signals in the bus's
+    // order and read on the same task (#3635): a server's last signals are
+    // handled before its departure, and a restarted server's first ones
+    // after it.
+    let owners = zbus::fdo::DBusProxy::new(&conn)
+        .await
+        .map_err(|e| NotificationError::Platform(e.to_string()))?
+        .receive_name_owner_changed_with_args(&[(0, DEST)])
         .await
         .map_err(|e| NotificationError::Platform(e.to_string()))?;
-    {
-        let ids = ids.clone();
-        let sink = sink.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = actions.next().await {
-                let Ok((server, key)) = msg.body().deserialize::<(u32, String)>() else {
-                    continue;
-                };
-                let Some(sender) = sender_of(&msg) else {
-                    continue;
-                };
-                if key != DEFAULT_ACTION {
-                    continue;
+    let mut bus = ordered_stream::join(
+        OrderedStreamExt::map(signals, Bus::Signal),
+        OrderedStreamExt::map(owners, Bus::Owner),
+    );
+    let ids = ids.clone();
+    let sink = sink.clone();
+    let bus = tokio::spawn(async move {
+        while let Some(item) = OrderedStreamExt::next(&mut bus).await {
+            match item {
+                Bus::Signal(msg) => {
+                    if let Some((local, ev)) = read_signal(&msg, &ids) {
+                        sink(local, ev);
+                    }
                 }
-                let local = ids.lock().unwrap_or_else(|p| p.into_inner()).take(
-                    &sender,
-                    server,
-                    Event::Clicked,
-                );
-                if let Some(local) = local {
-                    sink(local, Event::Clicked);
+                Bus::Owner(change) => {
+                    for local in owner_left(&change, &ids) {
+                        sink(local, Event::Dismissed(DismissReason::Unknown));
+                    }
                 }
             }
-        });
-    }
-    {
-        let ids = ids.clone();
-        let sink = sink.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = closed.next().await {
-                let Ok((server, reason)) = msg.body().deserialize::<(u32, u32)>() else {
-                    continue;
-                };
-                let Some(sender) = sender_of(&msg) else {
-                    continue;
-                };
-                let ev = Event::Dismissed(dismiss_reason(reason));
-                let local =
-                    ids.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .take(&sender, server, ev.clone());
-                if let Some(local) = local {
-                    sink(local, ev);
-                }
-            }
-        });
-    }
-    let mut owners = proxy
-        .receive_owner_changed()
-        .await
-        .map_err(|e| NotificationError::Platform(e.to_string()))?;
-    {
-        let ids = ids.clone();
-        let sink = sink.clone();
-        tokio::spawn(async move {
-            while let Some(owner) = owners.next().await {
-                let gone = ids
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .owner_changed(owner.as_ref().map(|o| o.as_str()));
-                for local in gone {
-                    sink(local, Event::Dismissed(DismissReason::Unknown));
-                }
-            }
-        });
-    }
-    Ok(Live { proxy })
+        }
+        // The connection is gone (the bus died, or it was shut), and
+        // everything it read has been handled above: what it still maps
+        // can no longer be reached (#3645).
+        let gone = ids.lock().unwrap_or_else(|p| p.into_inner()).lost();
+        for local in gone {
+            sink(local, Event::Dismissed(DismissReason::Unknown));
+        }
+    });
+    Ok(Live {
+        proxy,
+        bus: Some(bus),
+    })
 }
 
-/// The unique name that owns the notification service now.
-async fn current_owner(live: &Live) -> Option<String> {
-    let dbus = zbus::fdo::DBusProxy::new(live.proxy.connection())
-        .await
-        .ok()?;
-    let name = zbus::names::BusName::try_from(DEST).ok()?;
-    dbus.get_name_owner(name).await.ok().map(|o| o.to_string())
+/// What the bus task reads: one of the service's signals, or a change of its
+/// owner.
+enum Bus {
+    Signal(zbus::Message),
+    Owner(zbus::fdo::NameOwnerChanged),
+}
+
+/// The notifications that ended because `change` took the service's name
+/// from its owner (none when nobody owned it).
+fn owner_left(change: &zbus::fdo::NameOwnerChanged, ids: &Mutex<Ids>) -> Vec<u64> {
+    let Ok(args) = change.args() else {
+        return Vec::new();
+    };
+    let Some(old) = args.old_owner().as_ref() else {
+        return Vec::new();
+    };
+    ids.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .owner_left(old.as_str(), change.message().recv_position())
+}
+
+/// What the server's signal `msg` means for one of rinch's notifications:
+/// its rinch id and the [`Event`]. An `ActivationToken` is kept in `ids`'s
+/// tokens for the `ActionInvoked` that follows it, which carries it
+/// ([`Event::Activated`]); a close drops it.
+fn read_signal(msg: &zbus::Message, ids: &Mutex<Ids>) -> Option<(u64, Event)> {
+    let sender = sender_of(msg)?;
+    let header = msg.header();
+    let mut ids = ids.lock().unwrap_or_else(|p| p.into_inner());
+    let tokens = &mut ids.tokens;
+    let ev = match header.member()?.as_str() {
+        "ActivationToken" => {
+            let (server, token) = msg.body().deserialize::<(u32, String)>().ok()?;
+            if !token.is_empty() {
+                tokens.insert(&sender, server, token);
+            }
+            return None;
+        }
+        "ActionInvoked" => {
+            let (server, key) = msg.body().deserialize::<(u32, String)>().ok()?;
+            let token = tokens.take(&sender, server);
+            (server, with_token(action_event(&key)?, token))
+        }
+        "NotificationClosed" => {
+            let (server, reason) = msg.body().deserialize::<(u32, u32)>().ok()?;
+            tokens.forget(&sender, server);
+            (server, Event::Dismissed(dismiss_reason(reason)))
+        }
+        _ => return None,
+    };
+    let (server, ev) = ev;
+    let local = ids.take(&sender, server, ev.clone())?;
+    Some((local, ev))
+}
+
+/// The unique name that owns the notification service now (`None`: nobody
+/// does, or the bus refused to say), or an error that means the connection
+/// is gone. A proxy that cannot be made counts as gone: that fails only on a
+/// broken connection.
+async fn current_owner(live: &Live) -> zbus::Result<Option<String>> {
+    let dbus = zbus::fdo::DBusProxy::new(live.proxy.connection()).await?;
+    let name = zbus::names::BusName::try_from(DEST)?;
+    match dbus.get_name_owner(name).await {
+        Ok(owner) => Ok(Some(owner.to_string())),
+        Err(zbus::fdo::Error::ZBus(e)) if is_gone(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Whether `e` says the connection is gone.
+fn is_gone(e: &zbus::Error) -> bool {
+    matches!(e, zbus::Error::InputOutput(_))
+}
+
+/// Retire the connection in `live`, if there is one (see [`Live::retire`]).
+async fn retire(live: &mut Option<Live>) {
+    if let Some(l) = live.take() {
+        l.retire().await;
+    }
 }
 
 fn sender_of(msg: &zbus::Message) -> Option<String> {
@@ -295,14 +306,27 @@ fn file_uri(path: &Path) -> String {
 }
 
 fn method_error(e: zbus::Error) -> NotificationError {
+    call_error(
+        e,
+        NO_OWNER,
+        &format!("no notification server ({DEST}) on the session bus"),
+    )
+}
+
+/// The errors a call gets when nothing owns the name it was sent to.
+pub(super) const NO_OWNER: &[&str] = &[
+    "org.freedesktop.DBus.Error.ServiceUnknown",
+    "org.freedesktop.DBus.Error.NameHasNoOwner",
+];
+
+/// What a failed call to a notification service means: `missing` (a
+/// [`NotificationError::NoService`] message) for an error named in `absent`
+/// (nothing on the bus answers for that service), `NoService` for a bus that
+/// went away, else [`NotificationError::Platform`].
+pub(super) fn call_error(e: zbus::Error, absent: &[&str], missing: &str) -> NotificationError {
     match &e {
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
-                || name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
-        {
-            NotificationError::NoService(format!(
-                "no notification server ({DEST}) on the session bus"
-            ))
+        zbus::Error::MethodError(name, _, _) if absent.contains(&name.as_str()) => {
+            NotificationError::NoService(missing.to_string())
         }
         zbus::Error::InputOutput(_) => {
             NotificationError::NoService(format!("the D-Bus session bus went away: {e}"))
@@ -311,15 +335,10 @@ fn method_error(e: zbus::Error) -> NotificationError {
     }
 }
 
-/// `Notify`: the server's id, and the unique name of the server that issued it.
-async fn notify(live: &Live, req: &Request) -> zbus::Result<(String, u32)> {
-    let actions: Vec<&str> = if req.wants_click {
-        // The label is what a server that draws buttons shows; the default
-        // action is usually a click on the body and its label is not drawn.
-        vec![DEFAULT_ACTION, "Open"]
-    } else {
-        Vec::new()
-    };
+/// `Notify`: the server's id, the unique name of the server that issued it,
+/// and the reply's position on the bus (for [`Ids::insert`]).
+async fn notify(live: &Live, req: &Request) -> zbus::Result<(String, u32, Sequence)> {
+    let actions = notify_actions(req);
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", Value::from(req.app_id.as_str()));
     let image = req.icon.as_deref().map(file_uri);
@@ -336,7 +355,7 @@ async fn notify(live: &Live, req: &Request) -> zbus::Result<(String, u32)> {
                 "",
                 req.title.as_str(),
                 req.body.as_str(),
-                actions,
+                &actions,
                 hints,
                 -1i32,
             ),
@@ -344,32 +363,90 @@ async fn notify(live: &Live, req: &Request) -> zbus::Result<(String, u32)> {
         .await?;
     let id: u32 = reply.body().deserialize()?;
     let sender = sender_of(&reply).unwrap_or_default();
-    Ok((sender, id))
+    Ok((sender, id, reply.recv_position()))
 }
 
-async fn run(address: Option<String>, mut rx: UnboundedReceiver<Cmd>, sink: Sink) {
+/// The connection, made now if there is none.
+async fn ensure_live<'a>(
+    live: &'a mut Option<Live>,
+    address: Option<&str>,
+    ids: &Arc<Mutex<Ids>>,
+    sink: &Sink,
+) -> Result<&'a Live, NotificationError> {
+    if live.as_ref().is_some_and(Live::is_dead) {
+        // The bus task saw the connection end and ended its notifications;
+        // wait for it, then make a new one rather than fail this command.
+        retire(live).await;
+    }
+    if live.is_none() {
+        // A new connection, perhaps to a new bus: what the last one mapped
+        // can no longer be reached, and its bus positions and unique names
+        // mean nothing on this one (a restarted daemon numbers both from the
+        // start again).
+        let gone = ids.lock().unwrap_or_else(|p| p.into_inner()).reset();
+        for local in gone {
+            sink(local, Event::Dismissed(DismissReason::Unknown));
+        }
+        *live = Some(open(address, ids, sink).await?);
+    }
+    Ok(live.as_ref().expect("set above"))
+}
+
+/// `GetCapabilities`, read for what rinch uses.
+async fn get_capabilities(live: &Live) -> zbus::Result<Capabilities> {
+    let reply = live.proxy.call_method("GetCapabilities", &()).await?;
+    let caps: Vec<String> = reply.body().deserialize()?;
+    Ok(capabilities_from(&caps))
+}
+
+/// What a server's capability list means to rinch.
+pub(crate) fn capabilities_from(caps: &[String]) -> Capabilities {
+    if caps.iter().any(|c| c == "actions") {
+        Capabilities::with_actions(None)
+    } else {
+        Capabilities::NO_ACTIONS
+    }
+}
+
+/// Serve the worker's commands with the server, until the backend is gone.
+pub(super) async fn run(address: Option<String>, mut rx: UnboundedReceiver<Cmd>, sink: Sink) {
     let ids = Arc::new(Mutex::new(Ids::default()));
     let mut live: Option<Live> = None;
     while let Some(cmd) = rx.recv().await {
         match cmd {
-            Cmd::Show(req) => {
-                if live.is_none() {
-                    match open(address.as_deref(), &ids, &sink).await {
-                        Ok(l) => live = Some(l),
-                        Err(e) => {
-                            sink(req.id, Event::Failed(e));
-                            continue;
+            Cmd::Capabilities(reply) => {
+                let l = match ensure_live(&mut live, address.as_deref(), &ids, &sink).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        reply.send(Err(e));
+                        continue;
+                    }
+                };
+                match get_capabilities(l).await {
+                    Ok(caps) => reply.send(Ok(caps)),
+                    Err(e) => {
+                        if is_gone(&e) {
+                            retire(&mut live).await;
                         }
+                        reply.send(Err(method_error(e)));
                     }
                 }
-                let Some(l) = &live else { continue };
+            }
+            Cmd::Show(req) => {
+                let l = match ensure_live(&mut live, address.as_deref(), &ids, &sink).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        sink(req.id, Event::Failed(e));
+                        continue;
+                    }
+                };
                 match notify(l, &req).await {
-                    Ok((sender, server)) => {
+                    Ok((sender, server, at)) => {
                         let mut stale = Vec::new();
                         let early = ids
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .insert(&sender, server, req.id, &mut stale);
+                            .insert(&sender, server, req.id, at, &mut stale);
                         for old in stale {
                             sink(old, Event::Dismissed(DismissReason::Unknown));
                         }
@@ -379,8 +456,8 @@ async fn run(address: Option<String>, mut rx: UnboundedReceiver<Cmd>, sink: Sink
                     }
                     Err(e) => {
                         // A dead connection is made again on the next show.
-                        if matches!(e, zbus::Error::InputOutput(_)) {
-                            live = None;
+                        if is_gone(&e) {
+                            retire(&mut live).await;
                         }
                         sink(req.id, Event::Failed(method_error(e)));
                     }
@@ -397,63 +474,39 @@ async fn run(address: Option<String>, mut rx: UnboundedReceiver<Cmd>, sink: Sink
                     continue;
                 };
                 // Only to the server that issued the id: after a restart the
-                // same number names someone else's notification.
-                let now = current_owner(l).await;
+                // same number names someone else's notification. A server
+                // that no longer owns the name took the notification with
+                // it; only this one is ended here, the rest of that server's
+                // are the bus task's, in the bus's order (#3635).
+                let now = match current_owner(l).await {
+                    Ok(now) => now,
+                    // The bus task ends this one with the rest, after
+                    // anything about it the bus had delivered.
+                    Err(_) => {
+                        retire(&mut live).await;
+                        continue;
+                    }
+                };
                 if now.as_deref() != Some(owner.as_str()) {
-                    let gone = ids
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .owner_changed(now.as_deref());
-                    for g in gone {
-                        sink(g, Event::Dismissed(DismissReason::Unknown));
+                    let ended = ids.lock().unwrap_or_else(|p| p.into_inner()).end(local);
+                    if ended {
+                        sink(local, Event::Dismissed(DismissReason::Unknown));
                     }
                     continue;
                 }
                 // The server answers with NotificationClosed(reason 3).
-                let _ = l
+                let sent = l
                     .proxy
                     .call::<_, _, ()>("CloseNotification", &(server,))
                     .await;
+                if sent.as_ref().is_err_and(is_gone) {
+                    retire(&mut live).await;
+                }
             }
         }
     }
 }
 
 #[cfg(test)]
-mod ids_tests {
-    use super::*;
-
-    #[test]
-    fn a_reused_id_from_the_same_server_ends_the_old_mapping() {
-        let mut ids = Ids::default();
-        let mut stale = Vec::new();
-        assert_eq!(ids.insert(":1.5", 41, 7, &mut stale), None);
-        assert_eq!(ids.insert(":1.5", 41, 8, &mut stale), None);
-        assert_eq!(stale, vec![7]);
-        assert_eq!(ids.by_local.get(&7), None, "close(7) must not reach 8's id");
-        assert_eq!(ids.take(":1.5", 41, Event::Clicked), Some(8));
-    }
-
-    #[test]
-    fn a_signal_from_another_owner_is_not_ours() {
-        let mut ids = Ids::default();
-        let mut stale = Vec::new();
-        ids.insert(":1.5", 41, 7, &mut stale);
-        assert_eq!(ids.take(":1.9", 41, Event::Clicked), None);
-        assert_eq!(ids.take(":1.5", 41, Event::Clicked), Some(7));
-    }
-
-    #[test]
-    fn an_owner_change_ends_every_other_owners_notifications() {
-        let mut ids = Ids::default();
-        let mut stale = Vec::new();
-        ids.insert(":1.5", 41, 7, &mut stale);
-        ids.insert(":1.5", 42, 8, &mut stale);
-        ids.insert(":1.9", 41, 9, &mut stale);
-        let mut gone = ids.owner_changed(Some(":1.9"));
-        gone.sort();
-        assert_eq!(gone, vec![7, 8]);
-        assert_eq!(ids.owner_changed(None), vec![9]);
-        assert!(ids.by_local.is_empty() && ids.by_server.is_empty());
-    }
-}
+#[path = "freedesktop_tests.rs"]
+mod tests;

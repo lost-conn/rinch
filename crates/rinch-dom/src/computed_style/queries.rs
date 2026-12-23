@@ -54,15 +54,59 @@ impl ComputedStyle {
 
     /// Resolve `line-height` to pixels against this style's `font-size`.
     ///
-    /// `normal` is the 1.2 factor rinch uses everywhere a line box has to be
-    /// sized without Parley metrics (a text-entry form control's content
-    /// height, `form_control.rs`).
+    /// `normal` is the primary font's normal line ([`Self::normal_line_px`],
+    /// #3731): what a `vertical-align` percentage, a list marker's leading
+    /// and an empty line box are sized by, as Chrome 159 sizes them.
     pub fn line_height_px(&self) -> f32 {
         match self.line_height {
-            LineHeightValue::Normal => self.font_size * 1.2,
+            LineHeightValue::Normal => self.normal_line_px(),
             LineHeightValue::Relative(r) => self.font_size * r,
             LineHeightValue::Absolute(px) => px,
         }
+    }
+
+    /// The used `line-height: normal` of this style's primary font at its
+    /// `font-size` ([`NormalLine::line_px`], #3731), whatever its declared
+    /// `line-height`: its rounded ascent, descent and line gap. Less the
+    /// gap it is its text's content area, the height Chrome 159 draws a
+    /// caret (`form_control::field_caret_height`: 24px in 20px Inter, 26 in
+    /// Space Grotesk, at `line-height: 40px` as at `normal`). `1.2em` where
+    /// no font's metrics were read ([`ComputedStyle::normal_line`]).
+    pub fn normal_line_px(&self) -> f32 {
+        match self.normal_line {
+            Some(line) => line.line_px(self.font_size),
+            None => self.font_size * 1.2,
+        }
+    }
+
+    /// The primary font's ascent at this style's `font-size`, in px and not
+    /// rounded ([`ComputedStyle::normal_line`]); `None` where no font's
+    /// metrics were read. A text control's caret stands this far above its
+    /// baseline, rounded to a whole px and scaled, whatever font a fallback glyph
+    /// on its line comes from (#3755, `form_control::field_caret_position`).
+    pub fn normal_ascent_px(&self) -> Option<f32> {
+        self.normal_line.map(|line| line.ascent * self.font_size)
+    }
+
+    /// [`Self::normal_ascent_px`]'s counterpart below the baseline: the
+    /// primary font's descent at this style's `font-size`, in px and not
+    /// rounded. An editor's caret reaches this far below its text's
+    /// baseline (#3780, `text_query::caret_box_for_offset_with_affinity`).
+    pub fn normal_descent_px(&self) -> Option<f32> {
+        self.normal_line.map(|line| line.descent * self.font_size)
+    }
+
+    /// The primary font's content area, `(ascent, descent)` in px, each
+    /// rounded to a whole px as a glyph run's are; `None` where no font's
+    /// metrics were read. Chrome 159 draws an inline element's background
+    /// and its text's selection over this box around the element's
+    /// baseline, beside a glyph a fallback face drew too (#3790), and an
+    /// editor's caret as tall as it (#3780).
+    pub fn content_area_px(&self) -> Option<(f32, f32)> {
+        Some((
+            self.normal_ascent_px()?.round(),
+            self.normal_descent_px()?.round(),
+        ))
     }
 
     /// Whether `filter` or `backdrop-filter` is not `none` (#542, #2719): a

@@ -227,17 +227,91 @@ On desktop rinch draws the shapes itself: `path`, `rect` (with `rx`/`ry`
 rounded corners, SVG 2's rules: one radius alone sets both, each is clamped
 to half its side, unequal radii give elliptical corners), `circle`,
 `ellipse`, `line`, `polyline` and `polygon`, at any depth inside `<g>`
-groups. A group's `fill`, `stroke`, `stroke-width`, `stroke-linecap` and
-`stroke-linejoin` are inherited by its content (a child's own value wins, and
-an inherited `currentColor` takes each shape's own `color`), and a
-`transform` attribute (`matrix`, `translate`, `scale`, `rotate` with an
-optional centre, `skewX`, `skewY`, as a list) moves a group or a shape; a
-stroke is scaled with it, as in a browser. Exported logos usually need
-exactly this. Not drawn: `<text>`, `<use>`, `<image>`, gradients and other
-`url()` paint (a `url(#id) fallback` paints the fallback), clip paths, masks,
-filters, `opacity`/`fill-opacity`/`stroke-opacity` on a shape or group,
-`fill-rule`, and dashes. Content outside the `<svg>` box is not clipped as a
-browser clips it (#1990).
+groups. A `transform` attribute (`matrix`, `translate`, `scale`, `rotate`
+with an optional centre, `skewX`, `skewY`, as a list) moves a group or a
+shape; a stroke is scaled with it, as in a browser. Exported logos usually
+need exactly this.
+
+SVG's paint properties are CSS properties, cascaded as in a browser:
+`fill`, `fill-opacity`, `fill-rule`, `stroke`, `stroke-width`,
+`stroke-dasharray`, `stroke-dashoffset`, `stroke-linecap`,
+`stroke-linejoin`, `stroke-miterlimit` and `stroke-opacity` can be set by a
+presentation attribute, a stylesheet rule or the `style` attribute (the
+attribute loses to a rule, the rule to `style`), they inherit through
+groups, `var()` works in all three, and an inherited `currentColor` takes
+each shape's own `color`. `paint-order`, `vector-effect:
+non-scaling-stroke` and `opacity` on shapes and groups are drawn too, and
+`pathLength` rescales a shape's dashes, which is what a gauge needs:
+
+```rust
+// A dial whose arc eases to `value` (0..=100) whenever it changes.
+path {
+    d: "M 10 50 A 40 40 0 1 1 90 50",
+    pathLength: "100",
+    fill: "none", stroke: "teal", stroke-width: "8",
+    style: {move || format!(
+        "stroke-dasharray: 100; stroke-dashoffset: {}; \
+         transition: stroke-dashoffset 250ms ease-out", 100 - value.get()
+    )},
+}
+```
+
+`transition` and `@keyframes` move `fill` and `stroke` (between two
+colours), `fill-opacity`, `stroke-opacity`, `stroke-width`,
+`stroke-dashoffset`, and `stroke-dasharray` (item by item when both lists
+are the same length). A changing stroke repaints only its own bounds.
+
+A shape's geometry is CSS too, with the same precedence: `cx`, `cy` and `r`
+on a `<circle>`, `cx`, `cy`, `rx` and `ry` on an `<ellipse>`, `x`, `y`,
+`width`, `height`, `rx` and `ry` on a `<rect>`, and `d` on a `<path>` (in
+CSS, `d: path("M0 0 L10 10")`). An attribute that is no valid value is
+ignored. A percentage is of the `viewBox`: `x`, `cx`, `rx` and `width` of
+its width, the `y` ones of its height, `r` of its normalized diagonal.
+`transition` and `@keyframes` move each of them, so a dot can slide or a
+bar grow with no code:
+
+```rust
+circle {
+    cy: "50", r: "6", fill: "teal",
+    style: {move || format!(
+        "cx: {}px; transition: cx 200ms ease-out", 10 + 80 * step.get()
+    )},
+}
+```
+
+Two paths interpolate point by point when they have the same commands once
+made absolute (`h10` and `H30` match, `H` and `L` do not); otherwise an
+animation switches from one to the other half-way, and a transition jumps
+at once. A moving shape repaints only where it was and where it is, and a
+`<rect>`'s `width` and `height` lay nothing out.
+
+A shape's or a group's `transform` is the CSS property, with the attribute
+beneath a rule and `style` (the attribute keeps SVG's grammar,
+`rotate(45 12 12)`; in CSS a length needs its unit, `translate(5px, 0px)`).
+As in a browser, SVG content turns about its user space's origin
+(`transform-origin: 0 0`) measured in the `viewBox` (`transform-box:
+view-box`); `transform-box: fill-box` measures the origin and any
+percentage translate against the shape's own bounds (a group's: its
+content's), and `stroke-box` adds the stroke. `opacity` cascades the same
+way, attribute beneath CSS. Both transition and animate, repaint only the
+shape's old and new ink, and never lay out:
+
+```rust
+// A spinner: the arc turns about its own centre.
+svg { width: "24", height: "24", viewBox: "0 0 24 24",
+    path {
+        d: "M12 3 A9 9 0 0 1 21 12",
+        fill: "none", stroke: "currentColor", stroke-width: "2",
+        style: "transform-box: view-box; transform-origin: 12px 12px; \
+                animation: spin 800ms linear infinite",
+    }
+}
+// In the stylesheet:
+// @keyframes spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }
+``` Not drawn: `<text>`, `<use>`, `<image>`, markers, gradients and other `url()`
+paint (a `url(#id) fallback` paints the fallback), clip paths, masks and
+filters. Content outside the `<svg>` box is not clipped as a browser clips
+it (#1990).
 
 ### Background layers
 
@@ -299,10 +373,11 @@ div { style: "width: 96px; height: 96px; border-radius: 50%; \
                           #f33 200deg, #444 200deg 240deg, transparent 240deg);" }
 ```
 
-On the GPU renderer a conic gradient's hard stops snap to steps of about 0.7°
-(Vello reads gradients from a 512-entry colour ramp), so a gauge whose stop
-is driven by a value moves in those steps there, and smoothly on the software
-renderer.
+A hard stop is drawn exactly where it is on both renderers, so a gauge whose
+stop is driven by a value moves smoothly. One exception on the GPU renderer:
+two hard stops less than 1/511 of the gradient apart (about 0.7° of a full
+turn) can drop the band between them. That happens because Vello reads
+gradients from a 512-entry colour ramp.
 
 Colours fade through transparency as in a browser (premultiplied). Not
 supported: interpolation hints and `in <colorspace>`; `to top right` is always
@@ -759,6 +834,31 @@ one has decoded. A window that never named the source is not woken by the call.
   of `src` queued every frame, so the app never goes idle.
 
 
+#### Letting go of pictures
+
+rinch drops the decoded pictures no element names any more on its own, but
+only within a budget and once enough has gone out of use to be worth looking,
+so what a view showed last can stay decoded (up to tens of megabytes) while
+the screen it moved to shows nothing new. An app that knows a view has gone
+says so:
+
+```rust
+// The document, page or gallery was closed or replaced:
+rinch::image::release_unused_images();
+```
+
+Every window drops, at its next frame, every picture no element names
+(attached or not, hidden included), and keeps the ones still loading and the
+ones the app put in a cache itself. Call it right after replacing the view,
+in the same handler if you like: it acts once the view's changes have reached
+the page. A picture dropped and named
+again later is loaded again from its source; a view hidden rather than
+discarded still names its pictures and keeps them. In the browser, where the
+browser decodes and evicts pictures itself, it revokes the object URLs rinch
+made from a loader's bytes for sources no `<img>` shows (a copy of such an
+`<img>`, a drag image or HTML on the clipboard, then shows nothing). Callable
+from any thread on the desktop.
+
 #### Pictures the app holds as pixels
 
 Some pictures never were files: a desktop notification's raw image, a frame
@@ -950,8 +1050,10 @@ fn importer() -> NodeHandle {
   comes back is taken as cancelled. On the web a filter's extensions
   are the input's `accept`, which the browser treats as a suggestion. On the
   desktop the picker is the native dialog of [File Dialogs](#file-dialogs) and
-  needs the `file-dialogs` feature; it is modal, so `pick()` returns once it
-  closes. The browser build needs no feature.
+  needs the `file-dialogs` feature. There too `pick()` and `open()` return at
+  once and the app keeps running while the dialog is up; see
+  [Without blocking the UI](#without-blocking-the-ui). The browser build needs
+  no feature.
 - **Drops.** `ondropfiles: move |files: Vec<LocalFile>| …` on any element
   takes files dropped from the OS onto it or a descendant, on the desktop and
   on the web, and reads the drop point through `get_click_context()` as
@@ -998,6 +1100,75 @@ On Linux the dialogs go through the XDG desktop portal over D-Bus (zbus), and
 each one runs inside a tokio runtime that rinch keeps for them, so they work
 whatever else in your app uses zbus or tokio (#1526). The feature builds tokio
 natively for that.
+
+rfd's portal backend (ashpd) is built on **tokio**, the one async runtime
+rinch's crates agree on: rinch-rtc's screen share uses ashpd on tokio too, and
+ashpd does not compile with both its runtimes on (#3322). If your app depends
+on `rfd` or `ashpd` itself, turn their default features off and pick tokio as
+well (`rfd = { version = "0.15", default-features = false, features =
+["xdg-portal", "tokio"] }`); rfd's defaults turn on async-std, and the build
+fails with "You can't enable both async-std & tokio features at once".
+
+### Without blocking the UI
+
+Each file and folder dialog has two forms. The `_async` ones (and
+`FilePicker`) return a future at once, and the app keeps running while the
+dialog is up: it paints, animates and runs its timers. The window it was opened
+from ignores presses, keys and typed text until the dialog closes (on macOS the
+dialog is a sheet on that window; on Windows the window owns it). Await the
+future in [`spawn_local`](./async.md):
+
+```rust
+use rinch::dialogs::open_file;
+
+button {
+    onclick: move || {
+        let picked = open_file().add_filter("Text", &["txt"]).pick_file_async();
+        spawn_local(async move {
+            if let Some(path) = picked.await {
+                status.set(format!("opened {}", path.display()));
+            }
+        });
+    },
+    "Open…"
+}
+```
+
+| Blocking | Without blocking |
+|---|---|
+| `open_file().pick_file()` | `open_file().pick_file_async()` |
+| `open_file().pick_files()` | `open_file().pick_files_async()` |
+| `save_file().save()` | `save_file().save_async()` |
+| `pick_folder().pick()` | `pick_folder().pick_async()` |
+| `pick_folder().pick_multiple()` | `pick_folder().pick_multiple_async()` |
+
+The blocking forms are unchanged: they return once the dialog closes, and the
+event loop waits with them, so use them only where nothing has to move
+meanwhile (a command-line tool, a setup step before `App::run`).
+
+- **The answer comes once,** on the UI thread, in one batch: the paths chosen,
+  or `None` when the user cancelled (or the dialog could not be shown).
+- **Unmounting.** A task spawned during a render ends when its component
+  unmounts, and its answer is dropped. The dialog itself cannot be closed
+  from the app: it stays up until the user closes it, and its window ignores
+  input until then. A task that must see the answer whatever happens to its
+  component is spawned under `unowned`.
+- **Before `App::run`,** or in an app embedded in another host, there is no
+  window to parent to: the dialog is shown at once, unparented, and the
+  future still resolves.
+- **Message dialogs** (below) still block.
+
+**In tests,** a `TestApp` never opens a real dialog. It takes the dialogs the
+app opens for the test to answer, with the window ignoring input meanwhile, as
+on the desktop:
+
+```rust
+app.click_on("#open");
+let dialog = app.take_file_dialogs().pop().expect("the click opened one");
+assert_eq!(dialog.title(), Some("Select an image"));
+dialog.answer(["/tmp/cat.png"]); // or dialog.cancel(), or drop it
+app.settle(); // the answer reaches the app
+```
 
 ### Opening Files
 
@@ -1435,7 +1606,7 @@ the volume keys were dead while it had the focus.
 
 Enable with: `features = ["system-tray"]`
 
-System tray icon with menu support. Uses the same unified `Menu`/`MenuItem` types as native window menus.
+System tray icon with menu support. Uses the same unified `Menu`/`MenuItem` types as native window menus. Windows and macOS show it through `tray-icon`; Linux and the BSDs as a StatusNotifierItem over D-Bus, wherever this page says "Linux".
 
 ### Basic Tray Icon
 
@@ -1463,8 +1634,11 @@ let tray = TrayIconBuilder::new()
 StatusNotifierWatcher). An app started with the session can come up before the
 panel; an isolated or minimal session may have none. `build()` still succeeds
 then: the item registers as soon as a host appears, and again if the host
-restarts. To treat a missing host as an error instead (to keep a window open
-rather than hide to a tray nobody can see), ask for it:
+restarts. `TrayIcon::available()` says whether the icon can be seen right now
+(see [Is the Icon Shown?](#is-the-icon-shown)), so an app that hides to the
+tray should keep this default and read that. To treat a missing host at build
+time as an error instead, ask for it; there is then no `TrayIcon` to tell you
+when a panel starts later:
 
 ```rust
 match TrayIconBuilder::new().with_menu(menu).wait_for_host(false).build() {
@@ -1606,6 +1780,31 @@ Windows and macOS it is a left-button release on the icon. The callback runs on
 the main thread and follows a menu callback's lifetime rule. Pass `|| {}` for a
 click that does nothing.
 
+### Raising the window from a click (Wayland)
+
+On Wayland an app can raise its window only with an xdg-activation token from
+the input that asked for it. A tray host on Wayland (KDE's) asks the
+compositor for one for each click and hands it to the item, and rinch gives it
+to the callback the click runs: `on_activate`, or the menu item's. Inside that
+callback `show_current_window()` and `focus_current_window()` (and a
+`WindowHandle`'s `show()` and `focus()`) use it, so the window is shown, or
+raised and given the keyboard if it was already shown behind others, as
+`activate_current_window_with_token` does. The default click (no
+`on_activate`) does this too. `rinch::windows::input_activation_token()`
+returns the token inside the callback, to pass on yourself (for example to a
+program you start); it is `None` anywhere else, and for a click that came
+without one.
+
+KDE sends the click first and the token a few milliseconds later, so on Wayland
+a click waits up to 20 ms for its token before its callback is queued. A token
+that comes later than that is not this click's (ksni keeps it for the next
+one). A click waits only when the app's windows are on Wayland: an app on X11,
+including one that `App::prefer_x11` put on XWayland in a Wayland session, does
+not wait. On X11 the app can raise its
+window without a token; a notification server that sends one there anyway
+(Plasma sends the X11 startup id) makes `show_current_window()` in `on_click`
+also focus a window that was already shown, as `focus_current_window()` does.
+
 ### Tray-Only Apps
 
 An app whose whole UI is the tray starts with `WindowProps { visible: false, .. }`
@@ -1635,13 +1834,32 @@ let menu = Menu::new()
 
 ### Lifetime and Threads
 
-On Linux, `build()` waits for the tray host to register the icon, which on a healthy desktop takes a few milliseconds. If the host holds its D-Bus name but never answers (a frozen `kded` or `plasmashell`), `build()` gives up after five seconds and returns `TrayError::CreateFailed` rather than hanging your app's startup; treat that error as "no tray this session". Do not retry in a tight loop: the timed-out registration cannot be cancelled, so each failed attempt under a still-hung host leaves a background thread and a D-Bus connection waiting on it until the host answers or goes away.
+On Linux, `build()` waits for the tray host to register the icon, which on a healthy desktop takes a few milliseconds. If the host holds its D-Bus name but never answers (a frozen `kded` or `plasmashell`), `build()` gives up after five seconds and returns `TrayError::CreateFailed` rather than hanging your app's startup (trays built at the same time on several threads share those five seconds); treat that error as "no tray this session". Do not retry in a tight loop: the timed-out registration cannot be cancelled, so each failed attempt under a still-hung host leaves a background thread and a D-Bus connection waiting on it until the host answers or goes away.
 
 The tray lives exactly as long as the `TrayIcon` that `build()` returned. Dropping it removes the icon from the panel and then releases its menu callbacks, so an icon that can still be on screen keeps working items. On Linux the drop shuts ksni's D-Bus service down and waits up to one second for it to close its connection, which on a healthy desktop takes a few milliseconds. If the tray host has stopped answering, the drop returns after that second anyway. The callbacks then stay registered until the service has closed, and are released by the next tray build or drop on the same thread. Keep the handle for as long as you want the tray, for example as a local in `main` that lives until the event loop exits: `let _tray = …` keeps it, while a bare `let _ = …` drops it at once.
 
 A `TrayIcon` is **neither `Send` nor `Sync`**, on every platform. Keep it on the thread that built it. A `static OnceLock<TrayIcon>`, an `Arc<Mutex<TrayIcon>>`, or moving it into `std::thread::spawn` does not compile; a `thread_local!` works. This is deliberate. Menu callbacks capture `Signal`s (which are `!Send`) and always run on the main thread, so they live in a thread-local registry, and dropping the tray releases them from the registry of the thread it is dropped on. Dropped on another thread, it would release nothing. On Linux this has been the case since the tray started releasing its callbacks on drop (issue #183); before that the Linux handle was `Send`.
 
 A disabled item (`MenuItem::new("…").enabled(false)`) is shown greyed out and registers no callback. Its `on_click` never runs.
+
+### Is the Icon Shown?
+
+`TrayIcon::available()` says whether the icon has somewhere to be shown. It is
+a signal read: an effect or a `{|| …}` closure that calls it runs again when it
+changes, while the window is hidden too.
+
+- **Linux:** true while the desktop's StatusNotifierWatcher lists the item,
+  and on KDE Plasma while a panel (a StatusNotifierHost) is running too. It is
+  false with no panel, with one that has stopped answering, and before the
+  panel has taken the item. `build()` waits briefly for the first answer, so
+  the value is right when it returns.
+- **Windows:** false while the icon is missing after Explorer restarted; rinch
+  adds it again until it holds. Not yet tried on a real Windows machine
+  ([#3119](https://github.com/joeleaver/rinch/issues/3119)).
+- **macOS:** always true.
+
+It says nothing about an icon the person hid in the panel's own settings or
+that sits in its overflow.
 
 ### Minimize-to-Tray Pattern
 
@@ -1675,11 +1893,28 @@ let window_props = WindowProps {
 };
 ```
 
+Hide only when the icon can be seen, or the person is left with an app they
+can neither reach nor quit. Close for real when `available()` is false, and
+bring the window back if the tray goes away while it is hidden:
+
+```rust
+let tray = Rc::new(tray);
+let shown = Rc::clone(&tray);
+Effect::new(move || {
+    if !shown.available() {
+        // A panel that only restarts is gone for a few seconds: an app can
+        // wait a little before showing the window.
+        show_current_window();
+    }
+});
+// In on_close_requested: hide when tray.available(), else let it close.
+```
+
 ## Notifications
 
 Enable with: `features = ["notifications"]` (off by default; it needs no windowing feature).
 
-`rinch::notification` shows an operating-system notification: a freedesktop notification on Linux (KDE, GNOME, dunst, mako), a toast on Windows, a UserNotifications banner on macOS.
+`rinch::notification` shows an operating-system notification: a freedesktop notification on Linux (KDE, GNOME, dunst, mako; through the notification portal in a Flatpak), a toast on Windows, a UserNotifications banner on macOS, and the browser's own notification on the web (see [Notifications in the browser](#notifications-in-the-browser)).
 
 ```rust
 use rinch::notification::{Notification, NotificationError};
@@ -1696,21 +1931,67 @@ let shown = Notification::new("Hotkey unavailable")
 
 `examples/tray-only`'s "Test notification" item raises one; clicking it opens the settings window.
 
+### Action buttons
+
+`action(id, label, callback)` adds a button. Buttons appear in the order you add them, and adding the same `id` again replaces that button. The body click is still `on_click`.
+
+```rust
+use rinch::notification::{Notification, query_capabilities};
+
+Notification::new("Bob started a call")
+    .body("standup · Rust Audio")
+    .action("not-now", "Not now", || dismiss())
+    .action("join", "Join", || join())
+    .on_click(|| join())
+    .show()?;
+```
+
+An action's callback follows the same rules as `on_click` (main thread, one batch, the component lifetime rule below). Pressing an action ends the notification, so neither `on_click` nor `on_dismiss` runs after it.
+
+Not every platform shows buttons. A notification with actions still shows everywhere, but where buttons aren't supported it has only its body click, and the action callbacks never run. `query_capabilities` tells you which case you're in, so you can keep an in-window fallback:
+
+```rust
+query_capabilities(|caps| {
+    let buttons = caps.is_ok_and(|c| c.actions);
+    use_in_window_card.set(!buttons);
+});
+```
+
+The answer arrives later, on the main thread. On Linux it has to ask the server. A query made while a component renders is not answered once that component has unmounted.
+
+| Platform | Buttons |
+|---|---|
+| Linux / BSD | Only where the notification server lists the `actions` capability. KDE and GNOME do; dunst puts them in its context menu. A server without it shows the notification without buttons. `query_capabilities` asks the server running at the time, so ask again if the server may have changed. The specification gives a server no way to report how many buttons it draws, so `max_actions` is `None`. rinch sends every action in call order, and a server that draws fewer chooses which to show (GNOME Shell shows the first three). |
+| Windows | Toast buttons, at most 5 (`max_actions: Some(5)`). rinch keeps the first 5 in call order and logs the rest with `tracing::warn!`. A press is reported only while the app is running, like a click. |
+| macOS | `UNNotificationAction`s in a category rinch registers. They show when the user expands or hovers the banner, and pressing one brings the app forward. rinch owns the categories whose names start with `rinch-category-` and leaves other categories alone. Apple documents no fixed number of buttons, so `max_actions` is `None`. |
+| Browser | Only through a service worker: call `set_service_worker` (see [Notifications in the browser](#notifications-in-the-browser)). Then `max_actions` is the browser's `Notification.maxActions` (2 in Chrome), and rinch keeps that many in call order and logs the rest with `tracing::warn!`. Without a worker, or in a browser that reports no `maxActions`, `actions` is `false`. |
+| Android | `show()` is `Unsupported` (see below), and so is `query_capabilities`. |
+
 ### Threads and callbacks
 
 `show()` makes no IPC call on the calling thread. The D-Bus calls (Linux) and the WinRT calls (Windows) run on a worker thread started by the first `show()`, and macOS's calls answer through completion handlers. The only work done in place is writing an `icon_png` image to a file, once per distinct image, in a directory only the user can write (`$XDG_RUNTIME_DIR` on Linux, else the user's cache directory; the per-user temporary directory on macOS and Windows). Call `show()` on the main thread: the callbacks are `!Send` and stay there.
 
-`on_click`, `on_dismiss` and `on_error` run on the main thread, each in one batch, like a menu callback. They follow the same lifetime rule: a callback set while a component renders belongs to that component, and does not run once it has unmounted; one set outside any render (from `main`, a timer) keeps app lifetime.
+`on_click`, the action callbacks, `on_dismiss` and `on_error` run on the main thread, each in one batch, like a menu callback. They follow the same lifetime rule: a callback set while a component renders belongs to that component, and does not run once it has unmounted; one set outside any render (from `main`, a timer) keeps app lifetime.
 
-A click ends the notification: `on_dismiss` does not run after `on_click`. `on_dismiss` gets a `DismissReason`: `Expired`, `Dismissed` (by the user), `Closed` (by `NotificationHandle::close`) or `Unknown`.
+A click or an action ends the notification: `on_dismiss` does not run after it.
+
+On Wayland, a click or an action that came with an xdg-activation token runs its
+callback with it, as a tray click does (see
+[Raising the window from a click](#raising-the-window-from-a-click-wayland)):
+`show_current_window()` and `focus_current_window()` inside `on_click` raise the
+window, and `rinch::notification::input_activation_token()` returns the token.
+The notification server sends it (`ActivationToken`, Desktop Notifications 1.2;
+KDE and GNOME do), or the notification portal in a Flatpak (its interface
+version 2 on). Elsewhere, and on a server that sends none, the callback runs
+with no token. `on_dismiss` gets a `DismissReason`: `Expired`, `Dismissed` (by the user), `Closed` (by `NotificationHandle::close`) or `Unknown`.
 
 ### Errors
 
-`show()` returns `Err` for what is known at once: `Unsupported` on a platform with no backend (Android; the feature does not build for the web, see below) and on an unbundled macOS executable. What only the platform can answer arrives later through `on_error`, on the main thread:
+`show()` returns `Err` for what is known at once: `Unsupported` on a platform with no backend (Android), on an unbundled macOS executable, and in a browser page with no Notifications API or that is not a secure context. What only the platform can answer arrives later through `on_error`, on the main thread:
 
-- `NoService`: no D-Bus session bus (or it went away), or no `org.freedesktop.Notifications` server on it.
-- `PermissionDenied`: the user refused the app notifications (macOS).
-- `Platform`: anything else (Windows would not show the toast, D-Bus failed).
+- `NoService`: no D-Bus session bus (or it went away), or no `org.freedesktop.Notifications` server on it (or, for a Flatpak sent to the portal, no notification portal).
+- `PermissionDenied`: the user refused the app notifications (macOS, the browser).
+- `Platform`: anything else (Windows would not show the toast, D-Bus failed, the browser could not show it).
 
 A notification with no `on_error` logs the error with `tracing::warn!`.
 
@@ -1718,15 +1999,55 @@ A notification with no `on_error` logs the error with `tracing::warn!`.
 
 The desktop files notifications under the app that sent them. rinch uses the identity the window has: `WindowProps::app_id` if the window sets one, else the executable's file name (without `.exe` on Windows), the same derivation as the Wayland `app_id`. `rinch::notification::set_app_id` overrides it and `set_app_name` sets the name shown as the source (default: the app id).
 
-- **Linux:** the id goes in the `desktop-entry` hint, so the server can take the app's name and icon from `<app id>.desktop` if it is installed. rinch writes no file for notifications. The image is passed as the `image-path` hint. A click needs a server with actions (KDE and GNOME have them). If the notification server restarts (plasmashell, dunst), the notifications it was showing are gone: each gets `on_dismiss(DismissReason::Unknown)`, and a signal from the new server that reuses an old id never reaches them.
+- **Linux:** the id goes in the `desktop-entry` hint, so the server can take the app's name and icon from `<app id>.desktop` if it is installed. rinch writes no file for notifications. The image is passed as the `image-path` hint. A click needs a server with actions (KDE and GNOME have them). If the notification server restarts (plasmashell, dunst), the notifications it was showing are gone: each gets `on_dismiss(DismissReason::Unknown)`, and a signal from the new server that reuses an old id never reaches them. If the session bus itself goes away, they get the same `on_dismiss(DismissReason::Unknown)` then (a click or close the bus had delivered first is still reported as that), and the next `show()` connects again.
+- **Linux in a Flatpak:** see [Flatpak](#flatpak) below. The portal names the app by its Flatpak id, so the `desktop-entry` hint and `set_app_name` are not sent.
 - **Windows:** the id is the toast's AppUserModelID (AUMID). Windows shows toasts from an unpackaged app only for an AUMID it knows, either from a Start-menu shortcut that carries it or from a registry key. On the first `show()` rinch writes `HKCU\Software\Classes\AppUserModelId\<AUMID>` with a `DisplayName` (the `set_app_name` name), unless that key already exists. No shortcut is needed or created. Call `set_register_app(false)` if your installer registers the AUMID itself. An AUMID may not contain spaces, so an executable named `My App.exe` needs `set_app_id("com.example.MyApp")`; an explicit id also keeps two unpackaged apps with the same file name apart. A click is reported while the toast is up; once it has timed out into the Action Center (`on_dismiss(Expired)` has run), a click there is not reported. A toast clicked in the Action Center after the app has exited does nothing: relaunching on click needs a COM activator, which rinch does not register.
-- **macOS:** the identity is the bundle identifier. The UserNotifications framework works only inside an `.app` bundle; run unbundled (`cargo run`), `show()` returns `Unsupported`. The first `show()` asks the user for permission. macOS does not report a dismissal, so `on_dismiss` runs there only for `NotificationHandle::close`. The image is attached to the notification; the app icon is the bundle's. rinch installs its `UNUserNotificationCenter` delegate on the first `show()`: a click that launches the app is not reported, and an app or crate that sets its own delegate replaces rinch's (one delegate per process).
+- **macOS:** the identity is the bundle identifier. The UserNotifications framework works only inside an `.app` bundle; run unbundled (`cargo run`), `show()` returns `Unsupported`. The first `show()` asks the user for permission. A notification with an `on_dismiss` is registered under a category that asks macOS to report the user's dismissal, so `on_dismiss(DismissReason::Dismissed)` runs there too (not yet verified on a Mac, [#3493](https://github.com/joeleaver/rinch/pull/3493)); macOS never reports an expiry, so `Expired` does not occur. A notification closed before macOS has added it (permission is asked first, and a notification with buttons waits for its category) is never shown. The image is attached to the notification; the app icon is the bundle's. rinch installs its `UNUserNotificationCenter` delegate on the first `show()`: a click that launches the app is not reported, and an app or crate that sets its own delegate replaces rinch's (one delegate per process).
+
+### Flatpak
+
+A Flatpak's D-Bus proxy hides the notification server (`org.freedesktop.Notifications`) unless the manifest grants it with `--talk-name`. Sandboxed apps are meant to use the xdg-desktop-portal `Notification` interface instead. Inside a Flatpak (`/.flatpak-info` exists) rinch sends notifications through the portal if the portal answers with a `version` of 1 or more. Otherwise it uses the server as before, which works if the manifest grants its name. Outside a Flatpak, rinch always uses the server.
+
+To override the choice, set the environment variable `RINCH_NOTIFICATION_BACKEND` to `portal` or `freedesktop`. For example, a Flatpak that has `--talk-name=org.freedesktop.Notifications` and wants dismissal reasons can set it to `freedesktop`. Any other value is ignored and logged.
+
+The API is the same either way. Through the portal:
+
+- **Action buttons and the body click work as usual.** rinch always sends the buttons, and the desktop decides how to show them. The portal has no way to ask whether the desktop draws buttons, so `query_capabilities` answers `actions: true` (and `max_actions: None`) once the portal answers. If the portal is missing, it answers `NoService`.
+- **`on_dismiss` runs only for `NotificationHandle::close`,** with `DismissReason::Closed`. The portal reports neither an expiry nor a user's dismissal.
+- **The image goes as bytes,** because the host cannot read a file inside the sandbox. The portal checks it first and keeps only a **square** PNG of at most **512x512 pixels** (and, from xdg-desktop-portal 1.19, at most **4 MiB**). Any other image is dropped without an error: the notification shows without it, and rinch logs a `tracing::warn!` saying why. Scale and pad your `icon_png` to fit if it must show in a Flatpak. If the portal refuses the notification as an invalid argument while it carries an image, rinch sends it once more without the image, so a bad image never costs you the notification.
+- **Notifications are filed under the Flatpak's app id.** The portal decides this, not rinch. A notification from an earlier run, or from another running instance of the same app, never reaches this process's callbacks. The portal keeps a notification after the app exits, and clicking it then does nothing: rinch's actions do not start the app.
+
+### Notifications in the browser
+
+On `wasm32` the same code shows the browser's notifications ([#3372](https://github.com/joeleaver/rinch/issues/3372)). The page must be a secure context (HTTPS, or `localhost` while developing).
+
+**Permission.** The first `show()` on an origin that has not answered yet asks the user, and the notification shows once they allow it. If they refuse, or the browser ignores the request, `on_error` gets `PermissionDenied`, as it does on an origin that refused before. Most browsers ignore a request made without a user gesture, so show the first notification from a click handler. `NotificationHandle::close` while the question is open means the notification never shows.
+
+**Action buttons need a service worker.** A page cannot put buttons on its own notifications; only a service worker can, and only it hears their presses. rinch ships one, and you serve it from your site:
+
+1. Put `rinch-notifications-sw.js` in the folder your `index.html` is served from. Copy it from the `assets` folder of the `rinch` crate's source, or have a build step write `rinch::notification::SERVICE_WORKER_SCRIPT`, which is the same file. With Trunk, `<link data-trunk rel="copy-file" href="path/to/rinch-notifications-sw.js"/>` in `index.html` does it.
+2. Before the first `show()`, name its URL (relative to the page):
+
+```rust
+rinch::notification::set_service_worker("rinch-notifications-sw.js");
+```
+
+If your app already has a service worker, add `importScripts("rinch-notifications-sw.js");` at its top and pass your worker's URL instead. Don't register rinch's file as a second worker in the same folder: a folder has one service worker, and registering rinch's would replace yours. rinch checks for this: before registering over another script in the folder, it asks the worker there whether it is rinch's (rinch's script answers, and so does a worker that imports it). If it doesn't answer within 10 seconds, rinch leaves your worker in place, logs a warning, and shows notifications from the page without buttons. A new URL for rinch's own worker (`rinch-notifications-sw.js?v=2` after `?v=1`) is an update, and goes ahead. So a misconfigured page's first notification waits those 10 seconds. rinch asks with a `{ rinchPing: 1 }` message, so your worker's own `message` listener sees it too and should ignore messages it doesn't know. rinch's part handles only the notifications rinch showed, keeps no state and never calls `skipWaiting`, so it leaves the rest of your worker alone. `set_service_worker` compiles on every target and does nothing off the browser, so it needs no `cfg`.
+
+rinch registers the worker on the first `show()` (or `query_capabilities`), reusing a registration that already runs that script, and waits for it to be active. The worker posts each click, button press and dismissal back to the page that showed the notification, which runs the callback. If the worker can't be registered (a 404, a script error), rinch logs a warning and shows the notification from the page without its buttons. Without `set_service_worker` the notifications are shown from the page, without buttons, with a warning when one has actions.
+
+**What differs from the desktop:**
+
+- A body click with `on_click` set also focuses the tab that showed the notification: that very tab, even when another tab of the app is at the same URL, or the page has changed its URL with `history.pushState` since.
+- Through the worker, the user's dismissal is `on_dismiss(DismissReason::Dismissed)`. A notification shown from the page that the browser takes down reports `Unknown`, since the page is not told why. Neither reports an expiry.
+- The `icon_png` image becomes a `data:` URL; nothing is written to disk.
+- Callbacks run on the page's thread, each in one batch: a click, a button press or a dismissal from the browser's event itself, and what rinch reports on its own (`Closed` after `close`, a refused permission) from a microtask, never inside `show()` or `close()`.
+- A notification still on screen after its tab has closed or reloaded reaches no callback: the worker sends its report to the page that showed it, and that page is gone.
 
 ### Not covered
 
-- The web: the feature brings in tokio's multi-threaded runtime (the workspace's tokio), which does not build for `wasm32`. A web app can use the browser's `Notification` API through `web-sys`.
 - Android.
-- Buttons other than the click itself, replies, sounds, urgency and timeouts.
+- Replies (inline text input), sounds, urgency and timeouts.
 
 ---
 
@@ -1813,11 +2134,11 @@ A non-modifier key completes a chord, captured with unsided modifiers (`Ctrl+Alt
 
 **Wayland.** A Wayland compositor gives no application another application's keyboard, so the portal is the only route, and the **user** decides the binding. The shortcut you pass is the *preferred* trigger; the desktop shows its own dialog, and remembers the user's choice per application and id. That is why `register` answers `Binding::Pending` at once instead of waiting for the dialog, and why `Hotkey::binding()` later becomes `Binding::SystemChosen { description }`, with the desktop's own text for the trigger, or `Binding::Declined` if the user dismissed the dialog. Hear the outcome with `Hotkey::on_binding_change`. Give every hotkey a stable `id`, or the desktop treats a rebound one as a new shortcut. On the portal, **changing the binding is the desktop's job**: the desktop keeps the user's choice for an id, so `rebind`'s new shortcut is only a preference, and it is used only for an id the desktop has no choice for yet. After a rebind, a portal of version 2 or later opens its own dialog (ConfigureShortcuts) so the user can change it there. All hotkeys share one portal session; registrations made in one turn are bound together, with one dialog. A modifier-only shortcut has no portal spelling, so it is registered with no preferred trigger and the user picks one. `HotkeySpec::system_chosen(id)` asks for a binding with no preference at all.
 
-The portal files shortcuts under an **app id**, and it accepts only an app id that has an installed desktop entry (KDE Plasma refuses an app without one). rinch names the app with the id its window carries (`WindowProps::app_id`, else the executable's name; an id without dots is accepted, checked against KDE's registry); `hotkey::set_app_id` overrides that, for example when hotkeys are registered before the window exists. **When no entry is installed, rinch writes one:** a minimal `<app id>.desktop` with `NoDisplay=true` (so it shows in no menu) in `$XDG_DATA_HOME/applications` (`~/.local/share/applications`). It does so only when the portal refused the id for want of an entry, never when a system directory or the user's directory already has one, and it never replaces a file. The entry carries `X-Rinch-Stub=true`, the key every entry rinch writes carries; when the app has a window icon, rinch rewrites such an entry to name it, keeping its `Exec=`, and never touches an entry without the key (the app's own launcher, or one the user hid). An app that installs its own entry, or must not write to the user's home directory, calls `hotkey::set_write_desktop_entry(false)` before registering; without an entry, registration then fails with `HotkeyError::Unsupported`, and the message names the file the desktop needs.
+The portal files shortcuts under an **app id**, and it accepts only an app id that has an installed desktop entry (KDE Plasma refuses an app without one). rinch names the app with the id its window carries (`WindowProps::app_id`, else the executable's name; an id without dots is accepted, checked against KDE's registry); `hotkey::set_app_id` overrides that, for example when hotkeys are registered before the window exists. **When no entry is installed, rinch writes one:** a minimal `<app id>.desktop` with `NoDisplay=true` (so it shows in no menu) in `$XDG_DATA_HOME/applications` (`~/.local/share/applications`). It does so only when the portal refused the id for want of an entry, never when a system directory or the user's directory already has one, and it never replaces a file. The entry carries `X-Rinch-Stub=true`, the key every entry rinch writes carries; when the app has a window icon, rinch rewrites such an entry to name it, keeping its `Exec=`, and never touches an entry without the key (the app's own launcher, or one the user hid). Once a packaged entry for the id exists in a system directory, rinch removes an entry it wrote (it would hide the packaged one, which comes later in the search order) as the app starts. An app that installs its own entry, or must not write to the user's home directory, calls `hotkey::set_write_desktop_entry(false)` before registering; without an entry, registration then fails with `HotkeyError::Unsupported`, and the message names the file the desktop needs.
 
 In an X11 session (no `WAYLAND_DISPLAY`) rinch uses X11. `RINCH_HOTKEY_BACKEND=x11` or `=portal` overrides the choice; X11 in a Wayland session sees only keys typed into XWayland windows.
 
-The feature adds no crate to `Cargo.lock`. On Windows and macOS it adds tokio to the build (two crates; only the Linux portal uses it). On Linux it builds the D-Bus stack (zbus) and tokio, which the portal thread runs in; with `file-dialogs` already on it adds no more, since that feature builds tokio too (#1526).
+The feature adds no crate to `Cargo.lock`. On Windows and macOS it builds no tokio: rinch declares tokio for Linux and the BSDs only (#3395). On Linux and the BSDs it builds the D-Bus stack (zbus) and tokio, which the portal thread runs in; with `file-dialogs` already on it adds no more, since that feature builds tokio too (#1526).
 
 ---
 
@@ -1989,9 +2310,20 @@ rinch = { version = "0.1", features = ["file-dialogs", "clipboard", "system-tray
 | Clipboard (Image) | ✓ | ✓ | ✓* | – | – |
 | Text-selection toolbar | DOM menu | DOM menu | DOM menu | native (`ActionMode`) | browser |
 | System Tray | ✓ | ✓ | ✓** | – | – |
-| Notifications | toast | ✓ (in an `.app` bundle) | ✓ (freedesktop server) | – | – |
+| Notifications | toast | ✓ (in an `.app` bundle) | ✓ (freedesktop server; the portal in a Flatpak) | – | – |
 | Global hotkeys | ✓ | ✓ | ✓ (X11, Wayland portal) | – | – |
 
 \* Linux image clipboard requires X11 or Wayland clipboard support.
 
-\** Linux system tray requires a system tray implementation (e.g., libappindicator).
+\** The Linux tray is a StatusNotifierItem, so the desktop needs a host for
+one: KDE Plasma, waybar, Xfce's and LXQt's panels, or GNOME with the
+AppIndicator extension (see [No tray host yet](#system-tray)).
+
+**The BSDs** (FreeBSD, DragonFly, NetBSD, OpenBSD) build the default features,
+with the tray, file dialogs and clipboard, through the code Linux runs: the
+native menus are muda's GTK 3 backend (a window wears the in-document bar, as
+on Linux) and the tray the same StatusNotifierItem service. Notifications go
+to the freedesktop notification service (or its portal), global hotkeys to X11
+grabs or the GlobalShortcuts portal, and a window carries its app id as its
+Wayland `app_id` and X11 `WM_CLASS`, all as on Linux (#3723). rinch's CI
+type-checks a FreeBSD build of these; it does not run one.

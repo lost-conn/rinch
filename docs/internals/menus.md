@@ -88,8 +88,17 @@ values a desktop build hands `App::menu` — see `docs/src/guide/wasm.md`. CI's
 `cargo test -p rinch --no-default-features --features components,theme` is the
 decoupling gate; the tests it runs also run under `--workspace`.
 
-**Without `native-menus`** (#2435; `windowing` alone, no muda, so on Linux no
-GTK 3 and no libxdo): every window's `Menu` takes the in-document path,
+**Linux and the BSDs** (#3716): muda's backend on both is GTK 3 (muda
+0.17.2 added the BSDs; rinch was on 0.15 and its default features did not
+build there). A window on either wears the DOM bar, the native bar being
+built only to fill the registry, so every cfg that says "the DOM bar, not
+a native one" names the `freedesktop` alias (`crates/rinch/build.rs`:
+Linux, FreeBSD, DragonFly, NetBSD, OpenBSD), never `target_os = "linux"`.
+CI's `check-freebsd` lints the default features for FreeBSD; no BSD
+runs them.
+
+**Without `native-menus`** (#2435; `windowing` alone, no muda, so on Linux and
+the BSDs no GTK 3): every window's `Menu` takes the in-document path,
 `app_builder::with_menu_bar_in_document`, which every Linux window and a
 borderless Windows window take with them too. With `native-menus` that path
 still builds the native bar it never shows (`build_native_menu_bar`), because
@@ -274,8 +283,8 @@ letter/digit/punctuation/Space key (AltGr is Ctrl+Alt to `TranslateAccelerator`)
 attaches. On Windows the label gets `"\t<shortcut>"` (the Win32 accelerator
 column); macOS shows no key. Unmeasured on real macOS/Windows: whether AppKit
 offers bare key equivalents ahead of `keyDown:` (assumed yes), and the Windows
-label rendering. Pins: `app/menu_chord_text_focus_1169_tests.rs`,
-`app/menu_chord_owner_tests.rs`, `menu/mod.rs`'s
+label rendering. Pins: `app/tests/menu_chord_text_focus_1169_tests.rs`,
+`app/tests/menu_chord_owner_tests.rs`, `menu/tests/modifier_spelling_tests.rs`'s
 `each_owner_keeps_its_own_bare_keys_…` and
 `native_accelerators_are_withheld_…`, `rinch-web/tests/it/components/menu_bar_bare_chord.rs`.
 
@@ -359,7 +368,7 @@ item-close watcher, and `ContextMenu`'s hide branch, call
 
 **Placement.** The flyout is `position: fixed` — no ancestor overflow clips it,
 on desktop (a fixed box carries no ancestor clip chain) or in a browser — and is
-placed in viewport px on each open by `arm_placement`, the `floating.rs`
+placed in viewport px on each open by `arm_placement`, the `floating/`
 pattern: write `left: 0; top: 0`, measure after the layout (desktop: a
 `bounds_signal` effect, settled before paint; web: the same task), write the
 result. The measurement at 0/0 *is* the containing block's origin, so a
@@ -422,7 +431,7 @@ themselves (`arm_menu_keys`) push their Escape entry at open too (the
 `arm_close_on_escape_while_open` policy, since `opened_fn` has an edge), and hold
 an **app key listener** (`on_app_key`) while open for Up/Down/Home/End and
 type-ahead — an app listener because a right-click-opened `ContextMenu` has no
-focused element inside it, so a focus-scoped `push_key_handler` entry would
+focused element inside it (a keyboard-opened one focuses its first item, #2170), so a focus-scoped `push_key_handler` entry would
 never be offered a key. `OPEN_MENUS` makes the most recently opened menu's
 listener the only one that answers. Keys are declined while a text-taking
 field holds the focus, and with Ctrl/Alt/Meta. The arrows walk the panel the
@@ -435,7 +444,73 @@ past its last item closes it and goes on, as the WAI-ARIA menu button does;
 `ContextMenu` does not ask. Item rows are recognised by `tag_name()`, not
 `node_type()`, which rinch-web does not implement.
 
-Pins: `rinch/src/app/menu_sub_2214_tests.rs` (desktop, real layout, manual timer
+**`on_key` and Escape (#3442).** The hook (`MenuKeyHook`) is called first in
+`handle_key`, so the app listener offers it every key it gets. Escape does not
+come that way while `close_on_escape` is on: it reaches the menu at the popup
+step (step 4 of the key order in `focus-and-keyboard.md`), through the dismiss
+entry, before any app listener. So the entry asks the hook itself:
+`rinch_core::dismiss_key()` is the Escape press the dismiss scan is answering
+(set by `dispatch_popup_key` around `dispatch_dismiss`, modifiers included), and
+the entry consumes without closing when the hook returns `true`. A direct
+`dispatch_dismiss` (a gesture that is not a key) has no key, even when a
+handler makes one from inside an Escape's scan, and the menu closes without
+asking the hook. Asking from inside the entry, rather than
+moving the hook ahead of the dismiss stack, keeps the stack's order: an overlay
+in front of the menu, or an open submenu, still takes Escape before the menu's
+hook is offered it. With `close_on_escape: false` there is no entry, and Escape
+reaches the hook through the app listener like any key. The submenu's own keys
+(an element `onkeydown`, step 3) are never offered to the hook. Pins:
+`rinch/tests/it/context_menu_escape_hook_3442.rs`, rinch-core's
+`a_dismiss_handler_reads_the_escape_press_it_answers` and
+`a_dismiss_made_inside_an_escape_scan_answers_no_key`.
+
+**`ContextMenu` (#2170)** is a directory module,
+`rinch-components/src/context_menu/`: `mod.rs` (props), `render.rs` (the DOM,
+open/close requests), `placement.rs`, `handle.rs` (`ContextMenuHandle`).
+
+- *Open and close requests.* Every open (the target's `data-oncontextmenu`, the
+  handle, the overlay re-delivering a press) goes through `request_open(x, y,
+  vw, vh)`: refused when `disabled`, then `on_open` (untracked, `false` cancels),
+  then the point is recorded and, uncontrolled, `opened` set. Every close goes
+  through `request_close`, a no-op when closed, which sets `opened` false
+  (uncontrolled) and calls `on_close`. Items close the menu through a
+  `close_req` signal registered in the menu-close registry, which a watcher
+  turns into a `request_close`, so controlled menus hear item closes too.
+- *Keyboard source.* `rinch_core::events::context_menu_from_keyboard()` is true
+  while the runtime dispatches a `contextmenu` from the menu key or Shift+F10
+  (desktop: `keyboard_context_menu.rs`; web: no button held, and Chrome's
+  `button` -1 or the key's press just before the event, #3386, #3491,
+  `focus-and-keyboard.md` "The context-menu keys"). The menu then focuses its first item;
+  `open_on_menu_key: false` makes the target's handler ignore it (the key is
+  still consumed: the handler exists).
+- *Re-open on a right press outside.* The overlay's own `data-oncontextmenu`
+  closes the menu and calls `rinch_core::events::repeat_press()`. The desktop
+  runtime (`RinchApp::handle_event`) then lays the document out without the
+  overlay (`lay_out_for_repeated_press`, dropping the hit memo) and delivers the
+  whole press again, once, so it reaches what was under it; rinch-web runs the
+  overlay's handler on the press's `pointerdown`, delivers that press and its
+  `mousedown` again to what is under the point (focus and caret moved as the
+  browser would), and lets the browser's own `contextmenu` land there
+  (`focus-and-keyboard.md`, "A right press delivered again past an overlay",
+  #3488). A keyboard `contextmenu` repeats nothing. A left
+  press on the overlay is the backdrop `data-rid` and is consumed (#1093).
+- *Placement* (`arm_placement`, `dropdown_placement`). On open it writes the
+  forward placement (start at the point), then measures the dropdown — at once
+  when layout is clean, else through its `bounds_signal` — and writes the
+  measured flip: right/below when it fits, left/above when only that fits, else
+  toward the larger room, where the flex frame's spacers shift it back inside.
+  It writes only on a change, so the open settles in one more layout at most.
+- *Stylesheet variables.* `--rinch-context-menu-z-index` (400),
+  `--rinch-context-menu-min-width` (180px) and
+  `--rinch-context-menu-collision-padding` (4px) are read by the component
+  sheet; the props write them inline on the portal. `display: none` stays
+  inline, so an app without the component sheet gets no viewport overlay.
+
+Pins: `rinch/tests/it/context_menu_2170.rs` (each behaviour, `TestApp`),
+`rinch/src/app/tests/context_menu_viewport_1761_tests.rs`, `context_menu::placement`
+unit tests.
+
+Pins: `rinch/src/app/tests/menu_sub_2214_tests.rs` (desktop, real layout, manual timer
 backend), `rinch-web/tests/it/components/menu_sub_2214.rs` (Chrome and Firefox),
 `dropdown_menu_sub::tests` (`decide`).
 

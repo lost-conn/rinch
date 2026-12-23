@@ -17,15 +17,26 @@
 //! U+E008, U+E018, U+E019). "Rinch Ink Test Ccmp" draws `a` + U+0301 as a
 //! blank glyph and the accent, and `fi` as an inked ligature. "Rinch Ink
 //! Test Vs" blanks a base with the glyph a shaper hides a default-ignorable
-//! with (the `ignorables` tests). The
+//! with (the `ignorables` tests), and "Rinch Ink Test Script" swaps a digit
+//! for another glyph only when shaped as Arabic (#3157). The
 //! emoji face is a one-glyph CBDT subset of Noto Color Emoji (U+1F600), and
 //! "Rinch Colr Test" is the software COLR painter's fixture
 //! (`assets/fonts/colr-test/make_colr_font.py`, #3151).
 //!
-//! A glyph is inked only if Vello and the software painter (on in these
-//! tests' default features) both draw ink, each asked through its own code
-//! (`rinch_dom::ink::painters`; that it stays their own code is guarded by
-//! `rinch_dom::ink::tests` and the vello fork's `glyph_source::tests`).
+//! A glyph is inked only if Vello and the software painter both draw ink,
+//! each asked through its own code (`rinch_dom::ink::painters`; that it stays
+//! their own code is guarded by `rinch_dom::ink::tests` and the vello fork's
+//! `glyph_source::tests`). The software painter is compiled with the
+//! `glyph-atlas` feature (on in the default features); where an answer
+//! depends on it, the test states both ([`by_painters`]; for a colour-bitmap
+//! face, which swash draws only as the software painter, `filter-raster`:
+//! [`by_bitmap_painters`]), so a build without it (`--no-default-features`,
+//! #3189) is held to its own answer.
+
+// An expected answer is a list of byte ranges, often holding one range: the
+// lint's reading of `vec![0..3]` as a mistaken `(0..3).collect()` does not
+// apply.
+#![expect(clippy::single_range_in_vec_init)]
 
 mod ignorables;
 
@@ -44,6 +55,7 @@ const COLR: &[u8] = include_bytes!("../../../assets/fonts/colr-test/RinchColrTes
 const CCMP: &[u8] = include_bytes!("../../../assets/fonts/ink-test/RinchInkTestCcmp.ttf");
 const INTER: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 const VS: &[u8] = include_bytes!("../../../assets/fonts/ink-test/RinchInkTestVs.ttf");
+const SCRIPT: &[u8] = include_bytes!("../../../assets/fonts/ink-test/RinchInkTestScript.ttf");
 
 const STACK: &str = "'Rinch Ink Test'";
 const CCMP_STACK: &str = "'Rinch Ink Test Ccmp'";
@@ -57,13 +69,38 @@ const COLR_STACK: &str = "'Rinch Colr Test'";
 fn context() -> parley::FontContext {
     use parley::fontique::Blob;
     let mut font_cx = rinch_dom::fonts::new_font_context();
-    for face in [INK, BOXED, CBDT, SBIX, EMOJI, COLR, CCMP, INTER, VS] {
+    for face in [INK, BOXED, CBDT, SBIX, EMOJI, COLR, CCMP, INTER, VS, SCRIPT] {
         let families = font_cx
             .collection
             .register_fonts(Blob::new(std::sync::Arc::new(face)), None);
         assert!(!families.is_empty(), "a fixture face did not register");
     }
     font_cx
+}
+
+/// The answer where the software painter is compiled (`glyph-atlas`), and
+/// where it is not, as `rinch_dom::ink` documents that build: Vello's
+/// verdict alone decides an outline or a bitmap, and no COLR glyph is
+/// inked, as there is no software COLR painter to hold Vello's to.
+fn by_painters<T>(with_software: T, vello_only: T) -> T {
+    if cfg!(feature = "glyph-atlas") {
+        with_software
+    } else {
+        vello_only
+    }
+}
+
+/// [`by_painters`] for a face with colour bitmaps (CBDT, sbix): swash draws
+/// such a face only as the software painter (`filter-raster`, on in the
+/// default features). With the atlas alone the Vello painter draws it itself
+/// (`GlyphAtlas::face_has_color`), so Vello's verdict alone decides
+/// (`rinch_dom::ink::painters`, "The software painter").
+fn by_bitmap_painters<T>(with_software: T, vello_only: T) -> T {
+    if cfg!(feature = "filter-raster") {
+        with_software
+    } else {
+        vello_only
+    }
 }
 
 fn inkless(text: &str, stack: &str) -> Vec<Range<usize>> {
@@ -170,7 +207,8 @@ fn a_glyph_whose_ink_is_faint_is_reported() {
     );
     assert_eq!(
         inkless_chars(&mut font_cx, "\u{E007}\u{E008}\u{E006}A", STACK),
-        vec![0..3, 6..9]
+        by_painters(vec![0..3, 6..9], vec![0..3, 3..6, 6..9]),
+        "COLRv0 layers at 31/255 and 32/255, a third-of-a-pixel outline"
     );
 }
 
@@ -201,7 +239,7 @@ fn ranges_are_byte_ranges_of_multi_byte_text() {
 /// a transparent palette colour are not (both over a boxed outline).
 #[test]
 fn a_colr_glyph_is_judged_by_its_layers() {
-    assert_eq!(inkless("\u{E000}", STACK), Vec::<Range<usize>>::new());
+    assert_eq!(inkless("\u{E000}", STACK), by_painters(vec![], vec![0..3]));
     assert_eq!(inkless("\u{E001}", STACK), vec![0..3]);
     assert_eq!(inkless("\u{E002}", STACK), vec![0..3]);
 }
@@ -215,34 +253,50 @@ fn a_colrv1_glyph_is_judged_by_its_paint_not_its_base_outline() {
     let mut font_cx = context();
     assert_eq!(
         inkless_chars(&mut font_cx, "\u{E003}", STACK),
-        Vec::<Range<usize>>::new(),
+        by_painters(vec![], vec![0..3]),
         "COLRv1 paint over an empty base outline"
     );
     assert_eq!(
         inkless_chars(&mut font_cx, "\u{E004}", STACK),
-        Vec::<Range<usize>>::new(),
+        by_painters(vec![], vec![0..3]),
         "COLRv1 paint over a boxed base outline"
     );
     assert_eq!(
         inkless_chars(&mut font_cx, "\u{E000}", STACK),
-        Vec::<Range<usize>>::new(),
+        by_painters(vec![], vec![0..3]),
         "COLRv0 layer"
     );
 }
 
 /// A COLR glyph is ink only where the software COLR painter draws a pixel
 /// and Vello can be held to that pixel (`rinch_dom::ink`, "Ink"; the COLR
-/// fixture's script lists each glyph): a solid box (U+E100) and COLRv0
-/// layers (U+E110) are ink; a `clear` composite (U+E101), a collapsed
-/// transform (U+E103) and a clip box that misses the clip glyph (U+E104)
-/// draw nothing; a sweep gradient (U+E107, mirrored in Vello) and a blend
-/// mode (U+E10D, source-over in Vello) are not judged inked.
+/// fixture's script lists each glyph): a solid box (U+E100), COLRv0 layers
+/// (U+E110), a sweep gradient (U+E107) and a blend mode (U+E10D) are ink
+/// (Vello draws them to the spec since #3153, and is held to them since
+/// #3565); a `clear` composite (U+E101), a collapsed transform (U+E103) and
+/// a clip box that misses the clip glyph (U+E104) draw nothing; a sweep whose
+/// angles coincide (U+E12F) is ink, as both painters draw it since #3593; and
+/// a graph nested too deep for Vello's blend stack (U+E116) is not judged
+/// inked.
 #[test]
 fn a_colr_glyph_is_ink_only_where_both_painters_are_held_to_it() {
-    let text = "\u{E100}\u{E110}\u{E101}\u{E103}\u{E104}\u{E107}\u{E10D}";
+    let text = "\u{E100}\u{E110}\u{E101}\u{E103}\u{E104}\u{E107}\u{E10D}\u{E12F}\u{E116}";
     assert_eq!(
         inkless(text, COLR_STACK),
-        vec![6..9, 9..12, 12..15, 15..18, 18..21]
+        by_painters(
+            vec![6..9, 9..12, 12..15, 24..27],
+            vec![
+                0..3,
+                3..6,
+                6..9,
+                9..12,
+                12..15,
+                15..18,
+                18..21,
+                21..24,
+                24..27
+            ]
+        )
     );
 }
 
@@ -252,7 +306,10 @@ fn a_colr_glyph_is_ink_only_where_both_painters_are_held_to_it() {
 /// 16px. A query cannot say it is ink at every size.
 #[test]
 fn a_colr_glyph_the_painter_refuses_at_a_large_size_is_reported() {
-    assert_eq!(inkless("\u{E004}\u{E005}", STACK), vec![3..6]);
+    assert_eq!(
+        inkless("\u{E004}\u{E005}", STACK),
+        by_painters(vec![3..6], vec![0..3, 3..6])
+    );
 }
 
 /// The strike a painter draws a bitmap glyph from depends on the device size,
@@ -284,7 +341,9 @@ fn a_mask_strike_is_judged_as_each_painter_draws_it() {
     let mut font_cx = context();
     assert_eq!(
         inkless_chars(&mut font_cx, "\u{E013}\u{E014}\u{E015}\u{E016}", CBDT_STACK),
-        vec![0..3, 6..9, 9..12]
+        // Without the software painter only Vello is asked, and it draws the
+        // mask's ink over U+E013's empty outline.
+        by_bitmap_painters(vec![0..3, 6..9, 9..12], vec![6..9, 9..12])
     );
 }
 
@@ -297,7 +356,8 @@ fn an_sbix_dupe_of_a_blank_bitmap_is_reported_over_an_inked_outline() {
     let mut font_cx = context();
     assert_eq!(
         inkless_chars(&mut font_cx, "\u{E020}\u{E023}", SBIX_STACK),
-        vec![3..6]
+        // Without the software painter only Vello's box is asked: ink.
+        by_bitmap_painters(vec![3..6], vec![])
     );
 }
 

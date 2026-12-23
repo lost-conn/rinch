@@ -37,8 +37,8 @@ rinch = { git = "https://github.com/joeleaver/rinch.git", features = ["desktop",
 
 **What the features do:**
 - `"desktop"` — windowing, event loop, software renderer and the native menus. Required for desktop apps: it is `"windowing"` and `"native-menus"` together.
-- `"windowing"` — `"desktop"` without the native menus: an app that never shows an OS menu bar (a layer-shell panel, a borderless overlay, a game) takes this with `default-features = false`, and on Linux links no GTK 3 and no libxdo. A `Menu` set on its window is the in-document bar on every platform (see [Menus](menus.md#without-native-menus)).
-- `"native-menus"` — the OS menu bar (Windows, macOS) and the menus a tray shows, through muda; implies `"windowing"`. On Linux muda links GTK 3 and libxdo.
+- `"windowing"` — `"desktop"` without the native menus: an app that never shows an OS menu bar (a layer-shell panel, a borderless overlay, a game) takes this with `default-features = false`, and on Linux and the BSDs links no GTK 3. A `Menu` set on its window is the in-document bar on every platform (see [Menus](menus.md#without-native-menus)).
+- `"native-menus"` — the OS menu bar (Windows, macOS) and the menus a tray shows, through muda; implies `"windowing"`. On Linux and the BSDs muda links GTK 3.
 - `"components"` — the 60+ component library (Button, TextInput, Modal, etc.).
 - `"theme"` — CSS variable generation, color palettes, dark mode. Auto-enabled by `"components"`.
 - `"gpu"` — adds GPU rendering via Vello/wgpu beside the software renderer; the window uses the GPU and falls back to software when it will not start or is only a software driver such as lavapipe (see [Rendering Backends](windows.md#rendering-backends)). It is `"desktop"` and `"gpu-renderer"` together, and **on by default**: the dependency above has it.
@@ -59,11 +59,22 @@ rinch = { git = "https://github.com/joeleaver/rinch.git", default-features = fal
 A GPU build can also be kept off the GPU at run time, with
 `RINCH_RENDERER=software` or `App::renderer(Renderer::Software)`.
 
-**No `[patch]` lines at all.** rinch depends on crates.io wgpu 30, on Vello
-0.11 from `joeleaver/vello-fork` and on winit 0.31.0-beta.4 from
-`joeleaver/winit-fork`, each fork at a pinned rev, as ordinary dependencies, so
-an app copies no patch for any of them. Delete any old `[patch.crates-io]`
-lines for winit (`winit`, `winit-core`, `winit-common`, `winit-wayland`,
+**No `[patch]` lines are required.** rinch depends on crates.io wgpu 30, on Vello
+0.11 from `joeleaver/vello-fork`, on winit 0.31.0-beta.4 from
+`joeleaver/winit-fork` and on Stylo 0.22.0 from `joeleaver/stylo-fork`, each
+fork at a pinned rev, as ordinary dependencies, so an app copies no patch for
+any of them. One line is optional: `rinch-html`'s `css-inline` depends on
+crates.io's `selectors` 0.41, so without it your build compiles `selectors`
+and `servo_arc` twice (no type crosses between the two copies, so nothing
+breaks). To build them once, copy rinch's own entry, with the rev from
+rinch's root `Cargo.toml`:
+
+```toml
+[patch.crates-io]
+selectors = { git = "https://github.com/joeleaver/stylo-fork", rev = "7456f6cbb3141d8c5c0e019a765eb800c1f23a77" }
+```
+
+Delete any other old `[patch.crates-io]` lines: those for winit (`winit`, `winit-core`, `winit-common`, `winit-wayland`,
 `winit-x11`, `dpi`) and for wgpu (`wgpu`, `wgpu-core`, `wgpu-hal`,
 `wgpu-types`, `naga`): the winit ones now point Cargo at a branch rinch no
 longer uses. Use `rinch::wgpu` and `rinch::vello` rather than a `wgpu`/`vello`

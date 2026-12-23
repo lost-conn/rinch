@@ -62,6 +62,8 @@
 
 mod atom_cache;
 mod atoms;
+mod attr_value;
+mod depth;
 pub mod error;
 pub mod parked;
 pub mod plugin;
@@ -97,8 +99,8 @@ mod table;
 /// as a compile error in *their* tree, which is the worst place to find out.
 ///
 /// It has been lost once already. Moving the broadcast delta to an observer-fed outbox
-/// (#190) introduced both an `Rc<RefCell<_>>` queue and yrs's `Subscription`, which is
-/// only `Send` with yrs's `sync` feature. Hence the queue is an `Arc<Mutex<_>>` and that
+/// (#190) introduced both an `Rc<RefCell<_>>` queue and a yrs observer held by the
+/// document, which is only `Send` with yrs's `sync` feature. Hence the queue is an `Arc<Mutex<_>>` and that
 /// feature is on — and hence this assertion, which stops the crate compiling if either
 /// ever regresses.
 const _: fn() = || {

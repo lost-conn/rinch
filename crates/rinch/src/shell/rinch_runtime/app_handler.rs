@@ -6,13 +6,23 @@ use super::*;
 impl ApplicationHandler for RinchRuntime {
     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
         event_loop.set_control_flow(ControlFlow::Wait);
+        // The system's colour scheme where winit reads it (macOS, Windows;
+        // `None` on Linux, which reads the desktop portal), before the first
+        // window is made, so it opens in it (#3277).
+        if let Some(theme) = event_loop.system_theme() {
+            crate::color_scheme::set_system_color_scheme_here(Some(
+                crate::color_scheme::from_winit(theme),
+            ));
+        }
         // The outputs, before the window's first render reads them (#2414).
         crate::shell::outputs::publish(event_loop);
+        let on_wayland = crate::shell::overlay_window::Backend::of(event_loop)
+            == crate::shell::overlay_window::Backend::Wayland;
         // Popup windows: on Wayland (#2552).
-        crate::popup::set_supported(
-            crate::shell::overlay_window::Backend::of(event_loop)
-                == crate::shell::overlay_window::Backend::Wayland,
-        );
+        crate::popup::set_supported(on_wayland);
+        // Whether a tray click waits for its activation token (#3626).
+        #[cfg(all(feature = "system-tray", freedesktop))]
+        crate::tray::set_event_loop_on_wayland(on_wayland);
         // Whether the compositor paces Fifo itself (`wp_fifo_v1`), before
         // any window presents (#2669).
         #[cfg(feature = "gpu-renderer")]
@@ -26,6 +36,12 @@ impl ApplicationHandler for RinchRuntime {
         if creates_window_on_surfaces(self.main.window.is_some(), self.main.app.doc.is_some()) {
             self.create_window(event_loop);
         }
+    }
+
+    fn new_events(&mut self, _event_loop: &dyn ActiveEventLoop, _cause: winit::event::StartCause) {
+        // When the turn began: what decides whether a missed release the OS
+        // reported is confirmed by the end of it (#381, `release_watch`).
+        self.note_turn_started();
     }
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
@@ -69,9 +85,11 @@ impl ApplicationHandler for RinchRuntime {
         for role in self.roles() {
             let w = self.w(role);
             if w.app.wake_wants_frame(deferred_ran.contains(&role)) {
-                if let Some(w) = &w.window {
-                    w.request_redraw();
-                }
+                // An app's frame, paced on the software renderer like the
+                // ones its turns ask for (#3317): a timer or a thread
+                // waking it faster than the display would draw unseen
+                // frames, and step outside the refresh grid.
+                w.request_frame();
             } else if let Some(renderer) = &mut w.soft_renderer {
                 // A software window idle for its period gives its buffers
                 // back (#2843); the timer that woke the loop for it is one of
@@ -120,6 +138,12 @@ impl ApplicationHandler for RinchRuntime {
         let Some(role) = self.role_of(window_id) else {
             return;
         };
+        // A precision touchpad's scrolls come through DirectManipulation
+        // (#3658), set up on the window's first event.
+        #[cfg(target_os = "windows")]
+        if let Some(w) = &self.w(role).window {
+            super::windows_touchpad::ensure(&*w.window);
+        }
         self.window_event_for(role, event_loop, event);
         self.settle_closes(event_loop);
     }
@@ -135,6 +159,12 @@ impl ApplicationHandler for RinchRuntime {
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        // The touchpad's scrolls DirectManipulation reported in this turn's
+        // window procedures, as the winit events they stand for (#3658).
+        #[cfg(target_os = "windows")]
+        for (window_id, event) in super::windows_touchpad::take_events() {
+            self.window_event(event_loop, window_id, event);
+        }
         // A rebuild after a device loss tries again at its time (#1788): the
         // wake it armed lands here.
         #[cfg(feature = "gpu-renderer")]
@@ -144,6 +174,9 @@ impl ApplicationHandler for RinchRuntime {
         self.flush_pointer_motion(event_loop);
         for role in self.roles() {
             self.w(role).restore_held_pointer_move();
+            // A mouse press whose release the OS saw and the window was never
+            // sent ends here, on the turn's last move (#381).
+            self.judge_missed_release(role, event_loop);
             self.flush_pointer_move(role, event_loop);
         }
         self.keep_prepared();

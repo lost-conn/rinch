@@ -11,6 +11,7 @@
 
 mod support;
 
+mod any_depth_3640;
 mod atom_attr_merge;
 mod atom_identity_differential;
 mod atom_identity_identical_pictures;
@@ -18,9 +19,12 @@ mod blockquote;
 mod code_block_newline_2993;
 mod code_block_retype_1227;
 mod collab;
+mod concurrent_depth_3499;
+mod depth_3475;
 mod embed;
 mod fuzz;
 mod image_attrs;
+mod int_attr_range_3335;
 mod one_block_value_match;
 mod parked;
 mod poison;
@@ -42,8 +46,5 @@ mod undo_among_peers_1249;
 
 #[test]
 fn every_file_is_a_module() {
-    support::program_modules::assert_every_file_is_a_module(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it"),
-        32,
-    );
+    rinch_core::test_program::assert_every_file_is_a_module(env!("CARGO_MANIFEST_DIR"), 32);
 }

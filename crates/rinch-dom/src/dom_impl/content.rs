@@ -8,6 +8,7 @@ use crate::node::RawNodeId;
 use crate::node::{DirtyFlags, Node, NodeKind};
 
 use super::RinchDocument;
+use super::clear_children::Cleared;
 
 impl DomContent for RinchDocument {
     fn set_text_content(&mut self, node: NodeId, text: &str) {
@@ -52,6 +53,12 @@ impl DomContent for RinchDocument {
                     return self.set_text_content(NodeId(only), text);
                 }
             }
+        }
+        // A write whose box can be checked marks nothing in Taffy: the next
+        // resolve lays out above it only if its sizes changed (#3313).
+        self.tree.note_a11y_attrs(n);
+        if self.write_text_checked(n, text) {
+            return;
         }
         // Past the no-op return: an identical write moves nothing, and must
         // not leave the next pointer move with a cold hit cache.
@@ -114,10 +121,10 @@ impl DomContent for RinchDocument {
         let replaces_children = self.tree.nodes[n].is_element();
         match &mut self.tree.nodes[n].kind {
             NodeKind::Text(t) => {
-                t.content = text.to_string();
+                t.set_content(text);
                 // A text leaf's measure reads the text off the node
                 // (`TextMeasure::of`), so its leaf only needs re-measuring.
-                if let Some(taffy_id) = self.tree.nodes[n].taffy_id {
+                if let Some(taffy_id) = self.tree.taffy.taffy_of_node(n) {
                     let _ = self.tree.taffy.mark_dirty(taffy_id);
                 }
             }
@@ -130,43 +137,10 @@ impl DomContent for RinchDocument {
                 // text child in their place. Its generated `::before` /
                 // `::after` boxes stay (#1630): they are not DOM children, and
                 // nothing would make them again until the element is next
-                // cascaded.
-                let (lo, hi) = self.own_children_range(n);
-                let old_children: Vec<_> = self.tree.nodes[n].children[lo..hi].to_vec();
-                for child in old_children {
-                    // Its pixels are recorded and its painted state forgotten
-                    // while it is still under the parent it was painted under,
-                    // as `remove_node` does (#966).
-                    self.mark_subtree_paint_dirty(child);
-                    self.tree.nodes[child].parent = None;
-                    // The fourth detach route, and the one that does not look
-                    // like one (#699). These children are orphaned but **not
-                    // freed** — unlike `set_inner_html`, which reaches
-                    // `NodeTree::remove_subtree` and drops the slab entry along
-                    // with both animation maps — so a handle app code still
-                    // holds stays alive, styled, and transitioning.
-                    self.detach_subtree_styles(child);
-                    // And it leaves its inline-formatting state behind, as
-                    // `remove_child` and the moves do (#1073). The orphans'
-                    // `ifc_root` marks are what every IFC consumer reads: left
-                    // in place, the orphaned roots stayed roots, the next
-                    // layout shaped them (#1069) and sized their atomic
-                    // inlines (#1040), for a subtree nothing paints. Attaching
-                    // the subtree again seeds a structural pass that marks it.
-                    // The two dirty sets are not scrubbed, for the same reason
-                    // `remove_child` does not: both are drained by the next
-                    // layout, and every consumer that measures or shapes asks
-                    // for a mark first — an atomic inline its own `ifc_root`,
-                    // a text root a marked child.
-                    self.clear_ifc_root_recursive(child);
-                    // Remove each child's contribution from taffy — for a
-                    // spliced `display: contents` child that is its
-                    // children's slots, not its own id (#517)
-                    if let Some(parent_taffy) = self.tree.nodes[n].taffy_id {
-                        self.taffy_detach_contribution(parent_taffy, child);
-                    }
-                }
-                self.tree.nodes[n].children.drain(lo..hi);
+                // cascaded. The children are orphaned, not freed, unlike
+                // `set_inner_html`'s (#699).
+                self.clear_own_children(n, Cleared::Orphaned);
+                let (lo, _) = self.own_children_range(n);
                 // Create text child with taffy node and context
                 let text_id = self.tree.nodes.vacant_key();
                 let mut text_node = Node::text(text_id, text, self.tree.guard.clone());
@@ -175,6 +149,7 @@ impl DomContent for RinchDocument {
                 // gives it a leaf only if Taffy may lay it out (`text_leaf.rs`).
                 self.tree.nodes.insert(text_node);
                 self.tree.nodes[n].children.insert(lo, text_id);
+                self.tree.note_a11y_children(n);
                 self.tree.seed_ifc(n, IfcSeed::Children);
             }
         }
@@ -209,6 +184,11 @@ impl DomContent for RinchDocument {
         // selector name. In SVG content it is case-sensitive and kept verbatim.
         let folded = crate::attr_name::fold_attribute_name(self.tree.nodes[node.0].tag(), name);
         let name: &str = &folded;
+        // The app's own `value` write is the input's default value again
+        // (`Node::write_live_value`), the same value included.
+        if name == "value" {
+            self.tree.nodes[node.0].set_authored_value(None);
+        }
         // A read-only text selection is measured from the glyphs, by the
         // damage walks as well as by paint: an evicted root's are shaped
         // again first, and it is not evicted while it carries one.
@@ -232,6 +212,7 @@ impl DomContent for RinchDocument {
         }
         // Past the no-op return, like `set_text_content`'s.
         self.tree.hit_cache.invalidate();
+        self.tree.note_a11y_attrs(node.0);
 
         // An `<option>`'s selectedness moves on the *transition* into the
         // `selected` attribute, never on a re-write of one already there — the
@@ -251,29 +232,36 @@ impl DomContent for RinchDocument {
         // its caret at the end, as a browser's value setter does (issue
         // #1678; rinch-web writes through that setter). The focused field's
         // own selection is the runtime's, synced with each edit.
-        let value_before = (name == "value"
+        // Decided before the write, from the old value in place and the new
+        // one sanitized from `value`, so neither is copied (#3492): the UTF-16
+        // length of the new value when the write changes it.
+        let caret_to_end = (name == "value"
             && crate::form_control::has_text_selection(&self.tree.nodes[node.0])
             && self.tree.nodes[node.0].attributes().get("data-focused") != Some("true"))
         .then(|| {
-            crate::form_control::control_value(&self.tree.nodes, node.0)
-                .unwrap_or_default()
-                .into_owned()
-        });
+            let after = crate::form_control::control_value_with(&self.tree.nodes[node.0], value);
+            let before =
+                crate::form_control::control_value(&self.tree.nodes, node.0).unwrap_or_default();
+            (after != before).then(|| after.encode_utf16().count())
+        })
+        .flatten();
         // Before the write: the invalidation snapshot holds the old value.
         self.note_attribute_change(node.0, name);
+        if name == "src" {
+            self.tree.note_src_replaced(node.0, Some(value));
+        }
         self.tree.nodes[node.0].write_attribute(name, value);
-        if let Some(before) = value_before {
-            let after =
-                crate::form_control::control_value(&self.tree.nodes, node.0).unwrap_or_default();
-            if after != before {
-                // It overrides a selection set before it, posted or not.
-                rinch_core::cancel_pending_text_selection_request(self.doc_key, node.0);
-                let len = after.encode_utf16().count();
-                self.tree.interaction.text_selections.insert(
-                    node.0,
-                    (len, len, rinch_core::dom::SelectionDirection::Forward),
-                );
-            }
+        // A class of a component sheet's block installs that sheet (#3315).
+        if name == "class" {
+            self.note_component_classes(value);
+        }
+        if let Some(len) = caret_to_end {
+            // It overrides a selection set before it, posted or not.
+            rinch_core::cancel_pending_text_selection_request(self.doc_key, node.0);
+            self.tree.interaction.text_selections.insert(
+                node.0,
+                (len, len, rinch_core::dom::SelectionDirection::Forward),
+            );
         }
         if selects_this_option {
             crate::select::set_option_selectedness(&mut self.tree, node.0, true);
@@ -349,6 +337,9 @@ impl DomContent for RinchDocument {
         // never turn one off again.
         let folded = crate::attr_name::fold_attribute_name(self.tree.nodes[node.0].tag(), name);
         let name: &str = &folded;
+        if name == "value" {
+            self.tree.nodes[node.0].set_authored_value(None);
+        }
 
         // Removing an attribute the node does not carry changes nothing, so it
         // costs nothing: everything below invalidates this node's style and its
@@ -378,6 +369,7 @@ impl DomContent for RinchDocument {
             && self.tree.nodes[node.0].tag() == Some("textarea")
         {
             self.tree.nodes[node.0].value_dirty = true;
+            self.tree.note_a11y_attrs(node.0);
             if !self.tree.nodes[node.0].attributes().contains_key(name) {
                 // What the field shows went from its children to `""`; no
                 // attribute changed, so no selector can see it.
@@ -391,6 +383,7 @@ impl DomContent for RinchDocument {
         }
         // Past the no-op return, like `set_attribute`'s.
         self.tree.hit_cache.invalidate();
+        self.tree.note_a11y_attrs(node.0);
         // The option is losing a `selected` it really carries (#692). The early
         // return above already guarantees the attribute is present, so this
         // clause only has to decide that the node is an `<option>`.
@@ -406,6 +399,9 @@ impl DomContent for RinchDocument {
         }
         // Before the erase, as in `set_attribute`.
         self.note_attribute_change(node.0, name);
+        if name == "src" {
+            self.tree.note_src_replaced(node.0, None);
+        }
         self.tree.nodes[node.0].erase_attribute(name);
         // Losing the attribute deselects the option (#692). Nothing takes its
         // place: with no option selected, `resolve_select_model` falls to its
@@ -458,6 +454,15 @@ impl DomContent for RinchDocument {
         n.attributes().get(folded.as_ref()).map(str::to_owned)
     }
 
+    /// `get_attribute`'s answer, folded the same way, lent from the node.
+    fn with_attribute(&self, node: NodeId, name: &str, read: &mut dyn FnMut(Option<&str>)) {
+        let value = self.tree.nodes.get(node.0).and_then(|n| {
+            let folded = crate::attr_name::fold_attribute_name(n.tag(), name);
+            n.attributes().get(folded.as_ref())
+        });
+        read(value);
+    }
+
     /// The `value` attribute, as the trait's default answers — except that a
     /// `<textarea>` with none answers its text children, its default value
     /// (#1159), and an `<input>` answers it sanitized for its type (line
@@ -500,6 +505,15 @@ impl DomContent for RinchDocument {
         }
         // Anything this can move invalidates the hit tester's memo.
         self.tree.hit_cache.invalidate();
+        // The no-op skip below, decided before the merge allocates where the
+        // attribute already holds every value written (#3389).
+        if self.tree.nodes[node.0]
+            .attributes()
+            .get("style")
+            .is_some_and(|style| super::style_no_op::write_leaves_style_as_is(style, properties))
+        {
+            return;
+        }
         // Merge into the inline style attribute and parse it once; both paths
         // below store exactly this string and this declaration block.
         let style_str = self.merged_inline_style(node.0, properties);
@@ -579,7 +593,7 @@ impl RinchDocument {
     /// span (#1128). Past the option, only `<optgroup>` may stand between it
     /// and the select. In a document that has never created an `<option>`
     /// this returns at once; otherwise it walks the node's ancestors.
-    pub(super) fn note_select_content_changed(&mut self, node: RawNodeId) {
+    pub(crate) fn note_select_content_changed(&mut self, node: RawNodeId) {
         if self.tree.counts.option_elements == 0 {
             return;
         }

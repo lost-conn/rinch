@@ -4,7 +4,18 @@ Read this page when your task touches: clip predicate/shape, clip chains, stacki
 
 Moved verbatim from `CLAUDE.md` on 2026-10-22 (the index there points here). New mechanism notes for this area go on this page, not in `CLAUDE.md`. A code comment that cites a `CLAUDE.md` section by name means a section now on one of these pages: `grep -rn '<name>' docs/internals/`.
 
-**A `0x0` box paints its descendants** (#1696): `paint_node` walks a box zero in both dimensions as it walks one zero in one (#142) — its origin, transform, opacity and stacking context are kept, its own inline content (text, atomic inlines such as an unpositioned `inline-block` marker) and its children are drawn, its own `overflow` clip is pushed, and only its background, border, shadow and outline are not drawn (nor is its colour-overlay `filter` approximation applied to what overflows it, #1701; a `filter` that moves pixels is, since its raster holds the whole subtree, #2719). It used to return without visiting the children, so a `0x0` stacking context (the `Editor` overlay slot) drew none of its descendants and a `0x0` box's in-flow content was never drawn; only a positioned descendant of a non-stacking `0x0` box, hoisted to an outer sequence, was. A `0x0` box that clips on both axes clips to nothing, so its subtree is not walked (`zero_clip_hides_subtree`) unless it is a stacking context holding a `position: fixed` descendant, or an absolute one it does not contain. `display: none` is decided by `display`, not size; an `<svg>` or `<img>` is not walked (`zero_box_paints_children`). Pins: `rinch-dom/tests/it/scroll_and_transforms/zero_box_descendants_1696_tests.rs`, `review_1699_probes.rs` (Chrome 155 ink counts), `rinch/src/app/zero_box_overlay_1696_tests.rs`.
+**A `0x0` box paints its descendants** (#1696): `paint_node` walks a box zero in both dimensions as it walks one zero in one (#142) — its origin, transform, opacity and stacking context are kept, its own inline content (text, atomic inlines such as an unpositioned `inline-block` marker) and its children are drawn, its own `overflow` clip is pushed, and only its background, border, shadow and outline are not drawn (nor is its colour-overlay `filter` approximation applied to what overflows it, #1701; a `filter` that moves pixels is, since its raster holds the whole subtree, #2719). It used to return without visiting the children, so a `0x0` stacking context (the `Editor` overlay slot) drew none of its descendants and a `0x0` box's in-flow content was never drawn; only a positioned descendant of a non-stacking `0x0` box, hoisted to an outer sequence, was. A `0x0` box that clips on both axes clips to nothing, so its subtree is not walked (`zero_clip_hides_subtree`) unless it is a stacking context holding a `position: fixed` descendant, or an absolute one it does not contain. `display: none` is decided by `display`, not size; an `<svg>` or `<img>` is not walked (`zero_box_paints_children`). Pins: `rinch-dom/tests/it/scroll_and_transforms/zero_box_descendants_1696_tests.rs`, `review_1699_probes.rs` (Chrome 155 ink counts), `rinch/src/app/tests/zero_box_overlay_1696_tests.rs`.
+
+**`html { display: none }` hides the whole document** (#3500), as in Chrome.
+Paint and hit testing start at `<body>`, whose own `display` is not `none`; what
+hides it is the layout read-back, which zeroes a hidden subtree from `<html>`
+down (`read_layout_results`, the zeroing #543 relies on), and the text leaves'
+and damage owners' ancestor walks, which reach `<html>`. `<html>`'s Taffy style
+never changes, so a restyle across `none` owes that read-back a layout nothing
+else asks for: the style sync sets `layout_dirty` for it
+(`style_resolution/taffy_sync/root_element.rs`). It used to leave every box in
+place, painted and clickable. Pins: `root_element_viewport_3500_3501_tests.rs`
+(rinch-dom), `html_root_viewport_3500_3501.rs` (rinch).
 
 **Overflow clipping.** One predicate — `Node::clips_overflow()`, "either axis is
 not `visible`, and the box is neither a non-atomic `display: inline` element nor
@@ -112,7 +123,7 @@ rows, are culled too. A box with nothing in its box tree builds no paint
 sequence. Pins: `rinch-dom/tests/it/clip_damage_and_culling/positioned_row_cull_1719_tests.rs` (pixels
 against an oracle, scrolled four ways, full and partial repaints),
 `perf_regression_scenarios::*rows_paint_the_rows_on_screen`,
-`perf_regression_tests::a_scrolled_open_tree_paints_the_rows_on_screen` (the
+`perf_regression_tests::scroll::a_scrolled_open_tree_paints_the_rows_on_screen` (the
 real `Tree`, 363 open rows: 604 → 172 visits). The ink margin is the window cull's
 policy, with its known loss: ink cast more than 64 CSS px from a box that sits
 outside a clip is not drawn back into it.
@@ -338,7 +349,7 @@ cull nor hit testing's flow-extent prune skipped one — 300 rows in a 400px
 scroller cost `PaintNodesVisited` 24 → 303 and `StackingOrderBuilds` 2 → 313
 on a wheel notch, `HitTestNodesVisited` 4 → 285 on a warm pointer move,
 against the `transform: none` twin. #1719 culls and prunes such rows (24, 2,
-2: `perf_regression_tests::identity_transform_rows_cost_what_any_stacking_context_costs`);
+2: `perf_regression_tests::stacking_contexts::identity_transform_rows_cost_what_any_stacking_context_costs`);
 a stacking context whose subtree hoists something, or a non-identity
 transform (inverted on entry), is still entered by the hit test. So a component's
 resting state says `transform: none`, not `scale(1)` / `translateY(0)` /
@@ -762,7 +773,7 @@ grown by the largest padding and border reaches the point are read
 (`FragmentLines::of_lines`) and only the elements on them are measured. A
 paragraph of 1000 padded links: 1.35 ms → 63 µs per call off a glyph
 (release), 1000 bare links 76 → 15 µs. Bench: `rinch-bench`'s
-`pointer_move_inline`. Pin: `rinch/src/app/inline_hover_2648_tests.rs`
+`pointer_move_inline`. Pin: `rinch/src/app/tests/inline_hover_2648_tests.rs`
 (105 moves and 7 presses against Chrome 157, driven by real mouse input).
 Not matched: in an inline element's padding with `cursor: auto` Chrome shows
 the arrow (no text is under the pointer), rinch the I-beam.
@@ -796,7 +807,7 @@ full.) A new scroll-offset writer that changes nothing else should use
 The wheel arm runs **one** hit test for both the render-surface check and the
 scroll routing. Measured on 500 rows: the second and later notches went from 2
 hit tests and 493 extents to 1 and 0
-(`perf_regression_tests::a_second_wheel_notch_recomputes_no_extent`); the first
+(`perf_regression_tests::scroll::a_second_wheel_notch_recomputes_no_extent`); the first
 notch after a layout still finds the cache cold (498).
 `prune_tests::nested_scrollers_scrolled_one_at_a_time_hit_identically` and
 `a_resize_that_moves_percentage_boxes_drops_the_memo` are its oracles.
@@ -822,7 +833,7 @@ reads back 9.6), the last fraction of a device pixel of a range that is not on
 the grid is unreachable, and a display-scale change re-snaps every offset
 (`NodeTree::resnap_scroll_offsets`, from `RinchApp::set_device_pixel_ratio`). Pins:
 `rinch-dom/tests/it/scroll_and_transforms/scroll_device_snap_1543_tests.rs` (rigid shift, pixel by
-pixel, at 100/125/150%), `app/scroll_device_snap_1543_tests.rs`.
+pixel, at 100/125/150%), `app/tests/scroll_device_snap_1543_tests.rs`.
 
 **Two behaviour changes that follow from the rules, are CSS-correct, and will
 still surprise someone.**
@@ -922,13 +933,15 @@ what happens. Hoisted to the body it would have sat at 199 against the *layer's*
 comments' mechanism wrong.
 
 **Key files:**
-- `crates/rinch-dom/src/stacking.rs` — the paint sequence and the clip chain
+- `crates/rinch-dom/src/stacking/` — the paint sequence and the clip chain
 - `crates/rinch-dom/src/paint/clip.rs` — the clip predicate and shape
 - `crates/rinch-dom/src/paint/painter.rs` — Abstract `Painter` trait
-- `crates/rinch-dom/src/paint/vello_painter.rs` — GPU backend
-- `crates/rinch-dom/src/paint/skia_painter.rs` — Software backend
-- `crates/rinch-dom/src/paint/mod.rs` — `paint_document()`, dirty region computation, subtree pruning
-- `crates/rinch/src/app/mod.rs` — `build_scene()` (GPU) / `build_pixels()` (software)
+- `crates/rinch-dom/src/paint/vello_painter/` — GPU backend
+- `crates/rinch-dom/src/paint/skia_painter/` — Software backend
+- `crates/rinch-dom/src/paint/document.rs` — `paint_document()`; `paint/mod.rs` — `paint_node`
+- `crates/rinch-dom/src/paint/dirty_region.rs`, `damage_walk.rs`, `damage_reach.rs` — dirty region computation
+- `crates/rinch-dom/src/paint/paint_cull.rs`, `zero_box.rs` — subtree pruning
+- `crates/rinch/src/app/scene_build.rs` — `build_scene()` (GPU); `app/software_frame.rs` — `build_pixels()` (software)
 
 ## What a frame asks Vello for
 

@@ -386,7 +386,7 @@ fn the_text_like_types_are_measured_and_a_checkbox_is_not() {
     assert_eq!(height(&doc, number), 20.0, "Chrome 153: 20");
     assert_eq!(height(&doc, text), 20.0);
     let measured = |doc: &RinchDocument, id: NodeId| {
-        let t = doc.tree.get(id.0).unwrap().taffy_id.unwrap();
+        let t = doc.tree.taffy.taffy_of_node(id.0).unwrap();
         matches!(
             doc.tree.taffy.get_node_context(t),
             Some(rinch_dom::node::NodeContext::FormControl { .. })
@@ -463,8 +463,7 @@ fn a_blockified_br_is_one_line() {
 /// their own. Chrome 153 at `line-height: 20px`: an invalid `type="foo"` is 20
 /// (HTML's invalid-value default is Text), `TEXT` is 20 (the attribute is
 /// case-insensitive), the button types and `file` are 20, and the date/time
-/// family 22 — rinch gives those the 20px line, leaving Chrome's 2px of
-/// internal padding unmodelled (PR #1152 review, F3).
+/// family 22: the line and its edit box's 1px above and below (#3791).
 #[test]
 fn every_input_type_but_six_is_a_line() {
     let mut doc = RinchDocument::new();
@@ -499,18 +498,18 @@ fn every_input_type_but_six_is_a_line() {
     for (t, i) in ids {
         let h = height(&doc, i);
         if matches!(t, "date" | "time") {
-            // Chrome 153: 22. rinch gives the one line and not Chrome's 2px of
-            // internal padding; the pin is that it is a line, not 0.
-            assert!((20.0..=22.0).contains(&h), "type={t}: one line, got {h}");
+            assert_eq!(h, 22.0, "type={t}: Chrome 153: 22");
         } else {
             assert_eq!(h, 20.0, "type={t}: Chrome 153: 20");
         }
     }
     // Chrome sizes these itself (13, 16, 27, the image's; `hidden` is
-    // `display: none` there); rinch models none of it, and must not hand them a
-    // text line instead — `hidden` here is forced to `display: block`.
+    // `display: none` there). rinch must not hand them a text line instead —
+    // `hidden` here is forced to `display: block`. It models only the range's
+    // own size, a 16px track (#3738); the rest are 0.
     for (t, i) in none {
-        assert_eq!(height(&doc, i), 0.0, "type={t}: not a text line");
+        let want = if t == "range" { 16.0 } else { 0.0 };
+        assert_eq!(height(&doc, i), want, "type={t}: not a text line");
     }
 }
 

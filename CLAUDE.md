@@ -15,18 +15,22 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom (
 **Design philosophy:** declarative UI with fine-grained reactivity. A component function runs **once**; the `rsx!` macro generates DOM construction code, and `{|| expr}` closures become Effects that update single nodes. There are no re-renders.
 
 Load-bearing dependency facts (detail and history in `docs/internals/dependencies.md`):
-- **Taffy 0.14 from `joeleaver/taffy-fork` at a pinned rev** (#2080: a leaf's measure gets the float context, `compute_layout_with_block_measure`; a dependency, not a patch), declared in one place, `crates/rinch-dom/Cargo.toml`; its `[dependencies]` and `[dev-dependencies]` lines must agree, features included (four default features stay off, `float_layout` is on). See `docs/internals/dependencies.md` "Taffy Fork".
+- **Taffy 0.14 from `joeleaver/taffy-fork` at a pinned rev** (#2080: a leaf's measure gets the float context, `compute_layout_with_block_measure`; a dependency, not a patch), declared in one place, `crates/rinch-dom/Cargo.toml`; its `[dependencies]` and `[dev-dependencies]` lines must agree, features included (four default features stay off, `float_layout` is on), except the dev-dependency's `taffy_tree`, for the test oracle only: rinch-dom keeps no `TaffyTree`. See `docs/internals/dependencies.md` "Taffy Fork".
 - **parley 0.12.0 from `joeleaver/parley-fork` at a pinned rev** (a dependency, not a patch; `rinch`'s `parlance` pins the same rev; see `docs/internals/dependencies.md` "Parley Fork") with `features = ["complex-scripts", "bytemuck"]`; `complex-scripts` must stay on (without it Thai/Lao/Khmer/Burmese text has no line breaks). `parley::Glyph::y` is Y-down.
 - **skrifa 0.44**, the version parley uses; move it with any parley bump.
 - **wgpu 30** (crates.io) and **Vello 0.11 from `joeleaver/vello-fork` at a pinned rev** (#1955, image-atlas fixes; a dependency, not a patch). Apps use `rinch::wgpu` and `rinch::vello`. See `docs/internals/app-and-windows.md` "Vello Fork".
-- **winit 0.31.0-beta.4 from `joeleaver/winit-fork` at a pinned rev** (#1962, the layer-shell role; a dependency, no `[patch]` lines anywhere). See `docs/internals/app-and-windows.md` "winit Fork".
+- **Stylo 0.22.0 (with `selectors` 0.41.0 and `servo_arc` 0.5.0) from `joeleaver/stylo-fork` at a pinned rev**, every Stylo-family crate from that one checkout (root `Cargo.toml`; `[patch.crates-io]` names only `selectors`, for css-inline). See `docs/internals/dependencies.md` "Stylo Fork".
+- **winit 0.31.0-beta.4 from `joeleaver/winit-fork` at a pinned rev** (#1962, the layer-shell role; a dependency, not a `[patch]`). See `docs/internals/app-and-windows.md` "winit Fork".
+- **yrs 0.28.2 from `joeleaver/yrs-fork` at a pinned rev** (#3485: deleting and garbage-collecting nested shared types iterate, so a peer's deep nesting cannot overflow the stack; a dependency, not a patch), one `[workspace.dependencies]` line. See `docs/internals/dependencies.md` "yrs Fork".
+- **tiny-skia 0.12.0 from `joeleaver/tiny-skia-fork` at a pinned rev** in `rinch-dom` (#3314, masks with an origin, so clip masks are clip-sized; a dependency, not a patch). resvg and sctk-adwaita keep crates.io's copy; no type crosses between the two. See `docs/internals/dependencies.md` "tiny-skia Fork".
+- **webrtc-rs 0.21.1 (`webrtc` and `rtc`) from `joeleaver/webrtc-fork` at a pinned rev**, whose `rtc` submodule is `joeleaver/rtc-fork` (#3267, a stopped transceiver on port 0; a dependency, not a patch). Both lines name the same repository and rev, so there is one `rtc`. See `docs/internals/dependencies.md` "webrtc-rs Forks".
 
 ## Where the detail lives
 
 | Page (`docs/internals/`) | Read it when your task touches |
 |---|---|
-| `dependencies.md` | Taffy/Parley/skrifa pins and traps, line breaking, white space, tabs, NBSP, justify, text-overflow |
-| `components.md` | the Tabler icon system, components' icon props, `List`/`Stepper`/`RadioGroup` container defaults, `on_child_inserted`/`on_child_removed` |
+| `dependencies.md` | Taffy/Parley/skrifa/yrs pins and traps, line breaking, white space, tabs, NBSP, justify, text-overflow |
+| `components.md` | the Tabler icon system, components' icon props, `List`/`Stepper`/`RadioGroup` container defaults, `on_child_inserted`/`on_child_removed`, the `Slider` |
 | `app-and-windows.md` | the `App` builder, app-bundled fonts, Wayland `app_id`, transparent/borderless windows, resize handles, `BorderlessWindow`, window control, hide/show geometry, activation tokens, overlay windows, window levels, layer shell, the winit fork, the Vello fork (and the removed wgpu fork) |
 | `state-and-threading.md` | Signal/Memo/stores/context, memo equality cut-off, event handlers as batches, effect flushing, `note_host_change`, cross-thread `send`, the main-callback queue |
 | `menus.md` | `Menu`/`MenuItem`, checkbox/radio items, callback lifetime, shortcut parsing and layout matching, the DOM menu bar, built-in shortcuts |
@@ -47,6 +51,8 @@ Load-bearing dependency facts (detail and history in `docs/internals/dependencie
 | `spellcheck.md` | `rinch-spell` (#2862): the `SpellChecker` trait, the spellbook Hunspell backend, dictionary loading and system discovery, word segmentation and skip rules, the personal dictionary and session ignores |
 | `html-cleaning.md` | `rinch-html`'s `clean` pipeline, `Policy::allow`/`AllowList`, carried attributes and why they are renamed after ammonia, `<pre>` newlines through re-serializing |
 | `memory.md` | how much memory rinch holds and who holds it, the memory probe (`examples/mem-probe`), caches that must stay bounded, the ranked memory fixes |
+| `memory-gpu.md` | the GPU renderer's resident memory, VRAM and GTT, the probe's `monitor` scene, attributing VRAM (`bo-trace`), Vello's compute passes, the shader-compile threads' arenas, rinch against the same window in GTK 4 and Qt 6 |
+| `accessibility.md` | the window's AccessKit tree (`rinch-a11y`): the change recorder, roles, names, states, ids, editors merged in, its consumer-based tests |
 | `ci.md` | GitHub Actions workflows, the per-PR/landing/release tiers and required checks, promotion to `main`, a red `develop`, the urgent-fix path, tests of what changed, the `test` shards, one integration-test program per crate (`tests/it`), retargets |
 
 User-facing guides are in `docs/src/guide/`, architecture write-ups in `docs/src/architecture/`, design records in `docs/design/`. The rsx usage rules every UI change needs are in `.claude/rules/rinch-best-practices.md` (loaded automatically).
@@ -126,7 +132,7 @@ crates/
 │   └── ...
 ├── rinch-core/               # Core types
 │   ├── src/element.rs        # Element enum (Html, Fragment, Component only), prop types
-│   ├── src/context.rs        # Context API (create_context, use_context)
+│   ├── src/context/          # Context API (create_context, use_context)
 │   ├── src/reactive/         # Signal, Effect, Memo primitives
 │   └── src/dom/              # NodeHandle, RenderScope, DomDocument trait
 ├── rinch-theme/              # Theme system (optional, enable with `theme` feature)
@@ -164,7 +170,8 @@ crates/
 │   └── src/discovery.rs      # ~/.rinch/debug/{pid}.json discovery files
 ├── rinch-mcp-server/         # Standalone MCP server binary for Claude
 │   ├── src/main.rs           # Entry point: MCP on stdio, connects to apps via TCP
-│   ├── src/mcp_server.rs     # MCP tools: list_apps, connect, screenshot, dom_tree, etc.
+│   ├── src/mcp_server.rs     # MCP server + connection tools (list_apps, connect, ...)
+│   ├── src/mcp_server/       # The other tools: inspect (screenshot, dom_tree, ...), input, launch
 │   ├── src/client.rs         # TCP client for rinch-debug protocol
 │   └── src/discovery.rs      # Scans ~/.rinch/debug/*.json, validates PIDs
 └── rinch-renderer/           # (placeholder for custom rendering)
@@ -524,12 +531,12 @@ Make changes, rebuild, launch again. The full cycle:
 
 **The exact counter baselines are the performance contract.** Four files assert
 **whole frames** (every non-timing counter exact, every unlisted counter `0`):
-`crates/rinch-dom/tests/it/perf_counter_baselines.rs` (#877),
+`crates/rinch-dom/tests/it/perf_counter_baselines/` (#877),
 `crates/rinch-dom/tests/it/perf_regression_scenarios.rs` (one document per counter
-increment site, #879), `crates/rinch/src/app/perf_regression_tests.rs` and
-`crates/rinch/src/app/perf_regression_editor_tests.rs` (shell scenarios driven
-the way the desktop loop drives them, through `app/perf_expect.rs`).
-`crates/rinch/src/app/perf_stats_tests.rs` is exact on the counters it names,
+increment site, #879), `crates/rinch/src/app/tests/perf_regression_tests/` and
+`crates/rinch/src/app/tests/perf_regression_editor_tests.rs` (shell scenarios driven
+the way the desktop loop drives them, through `app/tests/perf_expect.rs`).
+`crates/rinch/src/app/tests/perf_stats_tests/` is exact on the counters it names,
 not on the whole frame.
 
 - **A PR that changes a baseline says why in its body**, for each moved
@@ -569,11 +576,13 @@ about 0.03%. Counts are comparable only between runs on one machine.
 
 Branch from `develop` and open every PR into it (`git switch -c <branch>
 origin/develop`, `gh pr create --base develop`). A PR runs the **per-PR tier**:
-`fmt`, the `clippy` jobs, `check-android`, `check-macos`, `docs (rustdoc)` and
-`test-changed (…)`, the tests of the packages its diff touches and their
-dependents. Merged (merge commit) once reviewed and green, it lands on
-`develop`, whose push runs the **landing tier**: every `test (…)` shard,
-`test-wasm` and `docs (full)`. **Promotion** fast-forwards `main` to a `develop`
+`fmt`, the `clippy` jobs, `check-android`, `check-macos`, `check-freebsd`, `check-windows`, `docs (rustdoc)`
+and `test-changed (…)`, the tests of the packages its diff touches and their
+dependents, in the landing's five shards (the feature-gated ones run
+`landing.yml`'s own lines for those packages). Merged (merge commit) once
+reviewed and green, it lands on `develop`, whose push runs the **landing
+tier**: every `test (…)` shard, `test-wasm`, `docs (full)` and the lints again, in one
+`landing.yml` run, so one commit carries every check `main` requires. **Promotion** fast-forwards `main` to a `develop`
 commit whose landing run passed (`git push origin <sha>:main`, at least daily);
 `main` requires those checks, so an untested commit cannot get there. The
 **release tier** (`test-gpu (lavapipe)`, Perf) runs on each promotion and
@@ -639,7 +648,7 @@ close_app()                         # Done
 |-------|-------|--------------|
 | Borders appearing unexpectedly | `border_*_width` should be 0 for `border: none` | `computed_style/` - check `border-style` |
 | SVG icons 0x0 | Missing inline width/height styles | Add `style="width: Xpx; height: Xpx"` |
-| SVG `fill`/`stroke` attribute not painting | Must be a CSS `<color>` (parsed by `layout::parse_color_with_current`); `none`/`currentcolor` are case-insensitive; an absent `fill` is black | `paint/svg.rs` `parse_svg_paint` / `SvgPaint` (#464 replaced the old `resolve_svg_color`) |
-| currentColor not resolving | Check how `currentcolor` is threaded through `parse_color_with_current` | `computed_style/`, `paint/svg.rs` |
+| SVG `fill`/`stroke` or a shape's `cx`/`r`/`d`… not applying | They are cascaded (#3308): attribute < rule < `style`; an attribute that does not parse as the property is dropped; an absent `fill` is black. Check `computed_style.svg` and `svg_geometry` | `svg_hints.rs`, `computed_style/from_stylo/svg.rs`, `paint/svg/` |
+| currentColor not resolving | An SVG paint keeps `currentcolor` symbolic (`SvgPaintValue::CurrentColor`) and resolves it against the shape's own `color` | `computed_style/svg.rs`, `paint/svg/mod.rs` |
 | Reactive state not updating | Need `{|| expr}` closure syntax | Component render method |
 | Menu active state stale | Missing reactive effect | Add `create_effect()` for class updates |

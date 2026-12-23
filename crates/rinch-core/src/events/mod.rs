@@ -4,30 +4,40 @@
 //! to Rust callbacks, enabling reactive event handling in the UI.
 
 mod app_key;
+mod callbacks;
 mod configuration;
+mod context_menu;
 mod dismiss;
 mod display;
 mod drag;
 mod drag_auto_scroll;
 mod drag_context;
+mod focus_request;
 mod handlers;
 mod keyboard;
 mod modifier;
+mod outside_press;
 mod paste;
+mod scroll_handlers;
 mod selection;
 
 // Re-export all public items so external code continues to work.
 pub use app_key::*;
+pub use callbacks::*;
 pub use configuration::*;
+pub use context_menu::*;
 pub use dismiss::*;
 pub use display::*;
 pub use drag::*;
 pub use drag_auto_scroll::*;
 pub use drag_context::*;
+pub use focus_request::*;
 pub use handlers::*;
 pub use keyboard::*;
 pub use modifier::*;
+pub use outside_press::*;
 pub use paste::*;
+pub use scroll_handlers::*;
 pub use selection::*;
 
 /// Marks a `data-rid` element as an **outside-press backdrop** (issue #1093).

@@ -27,8 +27,8 @@ rinch:       NetworkImageLoader (rinch-http, gated behind image-network feature)
 3. The load (`load_and_decode`) calls `ImageLoader::load()` then decodes with the `image` crate to RGBA8
 4. Results go to a static `Mutex<Vec<PendingImage>>` queue
 5. `drain_pending_images()` at the start of layout picks up decoded images, updates Taffy intrinsic dims
-6. `paint_image()` renders via `Painter::draw_image` with proper affine transforms. Vello samples an image at each pixel's centre, as tiny-skia does (#1027), so `VelloPainter::draw_image` and `fill_repeating` draw it with its own transform. (Vello 0.7 sampled from the pixel's top-left **corner** — an image at a whole-pixel origin came out averaged with its neighbours — and rinch moved the image half a device pixel up-left, `vello_painter::centre_sampling`, to compensate; Vello 0.9 moved the sample to the centre, so the shift was dropped for images with the Vello 0.11 upgrade, #1955. Gradients still take it: Vello evaluates them at the corner.) Pins: `vello_painter::sampling_tests` (a CPU model of the shader arm) and the `#[ignore]`d `compositor::gpu_alpha_tests::gpu_alpha_vello_draw_image_*` (real GPU)
-7. **`image-rendering`** (#2098): `ComputedStyle::image_rendering` (inherited; Stylo's servo build parses `auto`, `crisp-edges`/`-moz-crisp-edges`, `pixelated`, not `smooth`) becomes `painter::ImageSampling` on `PaintImage::sampling`, handed through `image::paint_image` by the `<img>` paint and by `background::paint_layer` (backgrounds and url masks). `Nearest` is Vello `ImageQuality::Low` (`vello_painter::image_brush`; `Auto` keeps the brush's default `Medium`, the old brush exactly) and makes a repeating pattern's `RepeatTile::smooth` false. Both keywords are nearest up and down, as Chrome 156 draws them (the spec lets `pixelated` downscale smoothly). **tiny-skia's `draw_image` was already nearest under `auto`** (`PixmapPaint::default()`), unlike Chrome's smooth `auto`. That is unchanged, so in software the keywords change only patterns sampled at a fractional phase. Sampling is a brush or pattern parameter, not image content: Vello's atlas (keyed by blob) needs no key for it, and a rasterised background tile is the same pixels either way (its cache key mixes in `Nearest` only so the two stay apart if `Auto` ever filters; an `auto` layer's key is unchanged). Not read by: `RenderSurface`/`<video>` frames (`paint_frame_data`, `draw_gpu_image`, the split-surface compositor) or `<canvas>`. Rinch paints no SVG `<image>`. Pins: `image_rendering_mask_2098_2099_tests`, `gpu_image_rendering_mask_2098`.
+6. `paint_image()` renders via `Painter::draw_image` with proper affine transforms. Vello samples an image at each pixel's centre, as tiny-skia does (#1027), so `VelloPainter::draw_image` and `fill_repeating` draw it with its own transform. (Vello 0.7 sampled from the pixel's top-left **corner** — an image at a whole-pixel origin came out averaged with its neighbours — and rinch moved the image half a device pixel up-left, `vello_painter::centre_sampling`, to compensate; Vello 0.9 moved the sample to the centre, so the shift was dropped for images with the Vello 0.11 upgrade, #1955. Gradients took it until the fork moved them to the centre too, #3564.) Pins: `vello_painter::sampling_tests` (a CPU model of the shader arm) and the `#[ignore]`d `compositor::gpu_alpha_tests::gpu_alpha_vello_draw_image_*` (real GPU)
+7. **`image-rendering`** (#2098): `ComputedStyle::image_rendering` (inherited; Stylo's servo build parses `auto`, `crisp-edges`/`-moz-crisp-edges`, `pixelated`, not `smooth`) becomes `painter::ImageSampling` on `PaintImage::sampling`, handed through `image::paint_image` by the `<img>` paint and by `background::paint_layer` (backgrounds and url masks). `Nearest` is Vello `ImageQuality::Low` (`vello_painter::dispatch::image_brush`; `Auto` keeps the brush's default `Medium`, the old brush exactly) and makes a repeating pattern's `RepeatTile::smooth` false. Both keywords are nearest up and down, as Chrome 156 draws them (the spec lets `pixelated` downscale smoothly). **tiny-skia's `draw_image` was already nearest under `auto`** (`PixmapPaint::default()`), unlike Chrome's smooth `auto`. That is unchanged, so in software the keywords change only patterns sampled at a fractional phase. Sampling is a brush or pattern parameter, not image content: Vello's atlas (keyed by blob) needs no key for it, and a rasterised background tile is the same pixels either way (its cache key mixes in `Nearest` only so the two stay apart if `Auto` ever filters; an `auto` layer's key is unchanged). Not read by: `RenderSurface`/`<video>` frames (`paint_frame_data`, `draw_gpu_image`, the split-surface compositor) or `<canvas>`. Rinch paints no SVG `<image>`. Pins: `image_rendering_mask_2098_2099_tests`, `gpu_image_rendering_mask_2098`.
 7a. **Minified pictures** (#2456, #2534): `image::paint_image_pixels` hands a decoded raster picture (`decoded` is `Some`, `ImageSampling::Auto`) to `image_minify::minified` with the image-to-device transform. It draws as Chrome 157 does (its image decode cache, cc's `MipMapUtil`, over Skia; its software and GPU rasters give identical bytes). `mip_level(w, h, transform)` is the deepest level whose `level_size` (each side `ceil(side / 2^L)`, at least 1) is still no smaller than the drawn size (`side * column length`, less 1e-6) on **both** axes, so the less reduced axis picks it and exactly 1/2 of an even side is level 1. A level above 0 gets a copy of that size made by `mip_downscale`, which fills it as Skia scales a picture: premultiplied (`SkMulDiv255Round`; an opaque picture skips this and the unpremultiply), Skia's own `SkMipmap` level `floor(log2(1/s))` for `s` the larger of the two scales to the copy size (halving level by level with each side rounded **down**, each output the sum of its 2x2 sources **shifted right by 2 (truncated)**, an odd side filtered 1-2-1 with one more shift, a side of 1 kept), then resampled bilinearly (pixel-centre taps, edges clamped, rounded) to the copy size when the halvings did not land on it exactly; then unpremultiplied into a `DecodedImage`. When every side halves exactly (a 600px side at 1/2, 1/4, 1/8) the bilinear step is skipped. A 599x597 picture drawn at 299x298 is level 1, 300x299, resampled straight from the picture (`s` = 0.5008, no halving), which is how Chrome keeps a 1px line at 123 in one column rather than spreading it. The painter draws the copy the rest of the way (`img_transform * scale(iw / w, ih / h)`) with `ImageSampling::Smooth`, bilinear on both painters (tiny-skia's `FilterQuality::Bilinear`). A level-0 draw scaled below `MINIFY_BELOW` (1.0, less 1e-6) on some axis (`image_minify::smooth`) is drawn from the image itself with `Smooth`, as Chrome samples level 0; the software painter's `Auto` stays nearest only at 1x and above, and `copy_opaque_image` (nearest) is never taken for a `Smooth` draw. Measured against Chrome's screenshots (`rinch/tests/it/image_filter_2534.rs`, mean/max per channel, software and Vello within 0.01): 0.00/0 at 1/2 and 1/8, 0.14/1 at 1/3, 1.09/23 at 0.37, 1.16/18 at 0.6x0.3, 0.73/17 at 0.9x0.2, 0.62/11 at 1x0.3, 1.36/26 at 0.76x, and for odd sides (599x597 drawn at 299x298, 250x249, 200x199, 180x179; 599x401 at 150x100) 1.25/20, 1.16/19, 0.81/14, 1.40/22, 0.63/10. What remains is bilinear phase. History: #2456's first design box-filtered to the drawn scale rounded up to a quarter octave and drew it the rest of the way (9.92/99 at 1/3, 16.98/196 at 0.6x0.3: softer than Chrome, #2534). #2534's first version halved odd sides down with 1-2-1 to `floor`-sized levels, which is right only when every side halves exactly: 13.1-13.5 mean at the odd cases (#2629 review). A 0.75 cutoff left 0.75x-1x nearest on software (11.55/191 at 0.76x). A box filter to the drawn size (6.4/90 at 1/3), Mitchell (7.1/71) and Lanczos-3 (6.7/77), fitted offline, were no better: Chrome does not resample static pictures with a cubic. Per-axis levels were 8.6 at 0.6x0.3; Chrome picks one level for both. Why minify at all: the software painter samples an `<img>` nearest (#2110) and Vello bilinearly with no mipmaps, so a 1px line between two samples was dropped (software at 0.6x lost 8 of 20 lines; Vello at 0.4x 4 of 20). A zoom across an octave makes one copy (a `scale(0.30 → 0.49)` transition: 1). The copies sit in a thread-local cache modelled on the SVG rasters' (keyed `(DecodedImage::id, w, h)`, `MINIFY_BUDGET_BYTES` 64 MB at 8 B/px, LRU never evicting one drawn this frame, `MINIFY_IDLE_FRAMES` 60, `begin_frame` beside `svg_image::begin_frame` in `paint_document`); each copy is a `DecodedImage`, so it keeps its own premultiplied form and its own Vello blob (one atlas image while cached). A frame filters at most `MAX_MINIFY_WORK_PER_FRAME` (16M) source pixels into new copies; past that the full image is drawn that frame and `image_minify::refusals()` moves. An image over the whole budget by itself (#2747) was refused on every frame, so `has_deferred_minify` never cleared and the app repainted forever, unfiltered; its copy is now made across frames by `advance_job` (a `Job` per copy key in the cache, holding only the levels it made, the source rows read from the image each call): each frame makes as many rows of the level in progress as the budget left affords, at least one when the frame has made nothing else, so it always progresses even at a budget of 0. The passes are `mip_downscale`'s own: each halving a band of rows through `halve` (2 source rows a row, plus the third of a 1-2-1 across an odd height), the straight source premultiplied band by band (`premultiply_rgba`, opaque bands left alone), or, when no halving does that (level 1 of an odd side), a premultiply pass of its own, which keeps nothing while the rows are opaque (the source is borrowed at the end, as `mip_downscale` borrows it; a 4097² opaque picture used to hold a 67 MB copy) and, at the first translucent band, copies the opaque rows before it and premultiplies from there; then `finish` (bilinear and unpremultiply) in the frame the last row is made. The result is byte for byte `mip_downscale`'s. A job shares the frame's budget with every other copy: it is forced a row only on a frame that has made nothing else. Job buffers are not charged to `MINIFY_BUDGET_BYTES`; they hold no more than the one-shot path allocates. A job not drawn for `JOB_IDLE_FRAMES` (4) painted frames is dropped. A 4200x4200 image at 100px takes two frames. Pins: `image_minify`'s `a_picture_over_the_whole_budget_is_made_across_frames` (byte identity, odd sides, translucent, a budget of 0), `a_job_makes_no_row_on_a_frame_another_image_spent`, `an_opaque_source_is_borrowed_not_copied` and `an_abandoned_job_is_let_go`, and `rinch-dom/tests/it/images_and_svg/image_minify_2747_tests.rs` (4200x4200 in a 100px `<img>`: idle within 4 frames, drawn as the level is). The `<img>` arm and the element's `paint_background` call compare it around their draw (`paint::defer_if_refused`) and push the node onto `PaintDamage::minify_deferred` (a `RefCell`: paint holds the tree shared); `NodeTree::drain_deferred_minify` marks those nodes paint-dirty, called by `App::resolve_and_repaint` before `take_dirty_nodes` and by `resolve_layout` beside `drain_pending_images` (for hosts that call only that); `has_deferred_minify` is folded into `App::has_dirty_nodes`/`has_pending_layout` and the resolve short-circuit, so an idle screen still gets the frame. So three 3000x2000 pictures at 0.1x are filtered over two frames, not left aliased until an unrelated repaint. `background::pattern_source` does not keep a tile rasterised while `refusals()` moved: before, the unfiltered tile stayed in `background_tiles` for good. Not minified: SVG files (rasterised at the drawn size already), live frames (`paint_image_data`/`paint_frame_data`: no `decoded`), `pixelated`/`crisp-edges`. A repeating `url()` tile (`background::pattern_source`, both builds) samples the mipmap level in place of the image when its tile scale has one (#1753); the tile is already sampled bilinearly under `auto`. No Vello fork change: the copy is made on the CPU for both painters. Pins: `rinch/tests/it/image_filter_2534.rs` (error against Chrome's screenshots in 13 cases, odd sides and one-axis draws included, software, and Vello `--ignored`), `image_minify`'s `idle_copies_are_let_go`, `rinch-dom/tests/it/images_and_svg/image_minify_2456_tests.rs` (per-line darkness against Chrome's, ink conserved and each line within 16 of Chrome's at 0.6x, pixelated stays nearest, one copy per level, the same image resized within and across levels, a picture over budget filtered on the next frame, a tile drawn over budget not cached), `image_minify`'s `the_work_budget_is_per_frame`, `rinch/tests/it/gpu_image_minify_2456.rs`, and `image_minify`'s unit tests.
 8. **Where an `<img>` draws its picture** (#2311): in its **content box**, as a browser draws a replaced element's content. The `<img>` arm of `paint_node_unmasked` fits the picture (`object-fit`, centred: `object-position` is not read, so its initial `50% 50%` is what both painters draw) into the border box less the border and padding layout resolved (`paint::content_box_insets_in`, Taffy's `padding`/`border`, so a percentage padding counts; review of #2311), so the padding shows the element's background and the border is drawn around the picture. A `border-radius` rounds the background and the border (`border_radii`, as on any box) and clips the picture to the content edge's curve (`BorderRadii::inner`), as `RenderSurface` frames and host textures already were (#1768, #2082). Before, the picture was fitted into the border box, covered the padding (the border was drawn over it), and the arm passed `BorderRadii::ZERO`, so a rounded `<img>` was square. The #2309 placeholder is drawn in the same content box under the same curved clip, so a rounded `<img>` whose load failed keeps its silver ring inside the curve. **Its box decorations are drawn as any box's (#2335)**, in the element arm's order: the outer `box-shadow`, every background layer (`background::paint_background`, so a gradient or url `background-image` too), the inset shadow, the picture, the border, then the `outline`. Before, the arm drew only a colour background, so an `<img>` had no shadow, outline or background image on either painter. Damage needed nothing: an `<img>`'s ink outsets are any element's (`own_ink_outsets`). Pinned in `rinch-dom/tests/it/paint_decorations_2396_tests.rs` and `rinch/tests/it/gpu_paint_decorations_2396.rs` (Chrome's pixels; the damage of a shadow and outline added and removed). The content box's pins: `rinch-dom/tests/it/images_and_svg/img_content_box_2311_tests.rs` and `rinch/tests/it/gpu_img_content_box_2311.rs`, both against Chrome 156's pixels (uneven padding, a border, `fill`/`contain`/`cover`/`none`, a 20px radius).
 
@@ -60,7 +60,7 @@ element given a source already "not yet", and for a reload that leaves an
 element with nothing to show. The queue's dedup (an unknown `register_rgba`
 name reaches it twice in a frame) and the drain's `shows_failure` filter (a
 `src` rewritten to a good picture before the drain) are pinned there too.
-Pins: `rinch/src/app/img_error_2202_tests.rs`,
+Pins: `rinch/src/app/tests/img_error_2202_tests.rs`,
 `rinch-web/tests/it/document/img_onerror_2202.rs`, and the components' markup in
 `rinch-components/tests/it/media_props_2202.rs`.
 
@@ -155,7 +155,7 @@ is the browser's `<img>`. Pins: `rinch-dom/tests/it/img_placeholder_2309_tests.r
 
 **Colour profiles** (#2779, `crates/rinch-dom/src/image_color.rs`, feature `color-management`, `dep:moxcms`, on in rinch-dom's default and turned on by `rinch`'s `windowing`/`android`/`embed`, which take rinch-dom without defaults). `decode_raster` takes the decoder from `ImageReader::into_decoder` (then `Limits::reserve(total_bytes)` and `DynamicImage::from_decoder`: what `ImageReader::decode` does) so it can read the profile: PNG `iCCP` and WebP `ICCP` through `ImageDecoder::icc_profile` (already parsed with the header), JPEG through `image_color::jpeg_icc_profile` (the `APP2` `ICC_PROFILE\0` segments joined in sequence order, over `image_metadata::jpeg_segments`, the walk the EXIF scan uses; the `image` JPEG decoder's own `icc_profile` parses the headers a second time). `image_color::to_srgb(icc)` parses the profile with moxcms and builds a `ToSrgb` to `ColorProfile::new_srgb()` (default `TransformOptions`), keeping it in `TRANSFORMS` by a hash of the profile bytes (32 entries, emptied when full). An RGB profile's transform is RGBA→RGBA; a grey profile's (#2807) is GrayAlpha→RGBA, the step that also expands the grey picture to colour (moxcms's gray→RGB path: the grey curve to linear, then sRGB's curve, so R=G=B). The 8-bit transform is built with the `ToSrgb`; the 16-bit one (`create_transform_16bit`, 65536-entry tables) lazily, in a `OnceLock`, when the first 16-bit picture with that profile is decoded. A profile that does not parse, is neither RGB nor grey (CMYK: the decoder's own RGB is kept), or whose 8-bit transform moves no probe colour by more than 1 (RGB: each channel of 0/64/128/192/255; grey: every level, which must come out as that grey in R, G and B) is cached as `None`, so an sRGB-tagged picture pays a hash and no pass over its pixels. Otherwise `image_color::convert(t, img)` takes the oriented `DynamicImage` and returns the RGBA8: with an RGB profile, a picture decoded at 16 bits or in float (`Rgb16`/`Rgba16`/`Rgb32F`/`Rgba32F`) goes through the 16-bit transform a row at a time (each row widened to RGBA16 in scratch, transformed, then rounded to 8 bits once, `(v*255+32767)/65535`), and an 8-bit one is taken with `into_rgba8` and converted in place a row at a time; with a grey profile, a `Luma8`/`LumaA8`/`Luma16`/`LumaA16` picture's grey+alpha goes through the 8- or 16-bit GrayAlpha transform the same way, and a colour picture is left as decoded. Before #2807 every tagged picture was reduced to RGBA8 first and only RGB profiles were applied: a 16-bit P3 gradient came out non-monotonic (two roundings around an 8-bit transform) and a linear-grey picture's 16 drew as 16, not 71. Chrome 158 (headless, software) rounds a 16-bit PNG to 8 bits before its transform too (it is not monotonic on the #2807 gradient, worst 1.6 from the float reference against rinch's 0.52), so rinch differs from Chrome there by up to 2 codes on that gradient (mean 0.28); grey profiles match Chrome within 1. A row whose transform fails is written unconverted. `image_color::set_color_management(false)` (re-exported as `rinch::image::set_color_management`) turns it off for the process; pixels handed over decoded are never converted. Cost (release, this host, best of 7, `measure_the_cost_of_converting_a_large_picture`): a 3840x2160 PNG decodes in 23.3 ms untagged and 44.1 ms tagged Display P3, so the conversion adds 20.8 ms (about 2.5 ns a pixel), once per decode, and off the UI thread for a native file or network load. Two kinds of load decode on the UI thread, so the conversion adds its cost to that frame: a `data:` URL (decoded in place, `decode_data_url_in_place`, #2100) and every load in the wasm32 embed build (`run_queued_loads`). rinch-web: the browser decodes and colour-manages `<img>`. Pins: `rinch-dom/tests/it/image_icc_2807_tests.rs` (16-bit P3 gradient within 1 of a float reference and monotonic; 16-bit RGBA alpha; linear-grey 8-bit and gamma-2.2 / dark-linear 16-bit grey against their curves; sRGB-grey and untagged grey unchanged; an `#[ignore]`d fixture writer for the Chrome comparison), `rinch-dom/tests/it/image_icc_2779_tests.rs` (a Display P3 PNG, WebP and JPEG against sRGB values worked out from the published primaries; sRGB-tagged and untagged files byte-identical to the `image` crate's plain decode; the switch; an `#[ignore]`d cost measurement) and `image_color`'s unit tests.
 
-**SVG files as images** (#2111, `crates/rinch-dom/src/svg_image.rs`). An SVG *file* — an
+**SVG files as images** (#2111, `crates/rinch-dom/src/svg_image.rs` and `svg_image/`). An SVG *file* — an
 `<img>`'s, a background's or mask's `url()`, an app scheme's bytes — decodes to a
 `DecodedImage` with no pixels (`data` empty) and a `VectorImage` (`DecodedImage::vector`):
 the usvg tree, the root's `viewBox`/`preserveAspectRatio`, its `NaturalSize`, and a raster
@@ -288,7 +288,7 @@ block (the inline `<svg>` gap, `SVG_FILL_WIDTH`). Pins: `rinch-dom/tests/it/svg_
 its GPU twin `rinch/tests/it/gpu_svg_images_2111.rs`, and
 `background_tiling_embed_tests::an_svg_background_and_img_are_drawn_without_the_software_painter`.
 
-**Background layers** (#468, `crates/rinch-dom/src/paint/background.rs`):
+**Background layers** (#468, `crates/rinch-dom/src/paint/background/`: layers in `mod.rs`, tile geometry in `geometry.rs`, the repeating pattern in `pattern.rs`, the tile cache in `tile_cache.rs`):
 **every** layer of `background-image` (#1142) is sized, positioned and tiled by
 its entry of `background-size`/`-position`/`-repeat`/`-origin`, a shorter list
 repeating to the image count (css-backgrounds-3 §2.2), over a painting area that
@@ -357,11 +357,13 @@ period 0.001° too long, and a 1° period was 0.35° late by the seam; review of
 #2719, pinned by `a_repeating_conic_gradient_keeps_its_period_to_the_seam`),
 and a sweep a full turn long from elsewhere has its end moved on by 0.001°
 (its one period is seen once, so nothing builds up; box 16 of the scene). Neither painter antialiases across a hard stop, as Chrome's Skia does
-not. Vello reads a sweep from its 512-texel ramp, so on the GPU a plain conic
-gradient's hard stop snaps to the ramp's steps, about 0.7° apart (one texel of
-the turn): a value-driven gauge whose stop moves by less than that moves in
-0.7° steps on the GPU, smoothly on the software painter. A repeating
-gradient's ramp spans one period, so its steps are a 512th of the period. Pins: `conic_gradient_2719_tests` and `gpu_conic_gradient_2719` share one
+not. Vello reads a sweep from its 512-texel ramp, where a hard stop used to snap to
+the ramp's steps, about 0.7° apart. Since #3613 (joeleaver/vello-fork#29;
+`app-and-windows.md`, "Hard stops where they are") the ramp marks each hard
+stop's place, so a value-driven gauge moves smoothly on both painters. Two
+hard stops less than a step apart can still lose the band between them on the
+GPU. A repeating gradient's ramp spans one period, so its steps are a 512th
+of the period. Pins: `conic_gradient_2719_tests` and `gpu_conic_gradient_2719` share one
 scene and Chrome 157's samples (`tests/support/conic_gradient_2719.rs`);
 rinch-web's `conic_gradient_2719` checks the declaration reaches the browser.
 Not read: interpolation hints, `in <colorspace>`, and a corner direction's
@@ -680,7 +682,7 @@ used to reach it, and an undecodable `<img>` one, #1464; an undecodable one is n
 cached as failed). `rinch_core::image::scheme_of(src)` is the parser
 (named apart from `App::image_scheme`, which registers).
 `crates/rinch-dom/tests/it/image_scheme_reload_tests.rs` and `review_1429_tests.rs` are
-the pins, and `crates/rinch/src/app/review_1429_pimble_tests.rs` drives the whole
+the pins, and `crates/rinch/src/app/tests/review_1429_pimble_tests.rs` drives the whole
 late-blob flow through a `RinchApp` with software frames.
 
 **Decodes are shared between documents** (#2757). Each document keeps its own
@@ -717,7 +719,22 @@ so the last document to drop (or to replace the entry on a reload) frees the
 pixels; dead slots are dropped at the next request for the source and in
 `purge_pending`, which also removes the document from every waiter list.
 `RinchDocument::drop` clears its cache before the purge, so a picture only it held is
-dead by then and its slot (and the loader the slot holds) goes with it.
+dead by then and its slot (and the loader the slot holds) goes with it. **The load
+holds nothing once its answer can be reached** (#3836): `finish_load` takes the
+load's loader by value and, under the store's lock, gives the picture's `Arc` to the
+last answer it queues (`hand_out`: the others get clones; with no waiter, or only
+dropped documents, it is dropped there) and drops its loader there while the slot
+holds the same one (else after the lock, as it may be the last and run app code).
+Lock order: the store, then `LIVE_DOCUMENTS`, then `PENDING_IMAGES`; nothing takes
+the store's while holding the other two. An answer is reached only behind that lock,
+so when every document has let go of a picture it is freed at that moment, not when a
+load thread gets round to returning: before, `finish_load` cloned the answer into the
+queue and the thread kept its own until it returned, so a document that drained the
+answer, let go of it and swept could still find it alive (the `Weak` checks in
+`image_cache_unused_budget_tests`, `image_cache_release_now_tests`,
+`image_decode_size_3234_tests` and `shared_images_2757_tests` failed whenever that
+thread was preempted there; a 200 ms sleep at the end of `finish_load` failed 11 of
+them every run, and none after). Pin: `image_cache::tests::a_finished_load_holds_nothing_once_its_answer_is_queued`.
 
 **Letting go of unused pictures** (`image_cache/retention.rs`). Nodes do not hold
 their pictures (paint looks them up by source), so before this an entry stayed for
@@ -755,6 +772,43 @@ from the document's `LIVE_DOCUMENTS` set and `bury_released` drops the store's d
 slots for them, so neither grows per page. A source used again loads again: an
 `<img src>` write asks (a `data:` URL is decoded again from its key), and the
 cascade notes a `url()` it does not find in the cache (`note_background_image`).
+**Letting go, within a budget.** Growth alone left what a view had shown decoded
+until the cache grew by the floor again: an app moving from note to note under 32 MiB
+of new pictures a note, or one that shows a page of photos and then sits idle, kept the
+last pages' pictures. So nodes letting go of a source also count: a node freed from the
+slab (`free_subtree`), an element's `src` rewritten or removed (`set_attribute` /
+`remove_attribute`, `NodeTree::note_src_replaced`), and a cascade that gives a node a
+style no longer naming a `url()` its old one painted (`note_style_images_replaced`,
+`taffy_sync`). Each calls `ImageCache::note_released`, which stamps the entry's
+`released_at` from a per-cache clock and, the first time the source is let go of since
+the last sweep, adds the bytes the cache holds for it to `released_bytes` (a pinned
+entry counts nothing). `Retention::due` is also true once `released_bytes` reaches the
+release floor (`RELEASE_FLOOR_BYTES`, 4 MiB, at first) **and** `idle_bytes +
+released_bytes > UNUSED_BUDGET_BYTES` (16 MiB), where `idle_bytes` is what the last
+sweep kept unused. The sweep marks and drops as above, then, if the idle entries it
+keeps hold more than the budget, drops them in `(released_at, src)` order (the least
+recently let go of first, the same order on every run) until the rest fit. So the
+decoded bytes no node uses stay within the budget plus the floor, whatever the cache's
+growth, and each such sweep is paid for by at least the floor in released bytes: small
+pictures scrolled in and out (a list of avatars) sweep once per 4 MiB of them, not each
+frame. A view small enough to fit the budget keeps the one-sweep grace period; a picture
+over the budget on its own is dropped at the first sweep after it is let go of.
+
+A let-go is an estimate, since the node letting go may not be the source's last user:
+rows of a list sharing a picture, scrolled out and in, let go of it every frame while it
+stays shown. Counting a source once per interval keeps one shared picture from adding
+up, and the sweep judges what the let-gos bought (`Retention::judge_released`): when
+under half of the bytes let go of turn out unused, the floor doubles, up to
+`RELEASE_FLOOR_MAX_BYTES` (64 MiB); a sweep where they mostly were unused puts it back
+to 4 MiB. Shared pictures let go of and shown again, frame after frame, cost a few
+sweeps and then none. Releases through a path that does not note them (a pseudo-element's
+or anonymous box's style) are still found unused by the next sweep, by either trigger.
+`ImageCache::idle_bytes()` reads what is kept unused. Pins:
+`rinch-dom/tests/it/images_and_svg/image_cache_unused_budget_tests.rs` (note to note,
+the order of letting go, a `src` rewritten and removed, a background `url()` changed,
+no sweep for small pictures, a picture still shown kept whenever it was let go of, rows
+sharing pictures that stop sweeping).
+
 Mark and sweep was chosen over per-source reference
 counts, which every `src` write, style swap, discard and re-insert would have to keep
 exact; the sweep reads what paint reads. Counted by `image_cache_sweeps` and
@@ -787,6 +841,73 @@ software paint): 79.10 MiB of live heap for the picture before, 39.55 MiB after 
 with the last document, a reload and a `register_rgba` update reaching both with one
 load, per-document loaders not shared, a per-document reload),
 and `review_1429_tests.rs`'s `holds_a_reload_reaches_two_documents_and_they_share_one_load`.
+
+**When the app asks** (`rinch::image::release_unused_images`, from
+`rinch_core::image`, which calls each backend's releaser, installed with
+`add_image_releaser` beside the reloader). On the desktop
+(`image_cache/release_now.rs`) it puts every `LIVE_DOCUMENTS` key in
+`RELEASE_REQUESTED` and wakes the UI thread; `has_pending` answers `true` for a
+document with a request, so the frame gate comes round, and
+`NodeTree::release_unused_images` takes the request at the next layout (after the
+cascade, as for any sweep) and sweeps with `everything_unused`: no grace period, no
+budget, every entry no slab node uses dropped, the never-dropped ones (pinned, in
+flight, reloading, retried, newly failed) kept. `RinchDocument::release_unused_images`
+asks for one document. `purge_pending` drops a dropped document's request. In the
+browser (`rinch-web/src/images.rs`, `release_unused`) the browser holds the decoded
+pixels and evicts them itself; what rinch holds is the answer per source, so the
+answers for sources no recorded `<img>` names are forgotten and the object URLs rinch
+made from a loader's bytes revoked (a resolver's own URL is only forgotten), from a
+microtask: an app calls it in the handler that replaces the view, whose batch rebuilds the
+DOM only when it returns. A copy of a rinch `<img>` (a drag image, HTML put on the
+clipboard) keeps the object URL, which goes dead once revoked. Pins:
+`rinch-dom/tests/it/images_and_svg/image_cache_release_now_tests.rs`,
+`rinch-web/tests/it/document/image_sources.rs`
+(`releasing_unused_images_revokes_the_object_urls_no_element_shows`). The integration
+tests use the one-document call: the process-wide one would sweep every other test's
+document in the program, and the exact baselines pin `image_cache_sweeps` at 0.
+
+**Pictures are kept at the size they are drawn at** (#3234, `image_cache/draw_size.rs`,
+`dom_impl/image_sizes.rs`). A `DecodedImage` carries its file's size (`file_size`, what
+`natural()` and a background's `auto` size read, so no box ever moves), the mipmap
+`level` of the file its pixels are (0: the file's own), and `reducible` (pixels rinch
+decoded from a file it can be given again: `DecodedImage::from_file` in `decode_raster`;
+never an app's `register_rgba`/`Decoded`/`insert_decoded` pixels, nor SVG). Paint places
+a raster picture by its file's size and draws the pixels held scaled to it
+(`paint_image_pixels`' natural size); `paint_image` answers the file-to-device transform
+it drew under, and every draw site (`<img>`, a background tile drawn one by one, a
+pattern's `image_tile_texels`) passes it to `ImageCache::note_draw` with the draw's
+sampling: the `mip_level` of the file that draw needs (`pixelated`/`crisp-edges`: 0, as
+they sample the file's own pixels). A draw at the level held notes nothing; several draws
+note the smallest level. `has_deferred_minify` answers `true` while anything is noted, so
+an idle host still runs the layout, whose `drain_pending_images` first runs
+`fit_pictures_to_draws`: for each noted source, **drawn smaller** than held, the entry
+takes `image_minify::cached_copy` of that level (the minified copy paint drew from, made
+by `minified` as `DecodedImage::reduced_from` the picture, so it *is* that level of the
+file: nothing is made or copied, the draw is byte for byte the same, and the file's
+pixels are freed with their last holder; no copy cached yet, as when the frame's budget
+refused it, and the next draw notes it again); **drawn larger**, the file is decoded
+again (`begin_regrow`: the source goes in `reloading` too, so the level held stays on
+screen and a failure keeps it; a `data:` URL in place, else `request_image_load_at`
+through the loader with the level needed, whose answer `drain_pending` lists in
+`regrown`, not `newly_decoded`: its users repaint, nothing re-lays out). Either way the
+`<img>` and `background-image`/`mask-image` users repaint (`repaint_picture_users`). Each
+entry keeps a **floor**, the smallest level a regrow was for, and is never reduced past
+it again, so a picture drawn at two sizes by turns is decoded again once, not at each
+turn. **The shared store** (#2757) keeps the levels documents took (`Slot::levels`,
+`note_reduced`; not for `data:` URLs, which have no slot): `request_shared` answers a
+request at `max_level` with the primary if alive, else the lowest live level no smaller
+than needed, else starts a load (a `Ready` slot holding only smaller levels becomes
+`Loading` again, the levels kept). Documents drawing one picture at one size take one
+copy, as `image_minify` keys copies by the picture's identity and size. **Full size
+for whoever needs the original pixels:** an app has the file (its loader answered it,
+or the `data:` URL is the file); an app's own pixels are never reduced. Counters:
+`image_reductions`, `image_regrows`. Measured with `examples/mem-probe --scene photos`
+(20 avatars and 6 photos up to 4032x3024 in a 776px column; see `memory.md`): the heap
+at the end 171.6 → 29.3 MiB (Vello), 173.0 → 30.7 MiB (software). Pins:
+`rinch-dom/tests/it/images_and_svg/image_decode_size_3234_tests.rs` (the level held and
+the same pixels, the file freed, a regrow and its pixels, the floor, HiDPI, `pixelated`,
+an app's pixels, a background tile, a loaded picture regrown through its loader and its
+level shared between documents with no load).
 
 **The same two calls on the web** (`crates/rinch-web/src/images.rs`). The browser loads
 `<img>` itself, so `WebDocument::set_attribute` routes an `<img>`'s `src` through
@@ -1108,7 +1229,7 @@ as before. Pinned by `shell/rinch_runtime/perf_attribution_2798_tests.rs`.
 `RINCH_PERF=1` prints one line per frame (the env var is read once), `perf_stats`
 serves them over MCP, and `RinchApp::last_frame_perf` / `doc.tree.perf.frame()`
 serve tests. **Prove a perf fix with a counter, not a timing**:
-`crates/rinch-dom/tests/it/perf_counter_baselines.rs` asserts every counter of the
+`crates/rinch-dom/tests/it/perf_counter_baselines/` asserts every counter of the
 frame **exactly** per scenario (hover with/without a `display: contents`
 wrapper, append, remove, resize, text edit, transform tick), so an increment
 that stops counting fails too; a fix updates the numbers it moves, and that
@@ -1124,8 +1245,8 @@ Guide: `docs/src/guide/performance.md`.
 **Key source files:**
 - `crates/rinch-debug/src/server.rs` - TCP listener (blocking I/O, no tokio dependency)
 - `crates/rinch-debug/src/protocol.rs` - Wire protocol types and framing
-- `crates/rinch-mcp-server/src/mcp_server.rs` - MCP tool implementations
-- `crates/rinch/src/app/debug_commands.rs` - `execute_debug_command()`, the debug-command dispatch; `shell/rinch_runtime/debug.rs` only calls it
+- `crates/rinch-mcp-server/src/mcp_server.rs` - the MCP server and its connection tools; `mcp_server/` holds the other tools (`inspect.rs`, `input.rs`, `launch.rs`) and their parameters (`params.rs`)
+- `crates/rinch/src/app/debug_commands.rs` - `execute_debug_command()`, the debug-command dispatch, and the document queries; `shell/rinch_runtime/debug.rs` only calls it. The input commands it routes are in `debug_pointer.rs` (click, mouse, scroll, file drop) and `debug_keyboard.rs` (type_text, keys, IME), the caret and glyph queries in `debug_text_geometry.rs`
 
 ### The test harness and synthesized keys (`testing`, #2553)
 
@@ -1197,7 +1318,7 @@ activation in headless Chrome, so it is a trusted click from `real_keys.mjs`
 (`rinch-web/tests/clipboard_copy_then.rs`, run by `run_real_keys.sh`).
 
 On native all of them are served by **one clipboard worker thread** owning the
-`arboard::Clipboard` (`crates/rinch-clipboard/src/native.rs`). That's what makes the
+`arboard::Clipboard` (`crates/rinch-clipboard/src/native/worker.rs`). That's what makes the
 timeout useful: giving up doesn't cancel the request, so an abandoned read finishes on
 the worker rather than wedging later callers behind a held lock. The worker talks to a
 private `Backend` trait, so the queue/timeout/probe logic is unit-tested against a fake
@@ -1292,7 +1413,7 @@ browser's rule. The rest is the ordinary edit path's: a field gone read-only ref
 disabled one loses the keyboard (#315), a value written meanwhile is adopted first (#238),
 paste plus its `oninput` rewrite is one undo step (#288), and a composition started during
 the read keeps going after the pasted text. On Android the read answers inline, so the
-paste lands later in the same loop iteration. Pins: `app/input_paste_async_tests.rs`,
+paste lands later in the same loop iteration. Pins: `app/tests/input_paste_async_tests.rs`,
 `rinch/tests/main_thread/embed_input_paste.rs` (the embed host step). Desktop's and Android's host
 calls have no fixture.
 
@@ -1305,8 +1426,8 @@ same insertion filter a paste does): line breaks at the end are dropped, every o
 `\r\n`, `\r` or `\n` is one space (`"a\nb"` → `"a b"`, `"a\n"` → `"a"`). What folds to
 nothing still replaces a selection and is no edit at a caret. Android's soft keyboard folds a
 whole committed text before `apply_ime_action` splits it into one key per character. A
-`<textarea>` keeps its line breaks. Pins: `app/single_line_insert_824_tests.rs`, the
-`#824` section of `app/input_paste_async_tests.rs`.
+`<textarea>` keeps its line breaks. Pins: `app/tests/single_line_insert_824_tests.rs`, the
+`#824` section of `app/tests/input_paste_async_tests.rs`.
 
 **A programmatic `<input>` value is sanitized, not folded** (#1554): an `<input>`'s value
 is its `value` attribute run through HTML's value sanitization for its type
@@ -1324,7 +1445,7 @@ written**, as in a browser: `sync_input_cursor_to_dom` writes the engine text in
 (`"abX"`). A `value_fn` binding writing `"a\nb"` sees `live_value` `"ab"` and writes the
 same attribute again, which is an identical write and changes nothing. Pins:
 `rinch-dom/tests/it/forms_and_tables/input_value_sanitization_1554_tests.rs` (Chrome 155's table),
-`app/input_value_sanitization_1554_tests.rs` (nothing painted below the box).
+`app/tests/input_value_sanitization_1554_tests.rs` (nothing painted below the box).
 
 ### System Tray (optional)
 
@@ -1347,6 +1468,17 @@ let tray = TrayIconBuilder::new()
     .build()?;
 ```
 
+**Backends.** Linux and the BSDs (FreeBSD, DragonFly, NetBSD, OpenBSD)
+show the tray as a StatusNotifierItem over D-Bus through ksni, the
+availability check included (#3716 brought the BSDs to it; KDE, Xfce,
+LXQt and waybar run the same hosts there). Their code is under the
+`freedesktop` cfg alias (`crates/rinch/build.rs`), not
+`target_os = "linux"`, so a tray cfg cannot leave a BSD out. "Linux" in the
+bullets below means both. Windows and macOS use `tray-icon`, which is not built
+on Linux or the BSDs. A BSD build is cross-checked in CI (`check-freebsd`, with
+`system-tray`); nothing runs it there, so a BSD host's SNI behaviour is
+unproven beyond being the code Linux runs.
+
 **Key features:**
 - `with_icon_png(data)` — Load tray icon from PNG bytes (use `include_bytes!`)
 - `with_icon_rgba(rgba, w, h)` — Load from raw RGBA pixel data
@@ -1358,6 +1490,42 @@ let tray = TrayIconBuilder::new()
   `tray-activate-{n}` id, so it obeys #183's owner rule; ksni's `activate` and
   the global `tray-icon` click handler (which maps the clicked tray's id to its
   activate id, `ACTIVATE_IDS`) both dispatch it on the main thread.
+- **A click's xdg-activation token reaches its callback** (#3115). A Wayland
+  host sends `ProvideXdgActivationToken`; ksni (0.3.7+) answers
+  `ksni::current_xdg_activation_token()` inside `Tray::activate` or a menu
+  item's closure. `tray/token.rs` `click_token` reads it there and
+  `run_activate` / `ksni_dispatch` carry it to the main thread, where the
+  callback runs inside `input_token::with_input_token` (a thread-local scope,
+  restored on unwind). Inside it `show_current_window` / `WindowHandle::show`
+  send `FocusWindow(Some(t))` instead of `ShowWindow` (`windows::show_request`)
+  and `focus_current_window` / `WindowHandle::focus` send `FocusWindow(Some(t))`,
+  so the existing activation path (above in `app-and-windows.md` "Focus")
+  raises a covered window; `input_activation_token()` is public (re-exported by
+  `windows` and `notification`). KDE sends `Activate` first and the token a few
+  ms later; ksni gives a token arriving within its 20 ms grace period to the
+  running event, later ones to the next event (100 ms max age). So on Wayland
+  `click_token` polls for up to `TOKEN_WAIT` (20 ms)
+  inside `tokio::task::block_in_place`. That is why ksni runs on its async API
+  on `tray/runtime.rs`'s multi-thread runtime (`KsniService` = handle +
+  runtime; `ksni` without its `blocking` feature, `tokio/rt-multi-thread`):
+  on ksni's blocking API (a static current-thread runtime) the waiting click
+  held the only thread, and without `block_in_place` even a multi-thread
+  runtime answered the token's call only after the wait (measured: 20 ms after
+  the click, with two or four workers), as the call sat in the blocked
+  worker's queue. Pinned by `tray::tests::token` (a child that is its own host
+  on a private bus: token before the click, 5 ms after it for the icon and a
+  menu item, and none; it fails without the wait or `block_in_place`).
+  "On Wayland" is the backend the shell's event loop runs on, recorded by
+  `can_create_surfaces` (`tray::set_event_loop_on_wayland`, #3626), not the
+  session's `WAYLAND_DISPLAY`: an app on XWayland (`App::prefer_x11`) does not
+  wait. Only with no rinch event loop (an app embedding rinch in its own) does
+  `token_wait` fall back to the session (`WAYLAND_DISPLAY` or `WAYLAND_SOCKET`
+  named, winit's default). A host that never sends a token (GNOME's
+  AppIndicator extension) cannot be told from KDE's late one until the wait
+  ends, so a Wayland click there still waits 20 ms. The child in
+  `tray::tests::token` records Wayland with no Wayland variable set, so it
+  fails if the recorded backend is ignored; `token_wait`'s table is
+  `a_click_waits_for_a_token_only_on_a_wayland_event_loop_3626`.
 - **Linux `Title` is stable** (#1536): `with_title(..)`, else the tray id; `set_tooltip` changes only `ToolTip` (Plasma sorts by Title). `tray-icon` has no title concept, so Windows/macOS ignore `with_title`.
 - **Runtime changes** (#1520): `TrayIcon::set_icon(&TrayIconImage)` (decode
   once, swap cheaply; `set_icon_png`/`set_icon_rgba` too), `set_tooltip`,
@@ -1397,28 +1565,74 @@ let tray = TrayIconBuilder::new()
   `tray::tests::item::the_tray_item_id_is_the_apps_own`.
 - **Whether the icon has somewhere to be shown** (#3114): `TrayIcon::available()`
   reads a signal (owned by a `Scope` in the `TrayIcon`, so it outlives the
-  component that built the tray and dies with the tray). On Linux
+  component that built it and dies with the tray). On Linux
   `tray::availability::linux` has a `rinch-tray-watch` thread, with a bus
   connection of its own, that follows the owners of `org.kde.StatusNotifierWatcher`
-  and `org.kde.StatusNotifierHost-*`; ksni's `watcher_online`/`watcher_offline`
-  add whether the item registered. ksni alone is not enough: on Plasma the
+  and `org.kde.StatusNotifierHost-*`, and reads the watcher's
+  `RegisteredStatusNotifierItems` (a property `Get`) when its owner changes,
+  when it sends any signal (`StatusNotifierItemRegistered`, …), and once more
+  when `build()` has spawned ksni. The tray is available only while that list
+  names the item (#3119): an entry's bus part (before the first `/`) is the
+  item's well-known name (KDE) or the unique name of the connection that owns
+  it (GNOME's extension). The well-known name is ksni's
+  `org.kde.StatusNotifierItem-<pid>-<n>`; ksni says neither it nor its
+  connection, so `Watch::around_spawn` learns it: holding the process-wide
+  `SPAWNING` turn (one tray's spawn at a time), it lists this process's item
+  names (with owners) on the watch's connection, spawns, lists again, and takes
+  the one name gained. The turn is waited for until the build's deadline, not
+  for ever, and the spawn gets what is left of `BUILD_WAIT` (#3586): two trays
+  built at once on a watcher that never answers used to take 5 s and 10 s.
+  The watch thread's own setup is waited for before the turn, so another build
+  does not wait it out too. ksni's spawn returns only after `RequestName`'s reply,
+  and the daemon answers the later `ListNames` in order, so the name is there;
+  no other tray's can be, so no timing matters. None or several gained (another
+  ksni service of the process meanwhile, such as a late one from a build that
+  gave up, or one the app spawns itself with ksni during the build), or a list
+  not answered in time, is no item: logged, and `available()` stays false.
+  (A foreign ksni service cannot be told apart from rinch's: ksni says neither
+  the name it takes nor its connection, #3586.) (Review of #3119 found that learning the name
+  from `NameOwnerChanged` swapped two trays' answers on a slow bus.) The item
+  losing its name is its service going. Reads are numbered and an older one
+  never undoes a newer one. **Not a `Peer.Ping`, and not ksni's `watcher_online`** (#3119):
+  GDBus and Qt answer a ping off their main thread, so a watcher that hung just
+  after appearing read as available, and ksni calls `watcher_online` before it
+  registers. A `Get` is answered from the watcher's main loop, and the list
+  says the item was taken. ksni alone is not enough either: on Plasma the
   watcher is kded's and the host plasmashell's, so a panel that died leaves the
-  watcher, and `IsStatusNotifierHostRegistered` is always true there and on
-  GNOME. A host name is asked for on Plasma only (`XDG_CURRENT_DESKTOP`):
-  GNOME's extension owns none. `build()` waits up to 1 s for the bus's first
-  answer, so `available()` is right when it returns. On Windows
+  watcher (and the item listed), and `IsStatusNotifierHostRegistered` is always
+  true there and on GNOME. A host name is asked for on Plasma only
+  (`XDG_CURRENT_DESKTOP`): GNOME's extension owns none. `build()` waits up to
+  1 s for its own read, so `available()` is right when it returns. On Windows
   `tray::availability::windows` has a hidden top-level window (a message-only
   one gets no broadcasts) that hears `TaskbarCreated`, looks 500 ms later (a
   `NIM_MODIFY` of the tooltip fails with no icon) and adds the icon again until
   it holds; `tray-icon` adds it once and does not look. Pinned on a private bus
-  by `tray::tests::availability`; the Windows half has no test.
+  by `tray::tests::availability` (fake watchers served by the child: one that
+  takes items, a hung one that answers only `Ping`, one that never takes the
+  item, one that lists by unique name, one that takes only a process's first
+  tray) and `availability::linux_tests`; the
+  Windows half has no test and has never run on Windows (#3119).
+- **Calls into `tray-icon` go one at a time** (#3119, `tray::reentry`, every
+  platform but Linux). `tray-icon` holds its icon's `RefCell` borrowed across
+  a Shell call, which lets in messages sent to the thread; one that reaches
+  app code (winit runs its handler from its window procedure) calling
+  `set_tooltip` borrowed it again and panicked. `TrayIcon`'s setters go
+  through `reentry::call`: made while another call is under way on the
+  thread, it runs right after that one (an error is logged, `Ok` returned).
+  If that call panics, the waiting ones run at the start of the thread's next
+  call, before it, not after (#3586: after, an older tooltip replaced the
+  newer); running them as the panic unwinds would call `tray-icon` from a
+  drop, where a second panic aborts.
+  The availability window's look goes through `reentry::try_call` and waits
+  for its next tick instead. Pinned by `tray::reentry::tests` on a stand-in
+  `RefCell`.
 - **Dropping the `TrayIcon` removes the icon, then releases its callbacks** (#377).
   On Linux, ksni's own `Handle` does not stop the service when dropped (its loop
   ignores a closed request channel), so `TrayIcon`'s `Drop` sends ksni's
   `Shutdown` and waits up to `SHUTDOWN_WAIT` (1 s; ~10 ms on a healthy
   session) for a helper thread to report that the D-Bus connection closed. The
-  wait runs off the caller's thread because ksni's `wait` is a `block_on`, which
-  panics inside a tokio runtime, and it is **bounded** because ksni reads the
+  wait runs off the caller's thread because it is a `block_on` (of ksni's
+  `Handle::shutdown`, on the tray runtime), which panics inside a tokio runtime, and it is **bounded** because ksni reads the
   request only between D-Bus calls: a watcher that stops answering leaves it in
   a call with no timeout, and an unbounded wait froze the main thread for good
   (review of #1054). The callbacks go only after the close: before #377 the icon
@@ -1450,8 +1664,10 @@ let tray = TrayIconBuilder::new()
   the `ServiceUnknown` to `TrayError::NoHost`. Pinned on a private `dbus-daemon` by
   child processes (ksni reads `DBUS_SESSION_BUS_ADDRESS`):
   `a_tray_builds_without_a_watcher_and_registers_when_one_appears` (the late
-  watcher is `hung_sni_watcher.py` without `--hang-first`; skipped, said on
-  stderr, without python3-gi) and `without_waiting_a_missing_host_is_no_host`.
+  watcher is a zbus `StatusNotifierWatcher` the child serves itself, so the
+  half needs only the daemon and always runs; until #3418 it was
+  `hung_sni_watcher.py`, skipped and passing without python3-gi) and
+  `without_waiting_a_missing_host_is_no_host`.
   A setup that finishes after the give-up goes to `on_late`, which shuts the
   late service down, because the callbacks were released with the error
   (`spawn_bounded`). Each timed-out build leaves its setup thread and D-Bus
@@ -1484,11 +1700,15 @@ let window_props = WindowProps {
 
 ### Notifications (optional)
 
-Enable with `features = ["notifications"]` (off by default, no windowing needed; issue #1522). `rinch::notification::Notification::new(title).body(..).icon_png(..).on_click(..).on_dismiss(|DismissReason| ..).on_error(|&NotificationError| ..).show() -> Result<NotificationHandle, NotificationError>`. Backends, thin and on crates already in Cargo.lock (no package added): Linux `org.freedesktop.Notifications` over zbus in a current-thread tokio runtime on a worker thread (`notification/backend/freedesktop.rs`; the #1521 reasoning for tokio), Windows WinRT toasts on a worker thread (`windows` 0.62), macOS `UNUserNotificationCenter` through raw `objc2` messages + `block2` (needs an `.app` bundle: unbundled, `show` is `Err(Unsupported)`). The feature does not build for wasm32 (the workspace tokio has `rt-multi-thread`). `show()` does no IPC on the calling thread; what only the platform can refuse (no server, permission, a failed toast) arrives through `on_error` on the main thread, else a `tracing::warn!`. Callbacks follow the #183 owner rule (owner captured when each `on_*` is called), are delivered through `dispatch_main_callback` into a thread-local registry keyed by rinch's id, and a click ends the notification (no `on_dismiss` after it). Identity: `set_app_id` > the window's `app_id` (Linux: `shell::rinch_runtime::current_app_id`) > the executable's name (no `.exe`); Linux sends it as the `desktop-entry` hint and writes no file, Windows uses it as the AUMID and registers `HKCU\Software\Classes\AppUserModelId\<id>` (`DisplayName` only, never over an existing key; `set_register_app(false)` opts out; no Start-menu shortcut; no COM activator, so a toast clicked after exit does nothing). Linux mappings are keyed by (server unique name, id): a server restart ends the old ones (`on_dismiss(Unknown)`) and a reused id never reaches them. The icon file goes in a private 0700 directory (`$XDG_RUNTIME_DIR`, else the cache dir), opened `create_new`. Pins: `notification/tests.rs` (the Linux backend against a private `dbus-daemon` with a fake server). Guide: `docs/src/guide/platform.md#notifications`.
+Enable with `features = ["notifications"]` (off by default, no windowing needed; issue #1522). `rinch::notification::Notification::new(title).body(..).icon_png(..).on_click(..).on_dismiss(|DismissReason| ..).on_error(|&NotificationError| ..).show() -> Result<NotificationHandle, NotificationError>`. Backends, thin and on crates already in Cargo.lock (no package added): Linux and the BSDs (the `freedesktop` cfg alias; the BSDs since #3723) `org.freedesktop.Notifications` over zbus in a current-thread tokio runtime on a worker thread (`notification/backend/freedesktop.rs`, worker in `backend/linux.rs`; the #1521 reasoning for tokio), or in a Flatpak the xdg-desktop-portal `Notification` interface (`backend/portal.rs`, #3373, below), Windows WinRT toasts on a worker thread (`windows` 0.62), macOS `UNUserNotificationCenter` through raw `objc2` messages + `block2` (needs an `.app` bundle: unbundled, `show` is `Err(Unsupported)`). On wasm32 the browser backend (`backend/web.rs`, #3372, below). rinch's `tokio` is declared in a Linux-and-BSD target table only (`crates/rinch/Cargo.toml`, #3395), since a feature's `dep:tokio` cannot be limited to a target: no feature builds tokio for rinch on macOS, Windows, Android or the browser (`tests/it/tokio_targets_3395.rs`). `show()` does no IPC on the calling thread; what only the platform can refuse (no server, permission, a failed toast) arrives through `on_error` on the main thread, else a `tracing::warn!`. Callbacks follow the #183 owner rule (owner captured when each `on_*` is called), are delivered through `dispatch_main_callback` into a thread-local registry keyed by rinch's id, and a click ends the notification (no `on_dismiss` after it). Identity: `set_app_id` > the window's `app_id` (Linux: `shell::rinch_runtime::current_app_id`) > the executable's name (no `.exe`); Linux sends it as the `desktop-entry` hint and writes no file, Windows uses it as the AUMID and registers `HKCU\Software\Classes\AppUserModelId\<id>` (`DisplayName` only, never over an existing key; `set_register_app(false)` opts out; no Start-menu shortcut; no COM activator, so a toast clicked after exit does nothing). Linux mappings are keyed by (server unique name, id): a server restart ends the old ones (`on_dismiss(Unknown)`) and a reused id never reaches them. **Restart order (#3635):** the backend reads the interface's signals and the name's `NameOwnerChanged` (`DBusProxy::receive_name_owner_changed_with_args`) on **one** task, the two zbus streams joined with `ordered_stream::join` on their `Sequence` (the connection's receive position, as zbus's own signal streams do), so a server's last click is handled before its departure and a restarted server's first signals after it. They used to be two tasks, and a restarted server's first signal could be handled before the old server's "no owner" change, which then dropped it. The `Notify` reply is read on the command loop, a second actor, so `freedesktop_ids::Ids` makes a departure end only what the departed **unique name** issued (`Ids::owner_left(old, at)`; unique names are never reused): its mappings whose `Notify` reply came before `at`, and its tokens. A reply recorded after its server's departure was handled is answered `Dismissed(Unknown)` at once (`Ids::insert` checks the remembered departures, at most 16), and early signals stay across a departure (a click read before its reply is recorded is still the click). A `close` that finds the mapping's server no longer owns the name ends that notification only. Positions and unique names hold for one connection to one bus (a restarted `dbus-daemon` numbers both from the start again), so a new connection first ends every notification of the last one and forgets its state (`Ids::reset`). **A dead connection (#3645):** when the connection ends (the bus died), the bus task's joined stream ends after it has handled every message the connection read, and the task then ends what is still mapped itself (`Ids::lost`, `Dismissed(Unknown)`; early signals stay, and a `Notify` reply recorded later is answered `Dismissed(Unknown)` at once), so the app hears of it when the bus dies, not at its next `show`. The command loop never aborts that task: on an `InputOutput` error (`Notify`, `GetCapabilities`, `CloseNotification` or the owner check) it calls `Live::retire`, which shuts the socket (`Connection::close`; Linux still delivers what a shut `AF_UNIX` socket buffered before its end) and awaits the task, so a click the bus delivered before it died is still the click, and a command that finds the task finished (`Live::is_dead`) retires the connection and connects again instead of failing on it. A `close` on a dead connection is not answered `Dismissed(Closed)`: its notification gets the `Dismissed(Unknown)` the bus task gives the rest. Only dropping the backend aborts the task (`Drop for Live`). Pinned by `freedesktop_tests.rs` (the runtime held still while the daemon dies with a click in the socket), `freedesktop_bus/dead_bus.rs` and `review_1535.rs` R4. Pinned by `freedesktop_ids_tests.rs` (the interleavings forced) and `freedesktop_bus/restart_order.rs`. The icon file goes in a private 0700 directory (`$XDG_RUNTIME_DIR`, else the cache dir), opened `create_new`. **Action buttons (#3307):** `Notification::action(id, label, f)` stores an `Owned` callback per button; the backend gets only the labels (`Request::actions`) and reports a press as `Event::Action(index)`, so the app's ids never reach a platform and cannot collide with a reserved name (freedesktop's `default`). Keys: Linux `rinch-action-<i>` in `Notify`'s action list after `default`/`Open` (`freedesktop::notify_actions`, `action_event`); Windows `<toast launch="rinch-body">` and `<action arguments="rinch-action:<i>" activationType="foreground">`, read back from `ToastActivatedEventArgs::Arguments` (`toast_xml::activation_event`), capped at `MAX_TOAST_ACTIONS` = 5 because Windows refuses a toast with more; macOS `UNNotificationAction` `rinch-action-<i>` in a `UNNotificationCategory` named by the length-prefixed labels (`apple_actions::category_id`; no hash, so no collision shows one notification another's buttons). `setNotificationCategories` replaces the whole process-wide set, so macOS reads it (`getNotificationCategoriesWithCompletionHandler`), keeps the categories not prefixed `rinch-category-`, and writes back every category rinch knows. Writes are serialized by `apple_actions::Registry` (a static behind a `Mutex`): one write is in flight at a time, a show whose category is not yet confirmed waits in the registry, and a write is confirmed by a second `getNotificationCategories` (the set call is asynchronous) before the waiting shows are added and the next set, if rinch's categories changed meanwhile, is written. So two racing shows both get their buttons and a later write never drops an earlier category. Rinch keeps at most `MAX_CATEGORIES` = 64, least recently used evicted first, never one a show is waiting on. An action ends the entry like a click. **macOS dismissals (#3374):** the center reports a user's dismissal (`UNNotificationDismissActionIdentifier`) only under a category with `UNNotificationCategoryOptionCustomDismissAction`, so a notification with an `on_dismiss` (`Request::wants_dismiss`) gets one: `apple_actions::category_for(actions, wants_dismiss)` names it (`category_id` puts a `dismiss;` marker before the labels, which no label set can start with, so the dismiss and plain variants of one button set are two categories), and a notification with neither buttons nor `on_dismiss` is added with no category and waits for no write. **A close before the add (#3377):** a macOS request is added only from a completion handler (permission, then the category write), so `close` used to find nothing in the center and the request was added afterwards. `apple_pending::Pending` (a static behind a `Mutex`) holds each id from `show` until its add; `close` takes it out (and `Registry::cancel` drops it from the waiting shows, freeing its category for eviction), and `add_request` adds only an id it can take (`apple_pending::add_unless_closed`): it builds the request and copies the icon with the lock **not** held (#3495: a `close` on the main thread used to wait for that disk copy), skips the build for an id already closed, then takes the lock, checks the id once more, and holds the lock until `addNotificationRequest` is sent (a close that came during the build deletes the copy instead), while `close` sends its `removeDelivered`/`removePending` under the same lock, so a close that finds the id gone is sent after the add (that the center then removes it assumes it handles one process's calls in order, which Apple does not document; the category confirmation assumes the same). `query_capabilities` (`notification/capabilities.rs`): the backend answers a `Reply` from any thread, the answer hops to the main thread through `dispatch_main_callback` (injectable `Hop` in tests) into a thread-local map of `Owned` callbacks, so it follows the #183 rule and is never answered inline; a `Reply` dropped unanswered (a backend that stopped) answers `Err(Platform)`; Linux runs `GetCapabilities` on the worker (connecting if needed), Windows answers `with_actions(Some(5))`, macOS `with_actions(None)`. **The portal (#3373):** `backend/linux.rs` owns the worker thread, its current-thread runtime and the `Cmd` channel (`LinuxBackend`), and picks the loop once, on the worker before the first command is read: `Route::from_env` = `RINCH_NOTIFICATION_BACKEND` (`portal`/`freedesktop`, case-insensitive; anything else warns and is ignored), else `Auto { sandboxed: /.flatpak-info exists }`; `Auto { sandboxed: true }` takes the portal only if its `version` property reads ≥ 1 (`portal::available`), else falls back to the server (a manifest may grant `--talk-name`). Never the portal unsandboxed: a host app has no portal app id. `backend/portal.rs` speaks `org.freedesktop.portal.Notification` at `/org/freedesktop/portal/desktop`: `AddNotification(id, {title, body?, default-action: "default" if wants_click, icon: ("bytes", <png>)?, buttons: [{label, action: rinch-action-<i>}]?})`, `RemoveNotification(id)`, `ActionInvoked(id, action, av)` read by the same `freedesktop::action_event`. No key starts with `app.` (the portal would activate the app's `org.freedesktop.Application` action instead of signalling). Portal ids are app-scoped and outlive the process, so rinch's go out as `rinch-<pid hex>.<start nanos hex>-<id>` (`PortalIds`): another instance's or an earlier run's never parses. A live set (inserted before `AddNotification`, so a press signalled before the reply is not lost) gates every event: a press removes it, `close` removes it, sends `RemoveNotification` and reports `Dismissed(Closed)` itself (the portal has no close signal; reported even if the remove call fails, since nothing more will arrive). Expiry and user dismissal are never reported, so an app-lifetime entry of a notification the user dismissed stays in `CALLBACKS` (as on any server that drops notifications silently), and its id stays in the portal backend's live set (8 bytes each) for the life of the process. The icon file is read back on the worker and sent as bytes (the host cannot read the sandbox's runtime dir). **A refused icon (#3505):** xdg-desktop-portal runs a bytes icon through `xdg-desktop-portal-validate-icon` (PNG/JPEG/SVG, square, a raster edge ≤ 512 px, an SVG edge ≤ 4096 px; from 1.19 also ≤ 4 MiB, the `notification` ruleset) and on failure *drops the key* and shows the notification (`parse_serialized_icon` from 1.19, `maybe_remove_icon` in 1.16–1.18): no error. `portal::validator_objection` reads the PNG header (signature, `IHDR`, width, height, byte length; no decode; an empty `0xN` header counts as dropped) and logs a warning naming the reason, and still sends the icon (the portal is the authority). Only a malformed serialization makes the frontend answer `org.freedesktop.portal.Error.InvalidArgument`, and the desktop's backend behind the portal may refuse too, so an `AddNotification` refused with `portal::INVALID_ARGS` (that or `org.freedesktop.DBus.Error.InvalidArgs`) while an icon was attached is sent once more, same id, without the `icon` key, after a warning; a second refusal is reported as `Failed(Platform)`. Pinned in `freedesktop_bus/portal_icon.rs` (the fake's `Refuse::Icons`/`Refuse::All`). Capabilities: `with_actions(None)` once `version` reads, `NoService` if it does not. No owner tracking: the portal keeps notifications by app id across its own restarts. `freedesktop::call_error(e, absent, missing)` is shared; the portal also counts `UnknownInterface`/`UnknownObject`/`UnknownMethod` as "no portal". Pins: `notification/tests/` (`actions.rs` for the main-thread half and each backend's naming; `apple_registry.rs` and `apple_pending.rs` for the macOS category registry and the close-before-add window, platform-neutral so they run on Linux; the Objective-C calls in `backend/macos.rs` are only compile-checked off a Mac; `freedesktop_bus/` for the Linux backend against a private `dbus-daemon` with a fake server, `freedesktop_bus/actions.rs` for buttons and `GetCapabilities`; `freedesktop_bus/portal.rs` with `portal_fake.rs` for the portal backend and the route choice, a fake portal and server on one private bus). Guide: `docs/src/guide/platform.md#notifications`.
+
+**Activation tokens (#3115):** a click or an action that came with an xdg-activation token reaches the main thread as `Event::Activated { token, event }`; `callbacks::deliver` unwraps it and delivers `event` inside `input_token::with_input_token`, so `on_click` and the action callbacks see `input_activation_token()` and their `show_current_window`/`focus_current_window` activate the window with it (see the tray's bullet above). The freedesktop server sends `ActivationToken(id, token)` just before `ActionInvoked` (spec 1.2), so the backend reads all of the interface's signals from **one** `receive_all_signals` stream (`freedesktop::read_signal`), in the server's order: two streams on two tasks could hand the click over before its token. `click_tokens::ServerTokens` keeps a token by (sender, server id) until its `ActionInvoked` takes it or its `NotificationClosed` drops it, capped at 32 (oldest dropped). It lives in `Ids` beside the id mappings, so `Ids::owner_left` drops the tokens of a server that went along with its notifications (#3626): signals are matched on the sender, so no click could take them. The portal (interface version 2) puts it in `ActionInvoked`'s `av` parameter as a `platform-data` `a{sv}` with `activation-token`, after the target if one was set; `click_tokens::portal_token` takes it from whichever dict holds it. Pinned by `freedesktop_bus/click_tokens.rs` (server and portal) and `tests/actions.rs` `a_click_with_a_token_runs_its_callback_with_the_token_3115`.
+
+**The browser (#3372):** `backend/web.rs` (`WebBackend`, behind `cfg(all(target_arch = "wasm32", target_os = "unknown"))`). No worker thread and no `dispatch_main_callback`: nothing drains that queue on the web, so a backend event calls `notification::deliver` straight from the browser's event, or from a microtask (`web::hop`, a `spawn_local` task, which the executor polls from its microtask queue, never in place) where it must not run inside `show`/`close`; `query_capabilities` hops the same way. `show` checks the API (`notification_api`: a window, `isSecureContext`, a `Notification` global, else `Err(Unsupported)`), then the permission: `denied` delivers `PermissionDenied` later; `default` calls `requestPermission` synchronously (so a click handler's user activation counts) and re-reads `permission` when it settles. Each id is tracked in a thread-local `LIVE` map, `Pending` until shown, so a `close` while asking shows nothing. **Two routes.** Without `set_service_worker` (`notification/service_worker.rs`, a `Mutex<Option<String>>` on every target), a page `new Notification` (`Live::Page`): its `onclick`/`onclose`/`onerror` closures live in the entry and are dropped on retirement (`PageNote::retire` clears them before `close`, so the close is not reported twice); actions are dropped with a warning, since Chrome throws a `TypeError` for page notifications with actions; `onclose` is `Unknown`. With one, `backend/web_worker.rs` registers it once per absolute script URL (reusing a `getRegistrations` entry with that `scriptURL`), waits until its active worker is `activated` (an `activating` one is waited on too), and caches the registration; any failure logs and falls back to the page route. **Registering over another worker (#3522):** a scope holds one worker, so registering a script where a different script already holds the scope replaces that worker. Before registering, `scope_is_free` finds the registration whose `scope` is exactly the script's folder and, if it runs another script, pings its worker (the active one, else the waiting, else the installing); rinch registers only if it answers (an earlier URL of rinch's script, `sw.js?v=1` before `?v=2`, or an app worker that imports it). No answer within `PING_TIMEOUT_MS` (10 s: the message has to start an idle worker, and refusing rinch's own worker would take the buttons away for good) refuses the URL with the reason (cached per script URL in `REFUSED` for the page's life), and the show falls back to the page. Refusing any other script URL outright was tried and rejected: it refuses every update. **The ping** (`web_worker::ping`): the page posts `{rinchPing: 1}` with a `MessageChannel` port; rinch's script answers `{rinchPong: 1, client: event.source.id}` on it; the page waits for a message carrying `rinchPong` (another listener's answer on the port does not count) or the timeout. Once the registration is active, the page pings its active worker once (unless an earlier answer already named the client) and keeps the client id (`CLIENT`); a worker that does not answer gets a warning that it will not report clicks. Each `Live::Worker` keeps the registration that showed it, so `close` takes it down there after `set_service_worker` names another. `showNotification` gets `tag = rinch-<page token>-<id>` (a random 64-bit token per page load, so two tabs, or a reload, never take each other's reports), `data = {rinch: {v: 1, page, id, focus, url, client}}` (`client` only once a ping named it) and the actions truncated to `Notification.maxActions` (read through `Reflect`; absent, as in Firefox, is 0) with action keys `rinch-action-<i>`. `close` finds the tag through `getNotifications` and closes it, then reports `Closed` itself. **The worker** (`assets/rinch-notifications-sw.js`, `SERVICE_WORKER_SCRIPT` by `include_str!`) is stateless and acts only on notifications whose `data.rinch.v` is 1: `notificationclick` closes it, on a body click with `focus` (set when `on_click` is) focuses `clients.get(client)`, falling back to the first window whose `url` equals `url` (a tab that closed or reloaded, or a page whose ping went unanswered) (#3521: a URL names the wrong tab when two share it, and a `pushState` makes it name none; a window's `url` in the worker is its URL at creation in Chrome 159 and its current URL in Firefox 160, measured), and posts `{rinchNotification: 1, page, id, event: "click", action}` to every window (`clients.matchAll({type: "window", includeUncontrolled: true})`, so the page need not be controlled); `notificationclose` posts `event: "close"`. The page's one `message` listener on `navigator.serviceWorker` (plus `startMessages`, missing from web-sys, through `Reflect`) checks the marker, the page token, the id and the action key (`web::action_event`: `""` is the body, `rinch-action-<n>` strict, no `+` or leading zero) and delivers only for an id still `Worker` or `Pending` in `LIVE`, so a forged or stale message does nothing. Icons: `write_icon` returns a `data:image/png;base64,` URL (`window.btoa`), and `IconRef` is `String` on the web (`PathBuf` natively). `capabilities`: `with_actions(Some(maxActions))` once a worker is registered and the browser reports more than 0, else `NO_ACTIONS`. **Tests** (`crates/rinch/tests/notification_web_page_3372.rs`, `notification_web_worker_3372.rs`, helpers in `tests/support/notification_web.rs`, run by test-wasm in Chrome and Firefox): `crates/rinch/webdriver.json` grants the permission (Chrome's `profile.default_content_setting_values.notifications`, Firefox's `permissions.default.desktop-notification`) and keeps notifications off the desktop (`--disable-features=NativeNotifications,SystemNotifications`, `alerts.useSystemBackend: false`); the page program swaps `window.Notification` for a recording subclass to drive clicks, errors and the permission states. The worker program serves `tests/support/notification_test_sw.js`, which `importScripts` the shipped worker and adds commands (`click`, `close`, `post`, `list`, `clear`, and for #3521 `whoami`, `focused` (it replaces `WindowClient.focus` with a recorder) and `last` (`clients.matchAll` lists the asking page last, so an iframe at its URL comes first)) that dispatch synthetic `NotificationEvent`s with a stand-in `waitUntil` (an untrusted event's throws). The runner serves the crate directory, so `/assets/...` and `/tests/support/...` resolve. `notification_web_scope_3522.rs` uses the scope `tests/support/sw-scope/` (`app-sw.js`, an app worker that answers nothing; `rinch-sw.js`, rinch's script under an app's path); its refusal test waits out the 10 s ping (a whole binary shares `WASM_BINDGEN_TEST_TIMEOUT`, default 20 s; CI sets 180). Trap: Chrome's `getNotifications` omits a notification while its `showNotification` is still settling, and the test page cannot see rinch's promise, so `show_in_worker` wraps `ServiceWorkerRegistration.prototype.showNotification` (`watch_worker_shows`) and lists only after the show has settled; without that the first test of a run failed about half the time.
 
 ### Global Hotkeys (optional)
 
-Enable with `features = ["global-hotkeys"]` (implies `windowing`, not `desktop`, #2435; off by default, adds no package to `Cargo.lock` — `hotkey::tests::the_backends_add_no_package_to_the_lock`). `rinch::hotkey::register(spec, |ev: &HotkeyEvent| …) -> Result<Hotkey, HotkeyError>` gives **press and release** of a system-wide shortcut on the main thread (one `batch` each, through `rinch_core::dispatch_main_callback`); `Hotkey::rebind`, drop unregisters, and a hotkey registered during a render dies with its component (the #183 menu rule: owner captured at registration, `on_cleanup` unregisters, a dead owner's report is dropped). Shortcut strings read their key through the menu's table (`menu::key_spelling_code`, shared — `every_menu_key_spelling_names_the_same_key_here` pins it) and add sided modifiers (`RightCtrl`), modifier-only bindings (last token a modifier), `Super` distinct from Ctrl, and any W3C `code`. `HotkeyCapture` turns the app's own key events into a shortcut for a settings field. Backends (`crates/rinch/src/hotkey/backend/`): Windows = a `WH_KEYBOARD_LL` hook whose proc only `PostThreadMessageW`s to its own pump thread (`LowLevelHooksTimeout`), plus `RegisterHotKey` to reserve (and swallow) plain chords and report `ERROR_HOTKEY_ALREADY_REGISTERED` as `Conflict`; each key-down first drops keys `GetAsyncKeyState` says are up (`Matcher::key_reconciled`) and a 100 ms poll runs while any key is believed down, so a key-up the hook missed (UIPI) neither strands a binding nor refuses the next chord. macOS = Carbon `RegisterEventHotKey` for plain chords (no permission), a listen-only `CGEventTap` started only for a modifier-only or sided binding (Input Monitoring; `permission()` / `request_permission()`); the tap reconciles modifiers against each event's flag bits and does not feed Caps Lock. Lock keys never count as a held key. X11 = `XGrabKey` to reserve chords (`BadAccess` → `Conflict`) + XInput2 raw key events for press/release; while our own grab is active the server sends core `KeyPress`/`KeyRelease` instead, which feed the same `Matcher`, with XKB detectable auto-repeat on (else a held chord was ~25 Released/Pressed pairs a second). Wayland = the GlobalShortcuts portal over raw zbus on a private thread inside a current-thread tokio runtime (not `ashpd`, which refuses to build with both its runtime features, and the workspace has one crate on each; zbus builds with both and then needs a tokio runtime, which the runtime gives either way). The app first names itself with `org.freedesktop.host.portal.Registry.Register` (KDE refuses an app with no id; the id needs an installed `.desktop` entry; `hotkey::set_app_id`, default the window's app id). When Register answers "App info not found", rinch writes a `NoDisplay=true` stub to `$XDG_DATA_HOME/applications/<id>.desktop` (`shell::rinch_runtime::ensure_desktop_entry`: skipped if a system or user entry exists, `create_new` so nothing is overwritten) and retries for up to 2 s; `hotkey::set_write_desktop_entry(false)` opts out. `system-tray` (ksni) puts zbus in tokio mode in any app with a tray, which is why rfd's portal dialogs run inside a runtime of rinch's own (`dialogs::portal_runtime`, #1526). The user binds in a system dialog, so `register` answers `Binding::Pending` and the outcome arrives as `Binding::SystemChosen`/`Declined` through `on_binding_change`. One session for the backend's life; commands queued in one turn are one BindShortcuts; a portal that will not re-bind gets a new session after everything held is released; a rebind opens ConfigureShortcuts on v2. A rebind bumps the entry's generation, which rides in the backend key (`backend_key`, bits 40+), so a report queued for the old binding is dropped. `HotkeyEvent::chorded` marks a `Released` after another key went down during the hold (toggle apps ignore it). Guide: `docs/src/guide/platform.md#global-hotkeys`. Example: `examples/global-hotkey-demo`.
+Enable with `features = ["global-hotkeys"]` (implies `windowing`, not `desktop`, #2435; off by default, adds no package to `Cargo.lock` — `hotkey::tests::the_backends_add_no_package_to_the_lock`). `rinch::hotkey::register(spec, |ev: &HotkeyEvent| …) -> Result<Hotkey, HotkeyError>` gives **press and release** of a system-wide shortcut on the main thread (one `batch` each, through `rinch_core::dispatch_main_callback`); `Hotkey::rebind`, drop unregisters, and a hotkey registered during a render dies with its component (the #183 menu rule: owner captured at registration, `on_cleanup` unregisters, a dead owner's report is dropped). Shortcut strings read their key through the menu's table (`menu::key_spelling_code`, shared — `every_menu_key_spelling_names_the_same_key_here` pins it) and add sided modifiers (`RightCtrl`), modifier-only bindings (last token a modifier), `Super` distinct from Ctrl, and any W3C `code`. `HotkeyCapture` turns the app's own key events into a shortcut for a settings field. Backends (`crates/rinch/src/hotkey/backend/`): Windows = a `WH_KEYBOARD_LL` hook whose proc only `PostThreadMessageW`s to its own pump thread (`LowLevelHooksTimeout`), plus `RegisterHotKey` to reserve (and swallow) plain chords and report `ERROR_HOTKEY_ALREADY_REGISTERED` as `Conflict`; each key-down first drops keys `GetAsyncKeyState` says are up (`Matcher::key_reconciled`) and a 100 ms poll runs while any key is believed down, so a key-up the hook missed (UIPI) neither strands a binding nor refuses the next chord. macOS = Carbon `RegisterEventHotKey` for plain chords (no permission), a listen-only `CGEventTap` started only for a modifier-only or sided binding (Input Monitoring; `permission()` / `request_permission()`); the tap reconciles modifiers against each event's flag bits and does not feed Caps Lock. Lock keys never count as a held key. X11 and Wayland run on Linux and the BSDs alike (the `freedesktop` cfg alias; the BSDs since #3723). X11 = `XGrabKey` to reserve chords (`BadAccess` → `Conflict`) + XInput2 raw key events for press/release; while our own grab is active the server sends core `KeyPress`/`KeyRelease` instead, which feed the same `Matcher`, with XKB detectable auto-repeat on (else a held chord was ~25 Released/Pressed pairs a second). Wayland = the GlobalShortcuts portal over raw zbus on a private thread inside a current-thread tokio runtime (not `ashpd`, which refuses to build with both its runtime features, and the workspace has one crate on each; zbus builds with both and then needs a tokio runtime, which the runtime gives either way). The app first names itself with `org.freedesktop.host.portal.Registry.Register` (KDE refuses an app with no id; the id needs an installed `.desktop` entry; `hotkey::set_app_id`, default the window's app id). When Register answers "App info not found", rinch writes a `NoDisplay=true` stub to `$XDG_DATA_HOME/applications/<id>.desktop` (`shell::rinch_runtime::ensure_desktop_entry`: skipped if a packaged system or user entry exists, `create_new` so nothing is overwritten; a stub left after a package installs its own entry is removed at start-up, #3412, see `app-and-windows.md` "Window identity on Wayland") and retries for up to 2 s; `hotkey::set_write_desktop_entry(false)` opts out. `system-tray` (ksni) puts zbus in tokio mode in any app with a tray, which is why rfd's portal dialogs run inside a runtime of rinch's own (`dialogs::portal_runtime`, #1526). The user binds in a system dialog, so `register` answers `Binding::Pending` and the outcome arrives as `Binding::SystemChosen`/`Declined` through `on_binding_change`. One session for the backend's life; commands queued in one turn are one BindShortcuts; a portal that will not re-bind gets a new session after everything held is released; a rebind opens ConfigureShortcuts on v2. A rebind bumps the entry's generation, which rides in the backend key (`backend_key`, bits 40+), so a report queued for the old binding is dropped. `HotkeyEvent::chorded` marks a `Released` after another key went down during the hold (toggle apps ignore it). Guide: `docs/src/guide/platform.md#global-hotkeys`. Example: `examples/global-hotkey-demo`.
 
 ### Reduced motion (#2209)
 
@@ -1549,6 +1769,92 @@ theme rule's 0.01ms transitions), the rewrite's unit tests,
 `rinch/tests/reduced_motion_2209.rs` (the override restyling a running window
 and waking the getter; its own binary because the preference is
 process-wide), and the parsers' unit tests in `rinch/src/reduced_motion.rs`.
+
+### Colour scheme (#3277)
+
+The preferred colour scheme reaches three places: the Stylo `Device` (which
+answers `prefers-color-scheme` and picks `light-dark()`'s arm and the system
+colours where an element's `color-scheme` names both schemes or none), the
+theme (`ThemeProviderProps::follow_color_scheme`) and the reactive getter
+`rinch::color_scheme()`.
+
+- **The state** (`crates/rinch/src/color_scheme.rs`): two process atomics, the
+  app's override and the system's scheme, each unset/light/dark;
+  `effective_of(override, system)` gives the override, else the system's,
+  else light. A change (`set_color_scheme`, `set_system_color_scheme`) stores
+  the effective value in `rinch_dom::color_scheme` (the atomic a new
+  document's `DeviceParams::default` starts from, and what every window
+  compares its document against) and then, through `dispatch_main_callback`,
+  bumps the `CHANGED` signal behind the getter and regenerates the theme slot
+  if the last `update_theme` props follow the scheme
+  (`theme_css::follow_color_scheme`). `set_system_color_scheme_here` does the
+  same synchronously, for the main thread at the event loop's start.
+- **The window** (`app/color_scheme.rs`): `App::color_scheme_owed` compares
+  `RinchDocument::prefers_dark_color_scheme` against the effective scheme, in
+  both "anything to do?" predicates; `App::adopt_color_scheme` runs at the top
+  of `resolve_and_repaint` beside `adopt_reduced_motion`. It sets the
+  document's Device (`set_prefers_dark_color_scheme`: a new Device through
+  `set_stylist_viewport`, then a full restyle counted as
+  `FullRestyleReason::Theme`; the same scheme again does nothing) and, for an
+  owned theme (embed contexts, `TestApp`) whose props follow the scheme
+  (`owned_theme_following`, written by `set_owned_theme_props`), regenerates
+  it.
+- **One restyle per change (#3430).** Under a following theme, owned or the
+  slot, a change asks for two whole-document restyles in one frame: the
+  Device's, then the regenerated theme's (`recompute_all_styles_full`), both
+  for `FullRestyleReason::Theme`. One walk always served both, but each was
+  counted. `NodeTree::note_full_restyle` now counts a reason once per owed
+  walk (`Invalidation::full_restyles_owed`, cleared when a request finds no
+  walk owed), so the frame counts one full restyle. Pinned by
+  `app/tests/perf_regression_tests/color_scheme.rs`, which changes the scheme for
+  its own thread alone (`color_scheme::this_thread`, `cfg(test)`): the
+  process's scheme would restyle the windows of every test beside it.
+- **`color-scheme: normal` is light.** Stylo's `is_dark_color_scheme` uses the
+  Device's preference when an element names both schemes *or none*, so with
+  no rule a dark Device would turn `Canvas` and `light-dark()` dark for every
+  page. Chrome keeps `normal` light; the UA sheet's `:root { color-scheme:
+  light }` does the same (inherited, so a page's own `color-scheme` wins).
+- **The system's scheme** (`start_following_os`, from `App::run` before the
+  theme is set up):
+  - Linux: `color_scheme::portal`, a thread with a current-thread tokio
+    runtime and zbus. It subscribes to the portal's
+    `org.freedesktop.portal.Settings.SettingChanged` *before* reading (so no
+    change between the two is lost), reads `org.freedesktop.appearance`
+    `color-scheme` with `ReadOne` (portal version 2), falling back to `Read`
+    (version 1, whose value comes wrapped in one more variant), and maps 1 to
+    dark, 2 to light and 0 ("no preference") or anything else to no system
+    scheme. `App::run` waits up to 500 ms for that first read so the first
+    window opens in the right scheme. No session bus ends the thread at once;
+    a bus without the portal service answers the read with an error, which
+    counts as no system scheme and releases the start; the thread stays
+    subscribed, so a portal that starts later is followed from its first
+    `SettingChanged`.
+  - macOS, Windows: `ActiveEventLoop::system_theme()` in `can_create_surfaces`,
+    before the first window, and `WindowEvent::ThemeChanged` after (rinch sets
+    no per-window theme, so a window's theme is the system's). winit's
+    Wayland and X11 backends answer `None` and send no such event, hence the
+    portal. The portal reader runs on Linux and the BSDs (the `freedesktop`
+    cfg, #3723), whose desktops run the same portal.
+  - Android: `Configuration::ui_mode_night` at `InitWindow` and on every
+    `ConfigChanged`.
+  - Web (`color_scheme/web.rs`): `matchMedia("(prefers-color-scheme: dark)")`,
+    read on first use and followed through its `change` event. The browser
+    evaluates the media query and `light-dark()` itself; this feeds only the
+    getter and the theme.
+  - Embedding hosts and tests: nothing is read; `set_system_color_scheme` is
+    the seam.
+- **Theme following is opt-in.** `follow_color_scheme` is off by default, so a
+  theme stays as `dark_mode` says; the media query and `light-dark()` follow
+  the system by default, as in Chrome.
+
+Tests: `rinch-dom/tests/it/color_scheme_3277_tests.rs` (the media query,
+`light-dark()` under each `color-scheme`, system colours, every kind of sheet
+restyling, the same scheme again restyling nothing),
+`rinch/tests/color_scheme_3277.rs` (the system scheme and the override
+reaching a running window, the getter, an owned and the slot theme following;
+its own binary, as the scheme is process-wide), the portal reader against a
+fake portal on a private bus (`color_scheme/portal/tests.rs`: version 2,
+version 1, no portal) and `color_scheme.rs`'s unit tests.
 
 ### Theme System (optional)
 
@@ -1652,7 +1958,23 @@ after it (it matches `*`). A `color-scheme` on `:root` is the page's: a
 light island turned a dark host's form controls, scrollbars and canvas light.
 Scoped to rinch's markup, the components' native parts (scrollbars, a field's
 caret and selection) still follow the theme's scheme, as their
-`--rinch-*` colours do. It is for an
+`--rinch-*` colours do. The same rule names the full-page root
+`WebDocument::new` creates, `RINCH_ROOT_SELECTOR` (`[id="rinch-root"]`, an
+attribute selector so it stays at (0,1,0) like the class form), so app markup
+with no `rinch-` class of its own under a full-page `mount` takes the theme's
+scheme (#3195); an island adopted with `mount_into` sets no id on its host,
+whose scheme stays the page's. Three base rules the components are designed
+against are kept on rinch's markup (#3194): the border-box reset (with
+`::before`/`::after`), the focus rules `Theme::focus_ring` asks for, and the
+reduced-motion rule when `respect_reduced_motion` is set, each with the
+selector `:where(RINCH_MARKUP_SELECTOR)`, so it has the specificity of its
+page-wide form (`*` is (0,0,0), `:focus-visible` (0,1,0)) and a component
+rule beats it as before. `generate_base_styles` and the island share their
+writers (`push_border_box`, `push_focus_rules`, `push_reduced_motion`), the
+page-wide form passing `*, *::before, *::after` and an empty focus scope, so
+`Global`'s output is byte for byte what it was. The bare-focus scan counts
+`:where(…):focus-visible` as bare (its anchor is inside `:where()`), so the
+ring restyles on a focus change. It is for an
 island in a page with its own stylesheet (`docs/src/guide/wasm.md`, "An island
 on a page you did not style"): the theme `<style>` is appended to `<head>` after
 the page's sheets, so a base rule replaced the page's rule of the same
@@ -1661,12 +1983,26 @@ With `Off` the sheet declares nothing on the page: its one page-level rule is
 `:root` with custom properties only, and every other rule is rinch-scoped.
 Pinned by `crates/rinch/src/theme_css/tests.rs` (every declaration of a rule
 that is not rinch-scoped is a `--*` property, under `ComponentStyles::Off`
-and `Layered`, both schemes; the scheme rule is rinch-scoped),
-`crates/rinch-theme/src/css.rs`'s `island_css_moves_the_color_scheme_off_root`,
-and `crates/rinch-web/tests/it/document/island_base_styles_3191.rs` (a dark page's
-computed root `color-scheme` and `font-size`, `input` scheme and sizing, body,
-`h1` and link styles are unchanged by an `Off` island and changed by a
-`Global` one; the island's `rinch-` element gets the theme's scheme).
+and `Layered`, both schemes; the scheme rule is rinch-scoped; the border-box,
+outline and transition rules are there and scoped). Its reader
+(`theme_css/tests/reader.rs`) splits a selector into compounds and
+combinators and asks whether the subject is a rinch element or inside one: a
+marker under `:not()`/`:has()`, in an `:is()`/`:where()` list with a
+page-level argument, or on a sibling (`.rinch-a + p`) scopes nothing; it reads
+into every group rule (`@media`, `@supports`, `@layer`, `@container`,
+`@scope`, `@starting-style`, `@document`), and a rule inside `@scope (…)` is
+judged by its own selector, erring towards flagging (#3195).
+Also pinned by `crates/rinch-theme/src/css.rs`'s `island_css_*` tests (the
+exact island text; the focus rules follow `focus_ring`),
+`crates/rinch/tests/it/base_styles_off_3194.rs` (a `TestApp`: the text
+input's field is border-box and the same size under `Off` as under `Global`,
+an app `div` with no rinch class stays content-box, and Tab draws the 2px ring
+on a `Button`), and `crates/rinch-web/tests/it/document/island_base_styles_3191.rs`
+(a dark page's computed root `color-scheme` and `font-size`, `input` scheme
+and sizing, body, `h1` and link styles are unchanged by an `Off` island and
+changed by a `Global` one; the island's `rinch-` element gets the theme's
+scheme; a plain element in `#rinch-body` under `WebDocument::new` gets the
+theme's scheme while the page's stays dark).
 
 **Generic font families are repaired on Android** (`crates/rinch-dom/src/fonts/repair.rs`,
 issue #322). fontique maps the `monospace` slot to the literal name `"monospace"`,
@@ -1688,7 +2024,7 @@ clones one untouched `Collection`, made the first time: a clone shares the
 system fonts (fontique keeps them behind an `Arc`) and copies everything else,
 so registered fonts, the generic slots and the fallback cache stay per context.
 `rinch_dom::fonts::system_font_scans()` counts the scans, and
-`app/font_scan_2467_tests.rs` pins one per start-up. The hit-test context
+`app/tests/font_scan_2467_tests.rs` pins one per start-up. The hit-test context
 stays a context of its own: it is used while the document is borrowed.
 
 **Refreshing the shared scan** (#2486). `rinch_dom::fonts::refresh_system_fonts`
@@ -1846,7 +2182,7 @@ never ran, the software frame kept its pixels and the GPU frame came back
 `build_scene` path repaints in full and was not affected. With the frame run,
 the re-shaped IFC roots and text leaves name their own damage (a partial frame
 covers them); the system-font refresh above repaints in full anyway. Pin:
-`crates/rinch/src/app/late_font_2749_tests.rs` (software pixels against a fresh
+`crates/rinch/src/app/tests/late_font_2749_tests.rs` (software pixels against a fresh
 app, before and after a later partial frame; the GPU frame's rects).
 
 **Which characters draw no ink** (`rinch::font::inkless_chars`, core in
@@ -1897,18 +2233,31 @@ third review of #3150 found the table model ignored transforms, composites
 and clip intersection (a `clear` composite, a `PaintScale(0, 0)`, a clip box
 missing its clip glyph were all "inked"). A COLR glyph is judged by the
 software COLR painter's pixels (#3151, through `lookup`, whether or not
-swash draws that face in the build); Vello's COLR drawing departs from the
-spec (#3153: blend modes as source-over, mirrored sweeps, an untransformed
-`fill` rectangle) and is not modelled. `ink/colr.rs` only vouches that Vello
-inks every pixel the software painter inks, for graphs made of finite
-transforms, clip boxes and `fill_glyph`s whose brush is uniformly visible
-(every stop at least 32/255 as Vello resolves the palette, the entry's
-alpha times the paint's; a fainter brush could only reach ink together with
-others, which is not modelled; a linear gradient
-with distinct ends, a radial one whose circles nest, an invertible brush
-transform) or invisible to both: every COLRv0 glyph and the usual COLRv1
-emoji shapes. A composite, a bare clip glyph, a sweep or a paint error is not
-vouched for, and the glyph is inkless; so is every COLR glyph in a build
+swash draws that face in the build). Vello's COLR drawing departed from the
+spec until #3153 (blend modes as source-over, mirrored sweeps, an
+untransformed `fill` rectangle). It follows the spec now, and its pixels
+are held to Chrome's (#3592), but it is not modelled in general.
+`ink/colr.rs` only vouches that Vello inks every pixel the software painter
+inks (#3565, whose module docs give the argument), for graphs made of finite
+transforms, finite clip boxes, clip glyphs with a drawable outline,
+`fill_glyph`s and bare `fill`s whose brush is uniformly visible (every stop
+at least 32/255 as Vello resolves the palette, the entry's alpha times the
+paint's; a fainter brush could only reach ink together with others, which is
+not modelled; a linear gradient with distinct ends, a radial one whose
+circles nest, a sweep with finite angles, an invertible brush transform)
+or invisible to both, and composites in a mode whose result has ink wherever
+its source or backdrop has (`src_over`, `dest_over`, `plus`, every blend
+mode), keeps one of them (`src`, `dest`, `src_atop`, `dest_atop`) or clears
+both, nested no more than two composites (4 layers, Vello's
+`BLEND_STACK_SPLIT`: a blend layer spills in every tile of its bounds, which
+for a glyph with no clip box is the whole window) and 8 clips and layers
+deep: every COLRv0 glyph and
+the usual COLRv1 emoji shapes. `src_in`, `dest_in`, `src_out`, `dest_out`
+and `xor` (which multiply or subtract alphas), a deeper graph (Vello's blend stack outgrows its buffer
+and the frame is not drawn) or a mixed brush is not
+vouched for, and the glyph is inkless; a glyph skrifa cannot paint (a cycle, a
+paint that does not read) is no colour glyph to either painter, which both
+draw its outline (#3155), so it is judged by its outline; so is every COLR glyph in a build
 without `glyph-atlas` (no software painter to ask). **Sizes:** a strike is
 taken from just above the next smaller ppem up to its own, so the glyph is
 asked at 16px, at every strike ppem either painter reads (and each bitmap's
@@ -1938,19 +2287,22 @@ rest as context, monotone-characters clusters, the run's face, size and
 direction (its bidi level), its style's locale as the language, and a shaper
 instance from its synthesis's variation settings; `inkless_chars` sets no
 features, `font-variation-settings` or letter spacing, so parley adds none.
-The script is the exception: parley shapes with its segment's script,
-resolved over the whole text, and a parley `Run` does not report it, so
-harfrust guesses it from the run's own characters (they differ for a run of
-characters with no script of their own, which parley gives the script before
-them; a fork accessor for the run's script would close this). The flag
+The script is parley's segment script, resolved over the whole text, read
+with the fork's `Run::script` (Parley Fork item 27, #3157). Before that
+harfrust guessed it from the run's own characters, which differs for a run
+of characters with no script of their own (parley gives them the script
+before them): in a face with lookups under one script, such a run (a digit
+and a selector at their own bidi level after Arabic, `Rinch Ink Test
+Script`) shaped differently, nothing was set apart and the digit was
+reported inkless. The flag
 deletes exactly the glyphs harfrust would replace with the space glyph and
 nothing else. The same shaping without the flag must equal what parley
 drew per unit (glyphs compared as a multiset: parley gathers an RTL unit's
 clusters in visual order), and each flagged cluster must be whole unflagged
-clusters less only space glyphs; otherwise (a newline parley elides, a
-script that shaped differently) the run's units are parley's with nothing
-set apart, which only judges more strictly. The checks walk each tiling
-once (`drawn::Walk`), so a run costs time linear in its clusters; gathering
+clusters less only space glyphs; otherwise (a newline parley elides) the
+run's units are parley's with nothing set apart, which only judges more
+strictly. The checks walk each tiling once (`drawn::Walk`), so a run costs
+time linear in its clusters; gathering
 each flagged cluster by a search from the run's start was quadratic, and a
 100,000-character line took seconds (`setting_apart_is_linear_in_the_clusters`
 counts the steps). A unit with no glyph left is inkless. A unit of
@@ -1973,7 +2325,8 @@ thread-local ones. Pins:
 faces, `assets/fonts/ink-test/make_fonts.py`: COLRv0 and COLRv1 glyphs, CBDT
 PNG, 0 ppem, and bit- and byte-aligned mask strikes, sbix strikes and a
 `dupe`, glyphs at 31/255 and 32/255 and a tiny outline, and a face whose
-`ccmp` blanks a base before a mark; and #3151's `colr-test` face),
+`ccmp` blanks a base before a mark, and #3157's face whose `ccmp` acts under
+the `arab` script only; and #3151's `colr-test` face),
 `crates/rinch-dom/src/ink/tests/faint.rs` (each painter's half on both sides
 of the threshold), `crates/rinch-dom/src/ink/tests/colr_glyphs.rs`
 (each COLR verdict, a refused raster, the 0 ppem strike) and `crates/rinch/src/font/ink/tests.rs`
@@ -2038,7 +2391,7 @@ first sans text face is `sans-serif` for good, and on a desktop data changes
 no generic slot at all (`registering_data_changes_no_generic_slot_on_a_desktop`
 compares every `GenericFamily::all()` slot in both contexts).
 An explicit claim (`AppFont::sans_serif`, `with_generics`) still prepends. The
-pins are in `crates/rinch/src/app/font_tests.rs` (bare no-system-fonts
+pins are in `crates/rinch/src/app/tests/font_tests.rs` (bare no-system-fonts
 contexts, plus the desktop shape against the platform's map),
 `crates/rinch/tests/main_thread/embed_fonts_2101_2102.rs`, `rinch-dom`'s
 `fonts::repair::tests::data_fill` (the emoji fixture, and a symbol face cut from it)
@@ -2220,8 +2573,26 @@ is not found. The fixtures use bundled stand-ins, not the host's emoji face.
 Stylo Device's provider used to answer `FontMetrics::default()`, so `ex` and
 `ch` were `0.5em` and `cap` was 0. Now the face is fontique's first available
 font for the computed `font-family` (through `parley_font_family`, as for the
-element's text), weight and style. x-height and cap height come from OS/2
-`sxHeight`/`sCapHeight`, unrounded. A table without them (version < 2, or 0;
+element's text), weight, width (`font-stretch`, #3687: a family's condensed
+face at `75%`, as for the element's text, which `FontSettings` carries the
+width to) and style, read at the variation location its text is
+shaped at (#3449): fontique's synthesis, then `opsz` = the size in CSS px
+(clamped to the axis) under `font-optical-sizing: auto`, then
+`font-variation-settings`. rinch's Stylo fork makes those two prioritary
+longhands (#3463, `dependencies.md` "Stylo Fork"), so they are applied with
+`font-weight`, before any property that can hold a font-relative length, and a
+`width: 10ex` on the same element sees them wherever they are declared, as in
+Chrome. Stylo 0.22 applied them with the other longhands in declaration order,
+so a `width` declared first read the inherited values. x-height
+and cap height come from OS/2
+`sxHeight`/`sCapHeight`, unrounded; one an `MVAR` moved is whole units, half
+up, as FreeType rounds the delta (Chrome 159's `10ex` on the axis test face at
+20px is 107.6px, 538 units, where the exact value is 537.5). The ascent, which
+`cap` falls back to, is moved by `hasc` whichever ascender the face uses,
+rounded the same way (the axis face's `10cap` at 30px is 250.2px, 834 units,
+exact 834.375; #3466). skrifa's `Metrics` does both (it reads `MVAR` through
+read-fonts' `compute_delta`, which rounds), so rinch adds no rounding;
+the axis face's Chrome tests fail if skrifa stops. A table without them (version < 2, or 0;
 DejaVu's is version 1) is measured from the top of the `x`/`H` outline hinted
 at the used size in device pixels by skrifa's autohinter in light mode
 (`MeasuredFace`, memoized per ppem). That is Chrome's FreeType `slight` hinting:
@@ -2229,9 +2600,50 @@ it matched Chrome 157 for Times New Roman, Arial, Georgia, Verdana, Courier New
 and DejaVu Sans/Serif/Mono at 11-24px. The unhinted top rounded to a pixel did
 not (Times New Roman 16px `10ex`: 70, Chrome 80). `ch`
 is the `0` advance and `ic` the `水` advance, unrounded, `None` when the face
-lacks the glyph. The provider is `Sync` and cannot borrow the document's
+lacks the glyph. `line-height: normal`, which `lh` and `rlh` read (#3695), is
+the face's ascent, descent and line gap at the used size, each rounded to whole
+pixels (Chrome's line, and parley's), `1.2em` before the face is resolved; every other `normal` in rinch reads the same line (`FontMetricsCache::normal_line`, `ComputedStyle::normal_line`, #3731). The provider is `Sync` and cannot borrow the document's
 `font_cx`, so it answers from a per-document cache (`DeviceParams::font_metrics`)
-keyed by family list, weight and style. A miss is recorded and answered with
+of faces (`ResolvedFace`) keyed by family list, weight, width and style.
+**`font-size-adjust`** (#3687, `font_metrics/size_adjust.rs`) makes the
+provider read the face at the used size the adjustment gives: Chrome 159's
+three steps of `factor * size / aspect(previous)` from the computed size, each
+reading the aspect at the optical size of the step before (#3782; not the fixed
+point, Parley Fork item 30 has the measurements) and at the author's
+`font-variation-settings` (#3719: `"wght" 900` under `ch-width 0.5` reads the
+675-unit `0`), rounded down to 1/64 px; `em` keeps the computed size. parley
+finds that size (`parley::style::FontSizeAdjust::used_size`, Parley Fork items
+28 and 30). Each face keeps the used sizes it gave (`ResolvedFace::used`, up to
+64, the least recently used dropped first, #3781), and so does the document's
+layout context for its layouts, since a search reads the face three times;
+`size_adjust_searches` counts what neither answered. The text
+is drawn at it too (#3700): `FontSettings` carries the computed value
+(`from_stylo::font_features::font_size_adjust`) and every builder pushes it
+with the rest (`push_to`, `span_props`, the IFC root), and parley sizes each
+font of a run on its own aspect, fallback fonts included, at the same
+variations, so the units and the text agree (#3687's table first had the
+units ignore them; Chrome 159 re-measured for #3719 does not). A
+`line-height: normal` line grows with the used size, a number stays relative
+to the computed size, and a flowed span's rect is its font's box at the used
+size (`out_of_flow::inline_rect::font_box`, its cache keyed on the
+adjustment and the size), as a text control's `size`/`cols` width is counted
+in the font at its used size (`form_control::char_metrics`, then read at the
+computed size rather than at 16px and scaled). A text control's height at
+`line-height: normal` is its font's line at the used size too (#3720, see
+`common-issues.md`, "A text control at `line-height: normal`"). `from-font` reads the face
+with no adjustment, its own aspect, under an adjusted ancestor too: the Stylo fork queries the
+provider with `font-size-adjust: none` for it (#3701, `dependencies.md` "Stylo Fork" item 9),
+at the element's own weight, width, style, optical sizing and variations, which the fork
+cascades before `font-size-adjust` (#3719, item 10). A face that lacks the metric is
+sized and measured as Chrome 159 does (#3717, `font_metrics/size_adjust.rs`): no `x`
+glyph reads the ascent as the x-height, an `x` with no ink sizes at an aspect of `1`
+(its `ex` is half a computed em), `ch` with no `0` is half an em of the used size.
+The used size is whole 1/64 CSS px at every device pixel ratio.
+A variable
+face also keeps its metrics per location asked for, keyed on what the
+location adds to the face's synthesis (up to 64, the least recently used
+dropped first, #3466; `MeasuredFace`'s tops per ppem the same way); those need only the face's bytes, so the provider computes them itself
+inside the cascade, with no second pass. A miss is recorded and answered with
 Stylo's fallbacks. The two cascade sites (`resolve.rs` for elements,
 `pseudo.rs` for `::before`/`::after`) then call `resolve_pending(&mut font_cx)`
 and cascade again, so each new font costs one extra cascade, once per document.
@@ -2239,9 +2651,22 @@ A page that uses none of these units never queries the provider. A new cascade
 site has to loop the same way, or it keeps the fallbacks until a later cascade
 of that font. `note_fonts_registered` drops the cache and restyles the elements
 whose style carries Stylo's `DEPENDS_ON_SELF_FONT_METRICS` /
-`DEPENDS_ON_INHERITED_FONT_METRICS`, each with its subtree. Media queries in
-these units, and a vertical writing mode's `ch` (rinch lays none out), still
-get the fallbacks. rinch-web is unaffected: the browser resolves the units.
+`DEPENDS_ON_INHERITED_FONT_METRICS`, each with its subtree. **Media queries** in
+these units read the initial font at `medium` (Stylo's `default_computed_values`,
+the `serif` generic), as Chrome's do (18px a line in Chrome 159 on Linux, the
+Times New Roman `font: initial` line). No cascade asks for that face when the root
+has another font, so `RinchDocument::resolve_media_font` resolves it before a
+Device is installed and before a stylist flush (#3710), once a media query has
+read it (`style_resolution/media_font.rs`, #3746: the Stylo fork's
+`Device::used_media_query_font`, set by a media query in `ex`, `ch`, `cap`, `ic`,
+`lh` or a root form, folded into `media_font_used` across Devices). The first
+evaluation that reads it may read the fallback, so it is resolved right after and
+the media queries asked again (`settle_media_font`), restyling the document when
+an answer flipped; a flush rebuilds the flipped origins before anything is
+styled. `note_fonts_registered` resolves it again and, when a query's answer
+flipped, restyles the whole document (`full_restyle_media_fonts`); a document
+whose media queries read no face skips both. A vertical writing mode's `ch` (rinch lays none out)
+still gets the fallback. rinch-web is unaffected: the browser resolves the units.
 
 **Window chrome inset (not ThemeProvider-generated).** `--rinch-window-top-inset`
 is published at runtime by whatever chrome rinch draws above your content — the
@@ -2269,6 +2694,60 @@ cover the chrome, or clicking the title bar leaves the menu open. Do **not**
 "fix" an overlay of your own by insetting the fixed containing block — that
 would break CSS semantics and make desktop diverge from rinch-web.
 
+#### Component sheets on demand (#3315)
+
+A theme is a `rinch_core::ThemeCss`: the **head** (the `:root` custom
+properties, the base styles and, under `ComponentStyles::Layered`, the
+`@layer rinch-theme, rinch-components;` statement with the theme in
+`rinch-theme`) and the **component sheets**, a `ComponentSheets` naming the
+static catalog `rinch_components::styles::CATALOG` (one entry a style module,
+in the order the sheets were always concatenated) and the mode.
+`rinch::generate_theme` builds it, `rinch::update_theme` puts it in the
+thread's slot (`rinch_core::set_current_theme` / `get_current_theme`), and an
+embed context or `TestApp` keeps its own (`RinchApp::set_owned_theme`).
+
+The desktop document installs the head with `set_theme_css` and hands the
+sheets to `RinchDocument::set_component_sheets`
+(`crates/rinch-dom/src/style_resolution/component_sheets.rs`). A sheet is
+parsed only when an element first carries a class of one of its trigger
+**blocks** (`ComponentSheet::triggers`; a class's block is the class up to its
+first `__` or `--`, `ComponentSheet::block_of`): in `set_attribute` for
+`class`, and over the existing elements when the sheets are set. So a hand-
+written `div { class: "rinch-paper" }` brings the Paper sheet in as the
+`Paper` component does. Until then no rule of the sheet can match, so leaving
+it out changes no style. That rests on one invariant, which
+`crates/rinch/tests/it/component_sheet_triggers_3315.rs` holds every catalog
+entry to by parsing it with Stylo (`rinch_dom::css_audit`): every selector
+requires, outside `:not()`/`:is()`/`:where()`/`:has()`, a class of one of the
+sheet's trigger blocks; no sheet holds a rule that applies without matching
+an element (`@font-face`, `@property`…); and a sheet's `@keyframes` are named
+by no other sheet. A new rule whose class is of another block fails it with
+the list to paste.
+
+**Cascade order is unchanged.** An installed sheet is inserted before the
+next installed sheet after it in the catalog, else before the app's first
+sheet (`load_css`, then `<style>`): the head, the installed sheets in catalog
+order, then the app's CSS, however late a sheet comes in. `set_theme_css`
+re-inserts the head before the first installed component sheet. Under
+`Layered` each sheet is wrapped in `@layer rinch-components { … }`, one layer
+across sheets.
+
+**A theme switch replaces only the head.** Component CSS reads the theme
+through custom properties and takes no theme argument, so the same
+`ComponentSheets` again is a no-op and the installed sheets stay parsed;
+another mode (or `None`) removes every installed sheet and installs what the
+existing elements use. A sheet, once in, stays in for the document's life.
+
+**The reduced-motion re-parse** (#2209) keeps a component sheet's source as
+its catalog entry (`SheetSource::Component`), regenerating the text, not a
+copy of it.
+
+**The web backend** installs the whole theme at once: `get_current_theme_css`
+returns `ThemeCss::full_text` (the head and every included sheet), which goes
+into the `<style data-rinch-theme>` element. The browser's style engine keeps
+it outside the wasm heap. `generate_theme_css_string` and
+`compose_theme_and_component_css` build the same text.
+
 ### Cross-target platform calls (#1773)
 
 - **Message dialogs on the web.** `crates/rinch/src/dialogs.rs` is two modules:
@@ -2294,6 +2773,52 @@ would break CSS semantics and make desktop diverge from rinch-web.
   `dialogs::portal_runtime::tests::a_portal_call_works_in_either_zbus_mode`
   (a private `dbus-daemon`, the call rfd makes; `RINCH_1526_ZBUS_MODE` asserts
   the mode, run in both by the `feature-gated` shard).
+- **Dialogs that leave the loop running (#3146).** The `_async` file and
+  folder dialogs and `file::FilePicker` go through
+  `dialogs/pending.rs`: the builder fills a plain, `Send` `Request`
+  (`dialogs/request.rs`), `pending::start` makes a `Ticket` and returns a
+  `Pending` future at once. Where the desktop runtime drains the native-event
+  queue, the ticket rides `RinchNativeEvent::ShowFileDialog` (for the caller's
+  document) to `RinchRuntime::show_file_dialog`
+  (`shell/rinch_runtime/file_dialogs.rs`), which shows it on the main thread
+  parented to that window (`pending::WinitParent`, rwh through winit's
+  `dyn Window`); with no runtime (before `App::run`, an embed host, no
+  `windowing`) it is shown at once, unparented. `Ticket::show` begins rfd's
+  `AsyncFileDialog` on the main thread (macOS begins its sheet there; Windows
+  spawns its own owned-dialog thread; the portal request is lazy) and drives
+  the future on a short-lived `rinch-dialog` thread inside the portal runtime
+  with pollster; a panic (beginning the dialog or later) or a thread that
+  cannot be made answers `None`, and a dialog that panics as it begins holds
+  no window. A dialog that holds a window sends its answer back with
+  `rinch_core::HostThread::dispatch` to the thread that showed it (the main
+  thread, or a TestApp's own, #2778), where one callback ends the modal hold
+  and resolves the future. One that holds none (no runtime) resolves the
+  future from the dialog thread itself, since the thread that asked may drain
+  nothing. `HostThread::current` is unrouted (`0`) on any thread that is not a
+  host thread (`mark_host_thread`), as `route_write` is: a worker gets a
+  thread tag at its first signal but never drains, and a closure routed to it
+  never ran. **The modal hold** (`dialogs/pending/modal.rs`): a per-document
+  count; while it is non-zero, the shell drops presses, moves, wheels,
+  key-downs, IME text and file drags for that window, and lets releases,
+  cancels, modifiers, focus and every non-input event through. It asks at
+  every place it hands an app input: `RinchRuntime::dispatch_event`, the
+  winit press path in `window_event_for` (which makes its own `MouseDown`,
+  and drops the press before light dismiss or the pressed pointers see it;
+  its trackpad pinch, which goes to a surface or `onwheel` directly; and its
+  key-down, before `route_key_event` can match a menu shortcut), and
+  `dispatch_to_app` for an `InjectedPlatformEvent`; TestApp asks in its
+  `dispatch`/`key_down`. Not held: native (muda) menu activations, which
+  belong to no window; accessibility actions; and the rinch-debug server's
+  commands, which drive the app directly. rinch holds input itself
+  because a portal or zenity dialog is another process's window, which the
+  compositor does not make modal to ours. **TestApp** takes the event in
+  `capture_native_event` into `testing::FileDialog`s
+  (`TestApp::take_file_dialogs`); answer, cancel or drop one to close it. A
+  dropped `Pending` (unmounted asker) cannot close rfd's dialog; its answer is
+  dropped. The blocking forms are unchanged. Pins:
+  `dialogs::pending::tests`, `shell::rinch_runtime::file_dialogs::tests`
+  (a real winit press, pinch and menu chord on a held window), `testing::file_dialog_tests`,
+  `rinch_core`'s `reactive::host_thread::tests`.
 - **`rinch::init_logging()`** (`crates/rinch/src/logging.rs`): desktop (and
   the `android` feature on a non-Android host) = tracing-subscriber `fmt` to
   stderr, ANSI only when `stderr().is_terminal()`, `RUST_LOG` else the given

@@ -195,6 +195,7 @@ use rinch::prelude::*;
 rsx! {
     div {
         onclick: || println!("clicked"),
+        ondblclick: || println!("double-clicked"),
         onmousedown: || {
             let ctx = get_click_context();
             match ctx.button {
@@ -218,6 +219,7 @@ Supported HTML-element event attributes:
 | Attribute | Fires | Closure |
 |---|---|---|
 | `onclick` | Primary press (dispatched on pointerdown — on the web, a touch or pen press that could start a scroll, on a scrolling page or inside a scroller, dispatches on release instead and a scroll drops it; `touch-action: none` keeps it on the press), or Enter/Space on the focused element — see [Keyboard activation](#keyboard-activation). A right or middle press does not run it, on either backend (both did until issue #1093); use `oncontextmenu`, or `onmousedown` with `get_click_context().button`. An overlay backdrop marked `data-backdrop` (`rinch_core::events::BACKDROP_ATTRIBUTE`) is the exception and runs for every button, so a press of any button outside an overlay dismisses it | `Fn()` |
+| `ondblclick` | A left double click (issue #3341): after the second of its two `onclick`s, as the browser fires `dblclick`. On the web it is the browser's own event, with the platform's double-click time and distance. On the desktop the second press counts as one when it comes within 500 ms and 5 px of the first, and the handler runs on that press's release. It runs at the nearest element holding both the pressed and the released element, then walks up to the nearest handler as `onclick` does; when the second click's own handler removed or detached the pressed element, the element under the release stands for it. A press that turns into an element drag or a scrollbar drag is no click, so no double click, and a triple click fires one. A press of another button ends the run (left, right, left is no double click), and one made while the second left press is still held cancels its double click (#3362). Browsers differ there: Chrome fires no `dblclick`, Firefox still fires one, and on the web each does its own; the desktop follows Chrome. On the desktop the count runs 1, 2, 3 and starts over, so the fifth press of one fast run fires a second `ondblclick`, where a browser's count keeps rising and fires none. `get_click_context()` gives the release's position and the handler element's box | `Fn()` |
 | `onmousedown` / `onmouseup` | Pointer press / release (any button) | `Fn()` |
 | `onmousemove` | Pointer moves over the element — at most once per event-loop batch on desktop, at the newest position (see [Pointer moves are coalesced](#pointer-moves-are-coalesced)) | `Fn()` |
 | `onmouseenter` / `onmouseleave` | Pointer enters / leaves the element, as the DOM's `mouseenter` / `mouseleave` on desktop and the web: moving into the element's descendants or between its children fires neither, one move leaves the elements it left innermost first and then enters the new ones outermost first, and the mouse leaving the window leaves everything it was over. A layout, a scroll or a removal that moves another element under a mouse at rest leaves and enters as a move there would (and moves `:hover` and the cursor), as in Chrome; a removed element is not told it was left. On desktop an inline element in a paragraph's text (a link, a span) is entered over its text and its padding | `Fn()` |
@@ -225,6 +227,8 @@ Supported HTML-element event attributes:
 | `oninput` | `<input>`/`<textarea>` value change, per keystroke | `Fn(String)` |
 | `onchange` | Commit boundary: the gesture ends (blur after a modification, Enter, a `<select>` pick) — fires with the final value | `Fn(String)` |
 | `onscroll` | Scroll container scrolls, on either axis | `Fn(ScrollEvent)` — `ev.scroll_top` and `ev.scroll_left`. In a `direction: rtl` container `scroll_left` is the browser's: 0 at the start (the right end shown) and negative toward the left, on both backends |
+| `onscrollsnapchanging` | A snap container's scroll is headed for different snap targets, as it starts or as a gesture moves | `Fn(SnapEvent)` — `ev.snap_target_block` and `ev.snap_target_inline`, each `Option<NodeId>`. On the snap container; does not bubble. See "Scroll snapping" below |
+| `onscrollsnapchange` | A snap container came to rest on snap targets other than the ones it last reported | `Fn(SnapEvent)`, as `onscrollsnapchanging` |
 | `ondragstart` … `ondrop`, `ondragend` | Element drag-and-drop. A cancelled drag (Escape; on desktop also a left press or a window blur while it is live, which prove its release went missing) fires `ondragend` (and `ondragleave` on the target, if it is over one), never `ondrop`. A drag whose pointer rests within 32px of the top or bottom of a scroll container under it scrolls that container (not one a `lock_scroll` overlay locks out), and the drop target scrolled under the still pointer hears `ondragenter` / `ondragover` | `Fn()` |
 | `onfiledrop`, `onfiledragenter`/`onfiledragleave` | OS → app file drop (desktop only: the browser build dispatches none of the three). `onfiledrop` reads the drop point and its own element's box through `get_click_context()` (`mouse_x`/`mouse_y`, `element_*`), in the same frame as a click's, so dropped files can be placed where they were dropped; it did not until issue #1650 | `Fn(Vec<PathBuf>)` / `Fn()` |
 | `ondropfiles` | OS → app file drop on the desktop **and** the web (issue #1771): the files as `LocalFile`s (name, size, path where there is one, bytes read on demand). See [Files From the User](./platform.md#files-from-the-user-web-and-desktop) | `Fn(Vec<LocalFile>)` |
@@ -235,8 +239,8 @@ Supported HTML-element event attributes:
 | `onfocusin` / `onfocusout` | The element or one inside it gains / loses the focus: `onfocus` / `onblur` that bubble | `Fn()` |
 | `onerror` | An `<img>`'s picture failed to load (issues #2202, #2203): the browser's `error` event on the web; on the desktop, once per failure after the layout in which the load's failure arrived (a malformed `data:` URL fails as its `src` is written). `src=""` fails on both, as in Chrome; an `<img>` with no `src` fires nothing. It does not bubble. On the web a source only the app's image scheme understands, answered "not yet", fires it too, as the desktop's loader miss does. The desktop fires it only for `<img>`; on the web it is the browser's event, so a `<video>`, `<audio>` or `<source>` that fails to load runs an `onerror` on it too | `Fn()` |
 
-That list is closed. Any other `on*` name on an HTML element — `ondblclick`,
-`onkeypress`, a typo such as `onclik` — is a compile error that lists the
+That list is closed. Any other `on*` name on an HTML element — `onkeypress`,
+`onauxclick`, a typo such as `onclik` — is a compile error that lists the
 supported events and suggests the nearest one. (Until issue #1590 such a name
 was silently wired as a **click** handler.) A component's `on*` props are its
 own fields and are not affected.
@@ -452,14 +456,29 @@ in `on_cancel` and it runs on every ending but a commit — and an unmount of
 the component that armed the drag, which drops it without calling back.
 
 A drag whose release never arrives is ended the same way, through
-`on_cancel` at the last position `on_move` saw. On rinch-web that happens on
-the first move that reports the button up. Desktop cannot see the button on a
-move, so it ends the drag on the next event that proves the release was
-missed: a **left press** (handled before the press reaches any handler, so
-nothing it dispatches sees the old drag) or the window **losing focus**. Until
-one of those arrives, the stranded drag keeps following the pointer. The same
-press or blur also ends a stranded element drag (cancelled: `ondragend`, no
-`ondrop`), a scrollbar-thumb drag and a text-selection drag.
+`on_cancel` at the last position `on_move` saw, exactly once; the release, if
+it turns up later, commits nothing. On rinch-web that happens on the first move
+that reports the button up. A desktop move carries no button state, so desktop
+asks the operating system instead: while a press gesture is live, on a turn of
+the event loop that moved the pointer and at most every 50 ms, the shell asks
+whether any mouse button is physically held (X11 on Linux and the BSDs,
+Windows and macOS can answer; Wayland cannot). When the OS says none is, and
+still says so on a move that comes at least 50 ms later, the drag is ended on
+that move. The wait is there because the OS can be ahead of the events: a
+release it has already processed may still be on its way to the window, and
+that release must commit the drag rather than find it cancelled. So a stranded
+drag stops following the pointer within about 100 ms of the missed release,
+counted in moves: it ends on the first move after that. Desktop also ends it on the next event that proves the
+release was missed: a **left press** (handled before the press reaches any
+handler, so nothing it dispatches sees the old drag) or the window **losing
+focus**. On Wayland, those two are the only signals, and until one arrives the
+stranded drag keeps following the pointer. Each of these ends also ends a
+stranded element drag (cancelled: `ondragend`, no `ondrop`), a scrollbar-thumb
+drag, a text-selection drag and a render surface's press. The OS is asked only
+about a press the mouse made: a touch or pen gesture is left to the press and
+blur rules. On Windows, the query cannot see the buttons while a secure desktop
+(a UAC prompt) is in front; that prompt also takes focus, and the blur ends the
+drag first.
 
 Three consequences on desktop. A window blur mid-drag cancels the drag even
 when its release would still have arrived (on X11 and Wayland a global hotkey
@@ -506,12 +525,21 @@ div {
 
 [`ScrollEvent`]: https://docs.rs/rinch/latest/rinch/prelude/struct.ScrollEvent.html
 
+**The page scrolls by `<html>`'s `overflow`** (issue #3501), as the viewport
+does in a browser: `html { overflow: hidden }` stops the page scrolling, and
+`html { overflow-y: auto }` scrolls it whatever `<body>` says. With `<html>` at
+`visible` (its default), `<body>`'s overflow decides, and rinch's default is
+`auto`. A `<body>` you make a scroll container with a height of its own
+(`body { overflow: auto; height: 100% }`) keeps scrolling under a `hidden`
+`<html>`, as it does in Chrome.
+
 **`scroll-behavior: smooth`** (issue #2291) animates a *programmatic* scroll of
 the box it is on, as a browser does: a `set_scroll_top`/`set_scroll_left`, a
 `scroll_into_view()` / `scroll_to_fraction()` (the editor's caret reveal as you
 type included) and `NodeHandle::scroll_to`. The page scroller takes it from the
 root element (`html { scroll-behavior: smooth }`), as the viewport does in a
-browser. The scroll glides on the curve Chrome uses for it — `sqrt(distance)`
+browser; `<body>`'s own value applies only to a `<body>` that scrolls itself
+(`body { overflow: auto; height: 100% }` under a `hidden` `<html>`). The scroll glides on the curve Chrome uses for it — `sqrt(distance)`
 frames of 60 Hz, so 400 px in a third of a second, never longer than 1.5 s —
 with `onscroll` on every frame. Right after a smooth write `scroll_top()` still
 reads the old offset, as `scrollTop` does in a browser. A second write mid-way
@@ -523,6 +551,90 @@ list.scroll_to(None, Some(0.0), ScrollBehavior::Instant);   // jump
 list.scroll_to(None, Some(0.0), ScrollBehavior::Smooth);    // glide
 list.scroll_to(None, Some(0.0), ScrollBehavior::Auto);      // as the CSS says
 ```
+
+**`scroll-padding` and `scroll-margin`** shape what a `scroll_into_view()`
+(Tab focus and the editor's caret reveal included) brings into view, as
+`scrollIntoView` does in a browser: the scroller's `scroll-padding` is kept
+clear inside its scrollport, so a row scrolled up to stops below a 48px sticky
+header with `scroll-padding-top: 48px` on the scroller, and the target's
+`scroll-margin` is brought into view around it. A percentage is of the
+scrollport's size. The page scroller takes `scroll-padding` from the root
+element (`html { scroll-padding-top: 48px }`), as the viewport does; `<body>`'s
+own applies only to a `<body>` that scrolls itself. `scroll_to_fraction()`
+places the target in its vertical scroller without either, on both desktop and
+the web; the scrollers further out, and the other axis, read both as
+`scroll_into_view()` does.
+
+**Scroll snapping** (issue #3630) works as in Chrome: a scroller with
+`scroll-snap-type` stops each scroll at a snap position of its children's
+`scroll-snap-align` (`start`, `end`, `center`; two values are block then
+inline). `mandatory` always snaps, `proximity` only within a third of the
+scrollport; `scroll-snap-stop: always` keeps a page key from passing that child.
+Its `scroll-padding` narrows the scrollport the children align in, and a
+child's `scroll-margin` grows the box that aligns. A child taller (or wider)
+than the scrollport can be scrolled through, and snaps at its edges.
+
+```rust
+rsx! {
+    div {
+        style: "display: flex; overflow-x: auto; scroll-snap-type: x mandatory",
+        div { style: "flex: 0 0 100%; scroll-snap-align: center", "One" }
+        div { style: "flex: 0 0 100%; scroll-snap-align: center", "Two" }
+        div { style: "flex: 0 0 100%; scroll-snap-align: center", "Three" }
+    }
+}
+```
+
+On the desktop every scroll snaps: a wheel notch or an arrow key steps to the
+next position, Page Up / Page Down to the one nearest a page on, Home / End to
+the ends; a touchpad, a scrollbar drag or a drag's auto-scroll moves freely and
+glides to the nearest position once it stops (on macOS, Windows and Wayland
+once the fingers lift and any coast ends, or half a second after fingers stop
+moving; elsewhere 150 ms after the last movement). A touchpad flick snaps where
+its coast is headed, as Chrome does.
+`set_scroll_top`, `scroll_to`, `scroll_into_view()` and `scroll_to_fraction()`
+land on the snapped position (`scroll-behavior: smooth` glides to it). After a
+layout a scroller stays on the child it was snapped to, as Chrome does. Not
+done: touchscreen flings. On the web the browser snaps.
+
+`onscrollsnapchanging` and `onscrollsnapchange` (issue #3694) tell a snap
+container which children it snaps to, as Chrome's `scrollsnapchanging` and
+`scrollsnapchange` do. Each gets a `SnapEvent`: `snap_target_block` is the child
+it snaps to vertically and `snap_target_inline` the one horizontally, `None` on
+an axis it does not snap (or, for `proximity`, where no child is in reach).
+Turn an id into a handle with `NodeHandle::handle_for`.
+
+- `onscrollsnapchanging` fires as soon as the child a scroll is headed for
+  changes: at the start of a wheel notch, a key, a fling or a smooth
+  `scroll_to`, naming where it will stop, and as a touchpad, scrollbar drag or
+  auto-scroll moves, naming where it would snap if it stopped there.
+- `onscrollsnapchange` fires once the scroll has come to rest on children other
+  than the ones it last reported. A scroll that ends where it started fires
+  neither, and a write the snap sends back to the same child fires nothing.
+- A programmatic write fires `onscrollsnapchanging`, then `onscroll`, then
+  `onscrollsnapchange`. So does a layout that takes away (or replaces) the
+  child a scroller rests on; one that only moves it fires nothing.
+- A scroller's first snap (on mount, or when it starts snapping or scrolling
+  again) fires `onscrollsnapchange` alone. `scroll-snap-type: none` fires one
+  naming no children; losing its box or its overflow fires nothing.
+- The page's own snapping fires at `<body>`, on both backends.
+
+```rust
+let current = Signal::new(None::<NodeId>);
+rsx! {
+    div {
+        style: "height: 300px; overflow-y: auto; scroll-snap-type: y mandatory",
+        onscrollsnapchange: move |ev: SnapEvent| current.set(ev.snap_target_block),
+        // … children with `scroll-snap-align`
+    }
+}
+```
+
+On the web the browser fires both, and rinch hands them to the same handlers;
+Firefox has neither event yet, so there they never fire.
+
+`scrollbar-gutter` reserves no room, since rinch's scrollbars are overlays that
+take none.
 
 `RinchApp::set_smooth_programmatic_scroll(false)` makes every such scroll land
 on the next frame, with no glide (the hook for the OS reduced-motion setting, #2209, which rinch does
@@ -551,6 +663,19 @@ scrolls: at a display scale of 125% the offsets are multiples of 0.8px. The
 `ScrollEvent` offsets and `scroll_top()` report that snapped value, so
 `set_scroll_top(10.33)` at 125% reads back 9.6. Do not compare an offset you
 wrote with one you read back for equality.
+
+**Scroll geometry** reads as the DOM's on both backends (issue #3212):
+`client_height()` / `client_width()` are the **padding box** less any
+scrollbar that takes room (`clientHeight`; desktop's bars are overlays and take
+none), `client_top()` / `client_left()` the top and left border widths, and
+`scroll_height()` / `scroll_width()` the scrollable overflow measured from the
+padding box's edge (the end padding counts only in a box that scrolls),
+never less than the client size (`scrollHeight`). All six answer 0 for a node
+with no CSS box: `display: none`, `display: contents`, an inline span. So
+`scroll_height() - client_height()` is how far a box scrolls, and a row is in
+view while it lies between `scroll_top()` and `scroll_top() + client_height()`
+from the padding edge. Until #3212 the desktop answered the content box, which
+was short by the padding.
 
 `oninput` and `onchange` follow HTML semantics and are **not** aliases (they
 were before issue #226): `oninput` fires on every keystroke with the live
@@ -682,6 +807,21 @@ again by the label's click: `Checkbox`, `Radio` and `Switch` put their
 them once. A browser runs such a handler twice; rinch-web suppresses the
 second as the gesture's duplicate (#272, #2033) and desktop never raises it
 (#866).
+
+**A `checked` rinch writes is the app's.** Once rinch has written an input's
+`checked` (a `Checkbox`, `Switch` or `Radio` with `checked_fn`, a raw
+`input { r#type: "checkbox", checked: {|| on.get()} }`, or a static
+`checked: true` / `checked: false`), a click that runs an
+`onclick` on or above it does not toggle it on its own: the handler changes
+the state, and `.checked`, `:checked` and what assistive technology reads
+follow the state, by mouse, by Space and on a press of the label (issue
+#3169). A handler that leaves the state alone leaves the box as it was. This
+is the desktop's rule, where `:checked` is the attribute and nothing else.
+A static `checked:` with an `onclick` therefore never moves, on the web as on
+the desktop: bind it to state the handler changes. A checkbox with no `checked:`
+at all still toggles natively on the web, and
+so does one that reports itself through its own `oninput`/`onchange`, even
+inside a clickable row: those read `.checked` after the browser's toggle.
 `TextInput`'s and `Textarea`'s labels are not yet associated with their field,
 so a press on them focuses nothing on either backend (#2034).
 
@@ -737,8 +877,28 @@ height would put it. ArrowUp on the first line goes to the start of the text and
 ArrowDown on the last line to its end; in a single-line `<input>` that is all
 they do (Chrome's behaviour on Linux and Windows). Shift extends the selection.
 Without Shift a selection collapses, moving from its start (up) or its end
-(down). An `<input type="number">` is not moved: a browser steps its value
-there, which desktop does not do.
+(down). In an `<input type="number">` they step its value instead, as in
+Chrome: up or down by its `step` (1 by default), kept within `min` and
+`max`, an empty field starting from 0. Each step fires `oninput` and then
+`onchange` at once; a `readonly` one does not step.
+
+An `<input type="range">` takes the keyboard focus as a control, not a text
+field. ArrowUp and ArrowRight raise it by a step and ArrowDown and ArrowLeft
+lower it (Left and Right swap when it is `dir="rtl"`), Page Up and Page Down
+move it a tenth of its range, and Home and End go to `min` and `max`. A key
+that changes the value writes it to the `value` attribute and fires `oninput`
+and then `onchange`. Its value is kept on its range and step, as a browser
+keeps it.
+
+The pointer works it as in Chrome. A press focuses it (any button) and, with
+the primary button, moves its thumb's centre to the pointer and fires
+`oninput`; a press on the thumb itself grabs it where it is. Dragging then
+follows the pointer wherever it goes, outside the input and the window too,
+firing `oninput` at each change, and the release fires `onchange` once if the
+value moved. The track is the input's content box and the thumb is Chrome's
+16px square, so a 200px range from 0 to 100 reads 23 at 50px in. rinch paints
+no native thumb: give the input a size, and draw the slider you want over it
+(or use the `Slider` component). A disabled range takes no press.
 
 Where a soft-wrapped line is shorter than the column aimed at, the caret goes
 to the line's wrap point — after its last character, and after the space the
@@ -1042,6 +1202,26 @@ anything that can move the element.
 the box a `position: fixed; inset: 0` element fills — for code that keeps
 something on screen (desktop: the last layout's; web:
 `documentElement.clientWidth/clientHeight`; `None` before a first layout).
+`NodeHandle::viewport_signal()` is its reactive twin, as `bounds_signal()` is
+`bounding_rect()`'s (#3662): a `Signal<(f32, f32)>` that changes when the
+viewport does, published after each desktop layout and, in a browser, in the
+frame after a resize. It starts at `viewport_size()` (`(0, 0)` without one), is
+shared by every call in one owner, and stops being published when its owner is
+disposed or its document goes (a closed window, an unmounted web root). In a browser it follows a page scrollbar appearing or going too
+(#3675).
+`NodeHandle::scroll_size_signal()` is the reactive `(scroll_width(),
+scroll_height())` of an element (#3675), published with its bounds signals: it
+wakes when what the element holds changes extent inside a box that keeps its
+size (content running past a fixed width, or growing behind a `max-height`),
+which a `bounds_signal()` cannot see.
+`NodeHandle::computed_rtl_signal()` is the reactive `computed_rtl()` (#3735):
+whether the element's computed `direction` is `rtl`, published with its bounds
+signals and waking only when the direction flips, whether or not anything moved
+on screen. It starts at the direction the element has now, or left to right
+before its first style pass (desktop) or while it is detached (web). In a
+browser a flip is seen after a DOM write (a `dir` or class flipped, a `<style>`
+edited) or a window resize; one made only through the CSSOM (`insertRule`,
+`adoptedStyleSheets`) waits for the next.
 `NodeHandle::layout_pending()` says whether what `bounding_rect()` answers is
 already out of date: `true` on desktop after a write the next layout has not
 seen, always `false` in a browser.
@@ -1121,6 +1301,50 @@ rsx! {
 }
 ```
 
+### Lists of nodes, and SVG
+
+A `Vec<NodeHandle>` or `Option<NodeHandle>` in braces is inserted into its
+parent element as it is: each node of the list in order, the node of a `Some`,
+nothing for `None` or an empty list. No element is put around them, so
+`ul { {items} }` is `ul > li` and a `:first-child` or `ul > li` rule sees the
+items themselves.
+
+```rust
+let lines: Vec<NodeHandle> = [25, 50, 75]
+    .iter()
+    .map(|y| rsx! { line { x1: "0", x2: "100", y1: {y.to_string()}, y2: {y.to_string()}, stroke: "red" } })
+    .collect();
+let marker: Option<NodeHandle> = Some(rsx! { circle { cx: "50", cy: "50", r: "10", fill: "blue" } });
+let show = Signal::new(true);
+
+rsx! {
+    svg { viewBox: "0 0 100 100", style: "width: 200px; height: 200px",
+        {lines}
+        {marker}
+        if show.get() {
+            line { x1: "0", y1: "0", x2: "100", y2: "100", stroke: "green" }
+            line { x1: "100", y1: "0", x2: "0", y2: "100", stroke: "green" }
+        }
+    }
+}
+```
+
+Where several nodes have to travel as one — a branch of an `if` or `match` or
+a `for` row with more than one child, control flow at the root of an `rsx!` or
+a component, a list that is a branch's only child — rinch groups them in a
+wrapper that suits the place it lands: an SVG `<g>` inside an `<svg>`, and
+`<div style="display:contents">` in HTML, including the HTML inside a
+`<foreignObject>`. Neither changes how its children lay out or paint. (Until
+#3274 the wrapper was always the `div`, which SVG does not draw, so shapes
+added these ways were missing.)
+
+Children you hand to a component are built before the component places them,
+so a multi-child branch written there gets the HTML wrapper; inside an `<svg>`
+give such a branch one root, such as a `g { … }`. A list handed to a component
+also stays **one** of its children (a wrapper holding the list), because a
+component may read its children by position: in `ContextMenu { {target} … }`
+the first child is the target.
+
 ## Reactive Expressions
 
 For fine-grained reactivity, use **closure syntax** `{|| expr}` to create expressions that automatically update when signals change. Without the closure, values are captured once at initial render and never update.
@@ -1156,6 +1380,32 @@ rsx! {
 
     // Conditional text
     p { {|| if count.get() > 10 { "Many clicks!" } else { "Keep clicking" }} }
+}
+```
+
+A reactive closure (text, an attribute, `style:`, `class:` or a style
+shorthand) may return any `Display` type, not only a `String`. rinch formats
+it into a reused buffer, so returning a number, a `&'static str` or a type of
+your own whose `Display` writes the value directly costs no allocation to
+format; `format!` and `to_string()` in the closure build a `String` each time.
+(Storing a changed value can still allocate inside the document.) A value
+that formats straight from a signal:
+
+```rust
+struct Points(u32);
+impl std::fmt::Display for Points {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for x in 0..100u32 {
+            write!(f, "{x},{} ", 50 + (x + self.0) % 20)?;
+        }
+        Ok(())
+    }
+}
+
+rsx! {
+    svg { viewBox: "0 0 100 100",
+        polyline { fill: "none", stroke: "red", points: {move || Points(t.get())} }
+    }
 }
 ```
 
@@ -1260,7 +1510,7 @@ This approach has benefits:
 | `if`/`else` blocks | ✅ Yes | Native reactive conditional rendering |
 | `for` loops | ✅ Yes | Native reactive list rendering with keyed reconciliation |
 | `match` blocks | ✅ Yes | Native reactive multi-branch rendering |
-| `.iter().map()` | ✅ Yes | Creates a `display:contents` wrapper for the Vec |
+| `.iter().map()` | ❌ Built once | A `Vec` child of an element goes in bare, one node after another (see [Lists of nodes](#lists-of-nodes-and-svg)); use `for` to update it |
 | Window/Menu | N/A | Native OS elements, not DOM |
 
 ## Control Flow
@@ -1653,9 +1903,75 @@ rsx! {
 
 **What is not cloned.** A value only one site names is moved, exactly as before,
 so a type that isn't `Clone` keeps working where it always did. A value bound
-*inside* a repeating body — a `let` at the top of a branch, the `for` item
-itself — is a fresh local on every run and is never cloned. `Signal` and `Memo`
-are `Copy`, so where a shadow does fall on one it is a copy, not an allocation.
+*inside* a repeating body — a `let` at the top of a branch — is a fresh local on
+every run and is never cloned. `Signal` and `Memo` are `Copy`, so where a shadow
+does fall on one it is a copy, not an allocation.
+
+**Names that are not variables** (#3585). The macro sees only syntax, so it
+takes a lowercase name for a variable unless it can see otherwise. It can see a
+`static`, `const` or `fn` written in a block of the closure itself, and
+a `macro_rules!` there that reuses a std macro's name (`format!`, `vec!`, …);
+a std-named macro whose arguments std's own macro would reject (`format!(a,
+b)`, with no format string first) is not read either. A **lowercase `static`
+declared outside the `rsx!`** is out of its sight: named by a `move` closure the
+macro shadows, it is taken for a variable and the shadow fails (E0530, "let
+bindings cannot shadow statics"). Name statics in `UPPER_CASE`, as the
+`non_upper_case_globals` lint already asks, and the macro leaves them alone.
+
+**The `for` item, named by two sites of one row** (#3127). Within one run of a
+`for` body, a reactive attribute's effect and a `move` handler (or a nested
+`if`, or a component's `move` handler prop) that name overlapping parts of the
+item would each move them. The macro gives every such site but the first a
+clone of the item binding, made at the top of the row before any of your `let`s
+run:
+
+```rust
+for chip in chips.get() {
+    button {
+        key: chip.id,
+        aria-label: format!("Remove {}", chip.name),
+        onclick: move || announce.set(format!("Removed {}", chip.name)),
+        "x"
+    }
+}
+```
+
+Sites naming disjoint fields (`chip.id` in one, `chip.name` in the other) clone
+nothing. The clone is of the whole binding, so an item that is a reference
+(`&'static Row`) stays the same reference: a `Cell` behind it is shared and a
+borrow through it keeps its lifetime. It costs one clone of the item per extra
+site per row, also where the shared part is a `Copy` field that compiled before.
+
+A plain item (`for chip in …`) or a tuple pattern (`for (id, name) in …`) is
+cloned binding by binding. Any other pattern (`for Row { id, name } in …`) is
+handled through the item: the row takes the item whole, clones it, and
+destructures the item and the clone with your pattern, so a field binding need
+not be `Clone` itself. A `mut` binding is never cloned. **These still need a
+manual clone**, as a leading `let` of the body:
+
+- a `let` in the body that rebinds an item name, which hides the item from the
+  sites after it (for a struct pattern, any of its names);
+- a **field** of the item named only inside a macro by a site in a nested
+  `if`, `match` or `for`, or by a reactive `move` closure
+  (`{move || format!("{}", chip.name)}`): an E0507. The macro reads the
+  arguments of std's `format!`-family macros, `dbg!`, `vec!` and `matches!`,
+  and clones a value named there whole (`format!("{:?}", chip)`,
+  `format!("{chip:?}")`), but not one named through a field, since cloning the
+  whole value could break code where only a `Copy` field was taken;
+- a site the analysis cannot read (inside a closure inside a macro's body that
+  does not parse as expressions).
+
+```rust
+for chip in chips.get() {
+    let name = chip.name.clone();
+    div {
+        key: chip.id,
+        if show.get() {
+            button { onclick: move || announce.set(format!("Removed {name}")), "x" }
+        }
+    }
+}
+```
 
 **What still needs a manual `.clone()`.** The analysis is lexical: it cannot see
 a value hidden inside a macro (`format!("{}", label)` hides `label` from it), and
@@ -1704,7 +2020,11 @@ for item in items.get() {
 }
 ```
 
-If no `key:` prop is provided, items are keyed by their `Debug` representation (fallback).
+If no `key:` prop is provided, items are keyed by the `Debug` representation of
+what the loop pattern binds (fallback): the item for `for item in …`, the tuple
+of bound names for a destructuring pattern. So `for Chip { id, .. } in rows` is
+keyed by `id` and `Chip` need not implement `Debug`, and `for _ in 0..3` works
+too (every row's key is `()`, and repeats are kept, see below).
 
 **Keys must be unique within one list.** The whole reconcile rests on one key
 naming one item and one DOM node, so a repeat used to leave a row that rendered,
@@ -1992,6 +2312,11 @@ When the list changes, `for` uses the LIS (Longest Increasing Subsequence) algor
 // - Items "b" and "c" stay in place (part of LIS)
 ```
 
+Inserts and moves are applied left to right in the new list's order, each one
+placed directly after the row the new list puts before it. So the rows always
+end up in exactly the new list's order, however many moved and arrived in one
+update.
+
 This means:
 - **Unchanged items** keep their DOM nodes (no re-render)
 - **Moved items** are repositioned in DOM (no re-create)
@@ -2091,6 +2416,29 @@ div { p: {|| if big.get() { "xl" } else { "sm" }}, "Dynamic padding" }
 div { p: "md" }    // becomes: padding: var(--rinch-spacing-md)
 div { p: "20px" }  // becomes: padding: 20px (passed through)
 ```
+
+### A component prop cannot be named like a shorthand
+
+At a call site every shorthand name is a style, on a component as on an
+element: `rsx!` decides from the name alone, because a macro cannot see which
+fields the component's struct has. So a `#[component]` prop named `top`,
+`left`, `w`, `p`, `display`, `pos` or any other shorthand in the table above,
+or `style`, `class`, `ref` or `key` (which `rsx!` also keeps for itself: the
+root's style and class, a binding of the root, the `for` key), could never be set:
+the value written for it went to the root instead, and the prop kept
+its default (issue #3304). Declaring one is a compile error at the prop, which
+asks for another name (`ceiling` for a `top`, `width_px` for a `w`):
+
+```rust
+#[component]
+pub fn Plot(top: Memo<f64>) -> NodeHandle { … }
+// error: component prop `top` cannot be set from `rsx!`: at a call site `top:`
+//        is the style shorthand for `top` on the component's root element, …
+```
+
+A component written by hand (`impl Component`) is not checked, and the same
+holds there: `Paper`'s `p` and `Space`'s `w` and `h` fields are set only from
+Rust, and `Paper { p: "md" }` in `rsx!` pads the root through the shorthand.
 
 ### Application Order
 

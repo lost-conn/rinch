@@ -6,8 +6,11 @@ use rinch_core::dom::{DomTree, NodeId};
 
 use crate::ifc_scope::IfcSeed;
 use crate::node::{DirtyFlags, NodeKind};
+use crate::style_resolution::Insertion;
+use crate::stylo_impl::child_defeats_empty;
 
 use super::RinchDocument;
+use super::clear_children::Cleared;
 
 impl DomTree for RinchDocument {
     fn doc_key(&self) -> u64 {
@@ -48,7 +51,7 @@ impl DomTree for RinchDocument {
             let old_index = self.remove_from_children(old_parent, c);
             self.note_child_list_changed(old_parent, old_index);
             // Remove from old taffy parent
-            if let Some(old_taffy_parent) = self.tree.nodes[old_parent].taffy_id {
+            if let Some(old_taffy_parent) = self.tree.taffy.taffy_of_node(old_parent) {
                 self.taffy_detach_contribution(old_taffy_parent, c);
             }
             // A move *out of* the document is a detach (#702).
@@ -63,10 +66,12 @@ impl DomTree for RinchDocument {
         let len = self.tree.nodes[p].children.len();
         let pos = self.clamp_between_generated(p, c, len);
         self.tree.nodes[p].children.insert(pos, c);
+        self.tree.note_a11y_children(p);
         // Sync taffy
-        if let (Some(parent_taffy), Some(child_taffy)) =
-            (self.tree.nodes[p].taffy_id, self.tree.nodes[c].taffy_id)
-        {
+        if let (Some(parent_taffy), Some(child_taffy)) = (
+            self.tree.taffy.taffy_of_node(p),
+            self.tree.taffy.taffy_of_node(c),
+        ) {
             if pos == len {
                 self.taffy_add_child_checked(parent_taffy, child_taffy);
             } else {
@@ -91,7 +96,7 @@ impl DomTree for RinchDocument {
 
         // Siblings a structural selector ties to the new child (`+`, `~`,
         // `:nth-child`, `:last-child`, the parent's `:empty`).
-        self.note_child_inserted(p, c, true);
+        self.note_child_inserted(p, c, pos, Insertion::New);
 
         // Recompute styles for the inserted subtree to pick up ancestor-based selectors.
         // Suppressed during bulk DOM operations (render_block_at) to batch into one pass.
@@ -137,7 +142,7 @@ impl DomTree for RinchDocument {
         // Sync taffy: remove the child's contribution — for a spliced
         // `display: contents` child that is its children's slots, not its
         // own already-detached id (#517).
-        if let Some(parent_taffy) = self.tree.nodes[p].taffy_id {
+        if let Some(parent_taffy) = self.tree.taffy.taffy_of_node(p) {
             self.taffy_detach_contribution(parent_taffy, c);
         }
         // Invalidate parent's IFC
@@ -174,7 +179,7 @@ impl DomTree for RinchDocument {
             self.tree.seed_ifc(old_parent, IfcSeed::Children);
             let old_index = self.remove_from_children(old_parent, c);
             self.note_child_list_changed(old_parent, old_index);
-            if let Some(old_taffy_parent) = self.tree.nodes[old_parent].taffy_id {
+            if let Some(old_taffy_parent) = self.tree.taffy.taffy_of_node(old_parent) {
                 self.taffy_detach_contribution(old_taffy_parent, c);
             }
             // A move *out of* the document is a detach (#702).
@@ -194,6 +199,7 @@ impl DomTree for RinchDocument {
             .position(|&x| x == r)
             .unwrap_or(len);
         let pos = self.clamp_between_generated(p, c, asked);
+        self.tree.note_a11y_children(p);
         let insert_pos = if pos < len {
             self.tree.nodes[p].children.insert(pos, c);
             Some(pos)
@@ -202,9 +208,10 @@ impl DomTree for RinchDocument {
             None
         };
         // Sync taffy
-        if let (Some(parent_taffy), Some(child_taffy)) =
-            (self.tree.nodes[p].taffy_id, self.tree.nodes[c].taffy_id)
-        {
+        if let (Some(parent_taffy), Some(child_taffy)) = (
+            self.tree.taffy.taffy_of_node(p),
+            self.tree.taffy.taffy_of_node(c),
+        ) {
             if let Some(pos) = insert_pos {
                 // Where this DOM position lands in the parent's *attached*
                 // Taffy children (#477) — not a count of DOM siblings.
@@ -226,7 +233,7 @@ impl DomTree for RinchDocument {
         // the new nodes' layout positions after layout runs.
         self.mark_subtree_paint_dirty_ids(c);
 
-        self.note_child_inserted(p, c, true);
+        self.note_child_inserted(p, c, insert_pos.unwrap_or(len), Insertion::New);
 
         // Recompute styles for the inserted subtree to pick up ancestor-based
         // selectors — unless it only moved within its parent (#914).
@@ -265,8 +272,18 @@ impl DomTree for RinchDocument {
         // A non-empty child swapped for a non-empty one leaves the parent's
         // `:empty` where it was (the editor's view diff does this for every
         // mark it applies).
-        let keeps_nonempty = crate::stylo_impl::child_defeats_empty(&self.tree.nodes[old.0])
-            && crate::stylo_impl::child_defeats_empty(&self.tree.nodes[new.0]);
+        // An element swapped for one of the same name moves no other child's
+        // position either, by index or by type (#3591).
+        let kind = {
+            let (o, n) = (&self.tree.nodes[old.0], &self.tree.nodes[new.0]);
+            if o.is_element() && !o.is_pseudo_element && o.tag() == n.tag() {
+                Insertion::SameNameSwap
+            } else if child_defeats_empty(o) && child_defeats_empty(n) {
+                Insertion::NonEmptySwap
+            } else {
+                Insertion::New
+            }
+        };
         self.invalidate_ifc_for_node(old.0);
         self.clear_ifc_root_recursive(old.0);
         self.invalidate_ifc_for_node(new.0);
@@ -285,7 +302,7 @@ impl DomTree for RinchDocument {
                 self.tree.seed_ifc(old_parent, IfcSeed::Children);
                 let old_index = self.remove_from_children(old_parent, new.0);
                 self.note_child_list_changed(old_parent, old_index);
-                if let Some(old_taffy_parent) = self.tree.nodes[old_parent].taffy_id {
+                if let Some(old_taffy_parent) = self.tree.taffy.taffy_of_node(old_parent) {
                     self.taffy_detach_contribution(old_taffy_parent, new.0);
                 }
                 // A move *out of* the document is a detach (#702).
@@ -294,20 +311,24 @@ impl DomTree for RinchDocument {
                 // of #1737).
                 self.note_select_content_changed(old_parent);
             }
+            // While `old` is still in the list: the `:has()` anchors it can
+            // be completing (`relative_invalidation.rs`).
+            self.note_relative_removal(old.0);
             // Replace old with new in parent's children
-            if let Some(pos) = self.tree.nodes[parent_id]
+            let at = self.tree.nodes[parent_id]
                 .children
                 .iter()
-                .position(|&x| x == old.0)
-            {
+                .position(|&x| x == old.0);
+            if let Some(pos) = at {
                 self.tree.nodes[parent_id].children[pos] = new.0;
+                self.tree.note_a11y_children(parent_id);
                 // Sync taffy: remove old's contribution (for a spliced
                 // `display: contents` node that is its children's slots,
                 // not its own already-detached id — #517), insert new at
                 // the same position
-                if let Some(parent_taffy) = self.tree.nodes[parent_id].taffy_id {
+                if let Some(parent_taffy) = self.tree.taffy.taffy_of_node(parent_id) {
                     self.taffy_detach_contribution(parent_taffy, old.0);
-                    if let Some(new_taffy) = self.tree.nodes[new.0].taffy_id {
+                    if let Some(new_taffy) = self.tree.taffy.taffy_of_node(new.0) {
                         let taffy_idx = self.compute_taffy_child_index(parent_id, pos);
                         self.attach_taffy_child_at(
                             parent_taffy,
@@ -332,7 +353,9 @@ impl DomTree for RinchDocument {
             self.tree.seed_ifc(new.0, IfcSeed::Subtree);
             self.push_dirty_flags(parent_id, DirtyFlags::LAYOUT | DirtyFlags::CHILDREN);
 
-            self.note_child_inserted(parent_id, new.0, !keeps_nonempty);
+            if let Some(at) = at {
+                self.note_child_inserted(parent_id, new.0, at, kind);
+            }
             if new_moved {
                 self.mark_subtree_paint_dirty_ids(new.0);
             }
@@ -401,7 +424,7 @@ impl DomTree for RinchDocument {
             // consults `Node::contents_spliced` as well as computed display
             // (#520), which is the only record of a wrapper still spliced
             // after its computed display has already changed back.
-            if let Some(parent_taffy) = self.tree.nodes[parent_id].taffy_id {
+            if let Some(parent_taffy) = self.tree.taffy.taffy_of_node(parent_id) {
                 self.taffy_detach_contribution(parent_taffy, node.0);
             }
             self.invalidate_parent_ifc(parent_id);
@@ -525,7 +548,7 @@ impl DomTree for RinchDocument {
             self.tree.seed_ifc(old_parent, IfcSeed::Children);
             let old_index = self.remove_from_children(old_parent, c);
             self.note_child_list_changed(old_parent, old_index);
-            if let Some(old_taffy_parent) = self.tree.nodes[old_parent].taffy_id {
+            if let Some(old_taffy_parent) = self.tree.taffy.taffy_of_node(old_parent) {
                 self.taffy_detach_contribution(old_taffy_parent, c);
             }
             // A move *out of* the document is a detach (#702).
@@ -540,10 +563,12 @@ impl DomTree for RinchDocument {
         // generated boxes included, and kept between those boxes (#1629).
         let actual_index = self.clamp_between_generated(p, c, index.min(len));
         self.tree.nodes[p].children.insert(actual_index, c);
+        self.tree.note_a11y_children(p);
         // Sync taffy
-        if let (Some(parent_taffy), Some(child_taffy)) =
-            (self.tree.nodes[p].taffy_id, self.tree.nodes[c].taffy_id)
-        {
+        if let (Some(parent_taffy), Some(child_taffy)) = (
+            self.tree.taffy.taffy_of_node(p),
+            self.tree.taffy.taffy_of_node(c),
+        ) {
             // Including the append leg (`actual_index == len`), which has no
             // separate `add_child` path — an out-of-range index used to lose
             // the child here with nothing to catch it (#477).
@@ -564,7 +589,7 @@ impl DomTree for RinchDocument {
             self.mark_subtree_paint_dirty_ids(c);
         }
 
-        self.note_child_inserted(p, c, true);
+        self.note_child_inserted(p, c, actual_index, Insertion::New);
 
         // Recompute styles for the inserted subtree to pick up ancestor-based
         // selectors — unless it only moved within its parent (#914).
@@ -610,25 +635,7 @@ impl DomTree for RinchDocument {
         // generated `::before` / `::after` boxes stay (#1630); the parsed
         // children are appended between them below (`append_child` keeps
         // them there, #1629).
-        let (lo, hi) = self.own_children_range(node.0);
-        let old_children: Vec<_> = self.tree.nodes[node.0].children[lo..hi].to_vec();
-        for child in old_children {
-            // The child's pixels are recorded where it was painted before it
-            // is freed, as `remove_node` does (#966): nothing can reach its
-            // rects once `remove_subtree` has dropped it.
-            self.mark_subtree_paint_dirty(child);
-            self.clear_ifc_root_recursive(child);
-            // Remove each child's contribution from taffy — for a spliced
-            // `display: contents` child that is its children's slots, not
-            // its own id (#517). Must run before `remove_subtree`, which
-            // drops the slab nodes the contribution walk reads.
-            if let Some(parent_taffy) = self.tree.nodes[node.0].taffy_id {
-                self.taffy_detach_contribution(parent_taffy, child);
-            }
-            self.tree.nodes[child].parent = None;
-            self.free_subtree(child);
-        }
-        self.tree.nodes[node.0].children.drain(lo..hi);
+        self.clear_own_children(node.0, Cleared::Freed);
         // `:empty` on the node, and whatever a structural selector ties to
         // its children, can have moved (each re-append below notes its own
         // insertion; a clear-to-empty has none).

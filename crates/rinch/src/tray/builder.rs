@@ -1,17 +1,17 @@
 //! The tray builder.
 
 use super::activate::{ActivateCallback, register_activate};
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(freedesktop))]
 use super::activate::{install_tray_click_handler, remember_activate};
 use super::availability::Availability;
 use super::{TrayError, TrayIcon, TrayIconImage, TrayResult};
-#[cfg(target_os = "linux")]
+#[cfg(freedesktop)]
 use super::{
     availability::linux::Watch,
-    bounded::{BUILD_WAIT, spawn_bounded},
+    bounded::{BUILD_WAIT, BoundedError, spawn_bounded},
     item::{RinchKsniTray, ksni_spawn_error, tray_item_id},
     menu::{convert_menu_to_ksni_entries, watch_ksni_toggles},
-    service::{TrayService, release_closed_parked},
+    service::{KsniService, TrayService, release_closed_parked},
     update::{KsniPending, KsniUpdater},
 };
 use crate::menu::Menu;
@@ -23,12 +23,12 @@ use std::rc::Rc;
 pub struct TrayIconBuilder {
     pub(super) id: Option<String>,
     pub(super) tooltip: Option<String>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(freedesktop), allow(dead_code))]
     pub(super) title: Option<String>,
     pub(super) icon: Option<TrayIconImage>,
     pub(super) menu: Option<Menu>,
     pub(super) activate: Option<ActivateCallback>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(freedesktop), allow(dead_code))]
     pub(super) wait_for_host: bool,
 }
 
@@ -86,7 +86,7 @@ impl TrayIconBuilder {
     }
 
     /// The id this builder's tray item reports (see [`with_id`](Self::with_id)).
-    #[cfg(target_os = "linux")]
+    #[cfg(freedesktop)]
     pub(super) fn item_id(&self) -> String {
         tray_item_id(self.id.as_deref())
     }
@@ -106,7 +106,7 @@ impl TrayIconBuilder {
 
     /// The `Title` this builder's tray item reports: [`with_title`](Self::with_title),
     /// else the item's id.
-    #[cfg(target_os = "linux")]
+    #[cfg(freedesktop)]
     pub(super) fn item_title(&self) -> String {
         self.title.clone().unwrap_or_else(|| self.item_id())
     }
@@ -196,15 +196,15 @@ impl TrayIconBuilder {
     /// and a D-Bus connection waiting on it. Do not retry `build()` in a tight
     /// loop while it keeps failing this way.
     pub fn build(self) -> TrayResult<TrayIcon> {
-        #[cfg(target_os = "linux")]
+        #[cfg(freedesktop)]
         return self.build_ksni();
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(freedesktop))]
         return self.build_tray_icon();
     }
 
     /// Non-Linux: create tray icon on main thread with push-based events.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(freedesktop))]
     pub(super) fn build_tray_icon(self) -> TrayResult<TrayIcon> {
         use tray_icon::TrayIconBuilder as TrayIconBuilderInner;
 
@@ -264,9 +264,9 @@ impl TrayIconBuilder {
     }
 
     /// Linux: use ksni (StatusNotifierItem) with a background thread.
-    #[cfg(target_os = "linux")]
+    #[cfg(freedesktop)]
     pub(super) fn build_ksni(self) -> TrayResult<TrayIcon> {
-        use ksni::blocking::TrayMethods;
+        use ksni::TrayMethods;
 
         release_closed_parked();
         let id = self.item_id();
@@ -282,6 +282,9 @@ impl TrayIconBuilder {
         };
         let (activate_id, activate_registration) = register_activate(self.activate);
 
+        // Started before ksni's service: the spawn goes through it
+        // (`around_spawn`), which learns the item name the service takes, how
+        // the watch knows which of the watcher's items is this one (#3119).
         let watch = Watch::start().map_err(|e| {
             TrayError::CreateFailed(format!("failed to spawn the tray watch thread: {e}"))
         })?;
@@ -297,12 +300,11 @@ impl TrayIconBuilder {
                 .unwrap_or_default(),
             menu_entries,
             activate_id,
-            reach: Some(watch.reach()),
         };
 
-        // `spawn` runs ksni's service on a thread ksni starts itself, but it
-        // first `block_on`s the D-Bus setup on ksni's runtime — which panics on
-        // a thread that is already inside a tokio runtime. Doing the spawn on a
+        // ksni's service runs on the tray's runtime (`runtime`, #3115), and
+        // its D-Bus setup is a `block_on` there — which panics on a thread
+        // that is already inside a tokio runtime. Doing the spawn on a
         // short-lived thread keeps the caller's runtime context out of it.
         //
         // That setup ends in `RegisterStatusNotifierItem` on the watcher, a
@@ -317,12 +319,32 @@ impl TrayIconBuilder {
         // not running as "offline", not as an error: the service keeps
         // running and registers when the watcher's name gets an owner
         // (`RinchKsniTray::watcher_offline` / `watcher_online`, #2474).
+        //
+        // `BUILD_WAIT` covers the wait for another thread's tray to finish
+        // spawning too (`around_spawn`, #3586), so the spawn gets what is
+        // left of it; a time-out is reported as the whole wait's.
+        let runtime = super::runtime::runtime().map_err(|e| {
+            TrayError::CreateFailed(format!("failed to start the tray's runtime: {e}"))
+        })?;
         let wait_for_host = self.wait_for_host;
-        let handle = spawn_bounded(BUILD_WAIT, move || {
-            tray.assume_sni_available(wait_for_host).spawn()
-        })
-        .map_err(|e| TrayError::CreateFailed(e.to_string()))?
-        .map_err(ksni_spawn_error)?;
+        let timed_out = |e: BoundedError| {
+            let e = match e {
+                BoundedError::TimedOut(_) => BoundedError::TimedOut(BUILD_WAIT),
+                e => e,
+            };
+            TrayError::CreateFailed(e.to_string())
+        };
+        let handle = watch
+            .around_spawn(BUILD_WAIT, |left| {
+                spawn_bounded(left, move || {
+                    runtime
+                        .block_on(tray.assume_sni_available(wait_for_host).spawn())
+                        .map(|handle| KsniService { handle, runtime })
+                })
+                .map_err(timed_out)?
+                .map_err(ksni_spawn_error)
+            })
+            .map_err(timed_out)??;
 
         // Runtime changes go through a thread of their own: `Handle::update`
         // blocks until the service has emitted its change signal, which a hung

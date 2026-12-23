@@ -60,7 +60,15 @@
 //!   exactly its own (none, when it has none), and one of another element
 //!   leaves it what it had unless that went on with the text after the paste.
 //!   A paste at a block's start that makes it another element (a pasted
-//!   heading) leaves it the pasted block's. A copy of all of one marked
+//!   heading) leaves it the pasted block's. A paste over a range from a
+//!   block's start into a later block of another element, which leaves the
+//!   first block holding the pasted text and the text after the range,
+//!   leaves it its own, as Chrome does (`<h2 data-id=k>` over `[abc</h2><p
+//!   data-id=m>c]d` with `<p>1</p>` pasted is `<h2 data-id=k>1d</h2>`).
+//!   Where the text after the range stays in a quote, list item or table
+//!   cell the first block is not in, the first block keeps its own too,
+//!   whatever the paste brings.
+//!   A copy of all of one marked
 //!   block's text carries the block. Lines of plain text pasted into a block
 //!   are new text, placed as Enter places it
 //!   ([`Transform::replace_range_with_lines`](crate::transform::Transform::replace_range_with_lines)):
@@ -206,6 +214,9 @@ pub const RESERVED_DATA_ATTRS: &[&str] = &[
     "data-oninput",
     "data-onchange",
     "data-onscroll",
+    // Scroll snap events (#3694).
+    "data-onscrollsnapchange",
+    "data-onscrollsnapchanging",
     "data-onwheel",
     "data-onsubmit",
     "data-onfiledrop",
@@ -220,6 +231,7 @@ pub const RESERVED_DATA_ATTRS: &[&str] = &[
     "data-ondragover",
     "data-ondragleave",
     "data-oncontextmenu",
+    "data-ondblclick",
     // An element whose links are the app's to follow (rinch-html's
     // `HtmlView`): rinch-web cancels the browser's default on them.
     "data-claim-links",

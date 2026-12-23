@@ -319,7 +319,7 @@ spans with different lists cost 19 ms against 2.4 ms for one shared list; it is
 2.5–3.9 ms now (release, 800x600, software painter). A pass still visits every
 glyph of the lines its text is on.
 
-**A blurred `text-shadow` is a blurred mask** (#980, `paint/text_shadow.rs`).
+**A blurred `text-shadow` is a blurred mask** (#980, `paint/text_shadow/`).
 Vello has no general blur, so wherever the software rasteriser is compiled in
 (every desktop and Android build) the shadow — glyphs, underline, line-through
 and wavy underline (#981) — is rasterised **once** into a coverage mask over the
@@ -786,7 +786,7 @@ The blast radius is wider than "a control restyled in an inactive tab":
 **any component that un-hides an ancestor and retargets a transitioned property
 in the same style pass** loses its animation. `Modal`, `Notification`,
 `Tooltip`, `Select`, `DropdownMenu`, `Tabs` and `Stepper` are audited one
-fixture each in `crates/rinch/src/app/overlay_animation_audit_tests.rs`, against
+fixture each in `crates/rinch/src/app/tests/overlay_animation_audit_tests.rs`, against
 the rule "a transitioned property that changes on the reveal pass must have a
 transition running" — which is the only form of the assertion that
 discriminates, since "zero transitions ran" is what the *bug* looks like.
@@ -810,7 +810,7 @@ the node outlives the removal, so anything stamped there is permanent.
 `has_been_styled` is per node. There is a second, whole-document suppressor
 beside it: `Animations::transitions_enabled`, false at construction and set at the
 very end of the first `resolve_layout` ("Enable transitions after first layout
-completes", `layout_engine.rs`). `has_been_styled` alone would not do the job,
+completes", `layout_engine/mod.rs`). `has_been_styled` alone would not do the job,
 because a tree is cascaded more than once before its first layout — appending a
 `<style>` element to the document restyles every element its rules reach there
 and then (`flush_stylist`, #884), so a component that appends its own stylesheet after

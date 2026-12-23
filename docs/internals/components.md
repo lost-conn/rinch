@@ -1,6 +1,6 @@
 # Components: icons and container defaults
 
-Read this page when your task touches: icons, List/Stepper/RadioGroup defaults, child insertion/removal observers, DropdownMenu/Popover placement, field labels and ids.
+Read this page when your task touches: icons, List/Stepper/RadioGroup defaults, child insertion/removal observers, DropdownMenu/Popover placement, field labels and ids, the Slider (keys, ARIA, callbacks).
 
 Moved verbatim from `CLAUDE.md` on 2026-10-22 (the index there points here). New mechanism notes for this area go on this page, not in `CLAUDE.md`. A code comment that cites a `CLAUDE.md` section by name means a section now on one of these pages: `grep -rn '<name>' docs/internals/`.
 
@@ -84,7 +84,7 @@ Every one of these props is `Option<TablerIcon>`. The `rsx!` macro adds the `Som
 | `NavLink` | `left_section`, `right_section`, `chevron_icon` | `navlink.rs` |
 | `Breadcrumbs` | `separator_icon` | `breadcrumbs.rs` |
 | `Pagination` | `first_icon`, `previous_icon`, `next_icon`, `last_icon` | `pagination.rs` |
-| `DropdownMenuItem` | `left_section`, `right_section` | `dropdown_menu.rs:483`, `:485` |
+| `DropdownMenuItem` | `left_section`, `right_section` | `dropdown_menu/parts.rs:123`, `:138` |
 | `Tab` | `left_section`, `right_section` | `tabs.rs:397`, `:399` |
 
 The `Tree` component takes its icons through data rather than a prop: `TreeNodeData::icon` (`tree/mod.rs`), set with the `with_icon(TablerIcon)` builder.
@@ -191,7 +191,7 @@ whose lists have all gone goes on the next turn of the event loop, not at
 once: a list re-rendered as a new node may go before its successor is drawn,
 and the request is for the successor. `rinch_core::dom::insert_observer_count`
 (hidden) is what the tests count (`sortable/focus_tests.rs`,
-`rinch/src/app/sortable_2091_tests/keyboard.rs`).
+`rinch/src/app/tests/sortable_2091_tests/keyboard.rs`).
 
 The `tabindex="-1"` lent to a focused item that has none (`lend_tabindex`) is
 recorded in `LENT_TABINDEX` with the focus-leave entry that takes it back. The
@@ -332,7 +332,7 @@ The pieces that follow from it:
   in `render`, before those observers are registered, or inside one of their
   callbacks, where late-child dispatch is suppressed. An empty step content is `:empty` and hidden
   in the region too. Pins: `tests/it/stepper_content_2195.rs`, and the real
-  stylesheet in `rinch/src/app/stepper_window_2195_tests.rs`.
+  stylesheet in `rinch/src/app/tests/stepper_window_2195_tests.rs`.
 - **A `StepperCompleted` is not a position, and neither is anything inside it**
   (issue #741). The step walk skips that block: it is what a stepper shows
   *instead of* its steps once they are all done. It used to walk straight into
@@ -381,7 +381,7 @@ Paths are relative to `crates/rinch-components/src/`. `ActionIcon`'s `icon` prop
 ## Dropdown placement (#1764)
 
 `DropdownMenu` and `Popover` keep their dropdown inside the viewport through
-`rinch-components/src/floating.rs` (`floating::arm`, called from each
+`rinch-components/src/floating/` (`floating::arm`, called from each
 component's `render` after the effect that shows the dropdown). The dropdown
 stays an `absolute` child of the component root — no portal, so nested menus,
 the `--opened` CSS hooks and scrolling with the page are unchanged.
@@ -390,17 +390,39 @@ the `--opened` CSS hooks and scrolling with the page are unchanged.
   dropdown fits inside the viewport there, else the opposite side if it fits,
   else the side with more room keeping `EDGE_MARGIN` (8px) with a cap (top and
   bottom sides only); on the cross axis, a dropdown that runs past an edge is
-  clamped to `[8, viewport - 8 - size]`, one that fits is not moved.
+  clamped to `[8, viewport - 8 - size]`, one that fits is not moved. Each
+  correction is a switch (`floating::Collision`, #2168): without `flip` the
+  dropdown stays on its side, capped there when it does not fit; without
+  `shift` it keeps its natural cross position; `padding` replaces the 8px.
+  `Popover` exposes them as `flip`, `shift` and `collision_padding`;
+  `DropdownMenu` uses the defaults. `floating/geometry.rs` holds the decision,
+  `floating/style_record.rs` the written-style record, `floating/mod.rs`
+  the effects.
 - **Application:** inline insets on the dropdown element (the side at `100%`,
-  the cross axis in px) plus a pinned `width` and `box-sizing: border-box`
-  (an absolute box's shrink-to-fit width depends on its `left`), and
+  the cross axis in px) plus the measured width as `max-width` and
+  `box-sizing: border-box`, and
   `max-height`/`overflow-y` for a cap. Each property written is recorded with
   the inline value it replaced (`floating::write`); the next open, and an
   uncapped re-place for the cap, take back only those (`floating::restore`):
   the caller's value comes back, or the property goes, and one the caller
   wrote since is left alone. So the dropdown is measured under the caller's
   own `max-height`/`width`, and a cap is written only below it (review of
-  #1812). Writing the insets inline on every open,
+  #1812). The width is not written: an absolute box's shrink-to-fit width
+  depends on its `left`, so a placed one would re-wrap, and a pinned `width`
+  hid content that got narrower (#3690/#3696). The dropdown rules read
+  `width: var(--rinch-popover-width, var(--rinch-floating-auto-width,
+  auto))` (`--rinch-dropdown-menu-width` for `DropdownMenu`), and the
+  placement writes `--rinch-floating-auto-width: max-content` inline
+  (`floating::place::AUTO_WIDTH`). A dropdown sized by its content is then
+  laid out at `max-content` under its measured `max-width`, which is its
+  measured width whatever its `left` and narrows with its content, as
+  Floating UI's unpinned element (with the `width: max-content` its docs
+  recommend) does; a width the caller set (the `width` prop, an inline
+  `width`, a stylesheet rule) wins over the fallback as it does over `auto`
+  and stays. The rules reset the property (`initial`), so a dropdown nested
+  inside does not inherit it: inherited, a closed inner dropdown (hidden,
+  laid out) took the outer one's `max-content`, counted in the outer one's
+  overflow, and the outer one was measured again on every layout. Writing the insets inline on every open,
   not only when something moved, is what keeps a nested menu's panel immune
   to the outer root's position class: the position rules are descendant
   rules, so an outer menu flipped to `--top` would otherwise pull an inner
@@ -416,19 +438,101 @@ the `--opened` CSS hooks and scrolling with the page are unchanged.
   `layout_pending()` is true right after the open's class write; the dropdown
   is then measured from its `bounds_signal()` after the next layout, and
   `RinchApp::settle_bounds_writes` lays the placement out before the frame is
-  painted. Both signals (dropdown and root) are owned by that open's effect
-  run, so they are watched only while open; the root's re-places the dropdown
-  when the root moves, from the size measured at open.
-- **Not done:** clipping ancestors as a boundary; a window resize that does not
-  move the root; content changes while open (the width is pinned); a scaled
-  ancestor (the shift is written in CSS px); `DropdownMenu` `left`/`right`
-  positions (no rules); capping a `left`/`right` popover. A host with no
-  geometry (`viewport_size()` `None` and no layout pending, the mock document)
-  places nothing.
+  painted.
+- **Following while open (#3662):** each open runs in its own `Scope`
+  (`floating::open_session`), disposed on close, which owns three signals:
+  the dropdown's and the root's `bounds_signal()` and the root's
+  `viewport_signal()` (`NodeHandle::viewport_signal`, published after each
+  layout on desktop by `refresh_bounds_signals` and from the rAF refresh in
+  `rinch-web/src/bounds.rs`). An effect run used to own them, but an
+  effect's run is not a scope (what it makes belongs to the component), so
+  until #3662 they outlived the close and every closed popover stayed
+  registered. `floating::place::follow` decides what a wake means: the root
+  resized, or the dropdown's height is not the one its last placement
+  expects (`Expect`, as of the last layout when one is pending), means
+  measure again (`remeasure`: placement cleared, the dropdown's bounds
+  signal zeroed so the next layout wakes it); so does a viewport that
+  changed size, since the `max-width` written hides a caller's
+  `max-width` in `vw` (review of #3690's fix). The size compared is the
+  published one (the viewport signal's value), never one asked of the page
+  during a measurement: in a browser that lays the dropdown out unplaced,
+  and a page scrollbar it shows there is gone once it is placed. For the
+  same reason the placement itself reads the viewport again once written
+  where the geometry is current (the browser) and, when it differs, places
+  the dropdown once more in it (#3742): its place is decided in the page
+  its placement leaves, as Floating UI's `computePosition` reads the
+  clipping rect with the element where it was put; without this it sat a
+  scrollbar's width too far in, or flipped early. A side change across the
+  two is reported once. The root
+  moved means place again from the measured size. A height a width cap re-wrapped is
+  adopted, not measured again (that would loop). A dropdown narrower than
+  its written width is placed again from its new width and the height it
+  wraps to there (#3690/#3696): its content narrowed, or a caller's
+  shrink-to-fit `width: auto` has less room where it was placed (measured
+  again, it would loop). The `max-width` written stays the measured width
+  (`Open::measured_w`, or the cap below it), not that narrower one, so a
+  dropdown wider than the width it last took, up to the measured width, is
+  placed again from that (#3743): content that widens back, or a
+  shrink-to-fit width given room again where it is now, widens it again as
+  Floating UI's unpinned element would. The width taken is the laid-out
+  one, so a placement from it re-wraps nothing.
+  Content that only wants more width at the same height (#3675) changes
+  nothing under the written `max-width`, so a fourth signal sees it: the dropdown's
+  `scroll_size_signal()` (`NodeHandle::scroll_size_signal`, published with
+  the bounds signals on both backends). Its registry
+  (`rinch-core/src/reactive/scroll_size.rs`) is walked one document at a
+  time: an owned entry leaves with its owner (a cleanup on it), so a
+  refresh reaps only its own document's dead entries and none is stranded
+  by a document that stops refreshing (#3696; it used to sweep every
+  document's on each refresh). What is left when a document dies, an
+  ownerless (app-lifetime) entry above all, goes with it: the scroll-size,
+  bounds and viewport registries are `doc_keyed!` and `forget_doc` sweeps
+  them (#3744, `reactive/doc_nodes.rs`). An entry that leaves before its
+  owner (swept, or reaped once its signal is gone) takes its cleanup back
+  (`on_cleanup_removable`), so a long-lived owner keeps nothing of it.
+  `follow` measures again when the content runs further past the width (`scrollWidth - clientWidth`) than it
+  did when last seen under the same written width and cap (`Overflow`). The
+  measurement records the first sight, at the measuring position, which the
+  first wake after a placement of the same width and no cap is compared
+  with: scroll sizes do not depend on the position (rinch-dom's are not
+  rounded; in Chrome and Firefox, at device pixel ratios 1 to 2, whole-pixel
+  `scrollWidth - clientWidth` was measured not to move with a fractional
+  `left` or a 0.01px rounding of the width, #3690). Under a new width or
+  cap the first sight is only recorded, as a cap written can make content
+  run past (a classic scrollbar takes room), and a width cap below the
+  measured width is not followed (content past it scrolls).
+  `Floating::on_side` reports a change of side (a `Popover`'s
+  `on_position_change`).
+- **`auto_size`** (`Collision::auto_size`): the cap applies on every side
+  (a left or right dropdown is capped in width, `overflow-x: auto`), and on
+  the cross axis to the viewport less the padding (`Decision::width_cap`).
+- **Viewport on the web:** a classic page scrollbar appearing or going
+  changes `clientWidth`/`clientHeight` without a window `resize`;
+  `rinch-web/src/bounds.rs` listens to `visualViewport`'s `resize` for it
+  (#3675; Chrome 159 and Firefox 160 fire it for both bars).
+- **Not done:** clipping ancestors as a boundary; content that widens inside a
+  scroll container of its own within the dropdown (only the dropdown's own
+  scroll size is watched), or in the same layout as a placement that wrote a
+  new width or cap (recorded as that placement's overflow); a scaled ancestor (the shift is written in CSS px); `DropdownMenu`
+  `left`/`right` positions (no rules). A host with no geometry
+  (`viewport_size()` `None` and no layout pending, the mock document) places
+  nothing.
 
-Pins: `rinch/src/app/dropdown_viewport_1764_tests.rs` (desktop, the issue's
+Pins: `rinch/src/app/tests/dropdown_viewport_1764_tests.rs` (desktop, the issue's
 measured cases, nested menus), `rinch-web/tests/it/components/dropdown_viewport_1764.rs`
-(Chrome 155, Firefox 155), `floating::tests`.
+(Chrome 155, Firefox 155), `floating::geometry::tests`, and for the switches
+`popover_light_dismiss_2168_tests::flip_is_an_option`; following while open
+and `auto_size`, `rinch/src/app/tests/popover_replace_3662_tests.rs` (with
+#3675's width-only growth and trigger resize), and in a browser
+`rinch-web/tests/it/components/popover_replace_3662.rs` and
+`popover_follow_3675.rs` (width-only growth, page scrollbars) and
+`popover_follow_3690.rs` (narrowing content; no measurement for a move with
+fractional overflow, with a positive control; none for a page scrollbar
+only a measurement shows), `popover_follow_3742.rs` (placed in the page a
+measurement's scrollbar left; a shrink-to-fit dropdown widening back, with
+its desktop twin `popover_widen_3743_tests.rs`), with #3690/#3696's narrowing, caller-width,
+shrink-to-fit `width: auto`, viewport `max-width` and nested-dropdown cases
+on desktop.
 
 ## Field labels and ids
 
@@ -463,7 +567,7 @@ match Mantine on this).
 
 Pins: `rinch-components/tests/it/field_label_for_2034.rs` (markup, uniqueness,
 app id), `rinch-web/tests/it/focus/field_label_focus_2034.rs` (Chrome and Firefox),
-`rinch/src/app/field_label_2034_tests.rs` (desktop, through #866's label
+`rinch/src/app/tests/field_label_2034_tests.rs` (desktop, through #866's label
 activation).
 
 `Slider::label` is the value bubble over the thumb, not a field label, and is
@@ -502,7 +606,7 @@ props with the old string as the empty default: `Loader::aria_label`
 ("Loading"), `CloseButton::aria_label` and `Alert::close_button_label`
 ("Close"). Pins: `rinch-components/tests/it/button_loading_1334.rs`,
 `rinch-components/tests/it/loader_and_labels_2205.rs`, and the computed-style check
-`rinch/src/app/decorative_pseudo_773_tests.rs::a_loading_button_draws_the_shared_loader_in_its_text_colour`.
+`rinch/src/app/tests/decorative_pseudo_773_tests.rs::a_loading_button_draws_the_shared_loader_in_its_text_colour`.
 
 ## Component colour variables (#2200, #2201, #2204)
 
@@ -613,7 +717,7 @@ its own line**: the next item, else the previous one, else (alone on its
 line) the first two items sharing any line, else 0. Measured against the next
 item in DOM order, a wrap or a grid took the distance across the line break
 (#3065 review), and measured one way only it came out negative in a
-right-to-left row. Pins: `crates/rinch/src/app/sortable_slot_tests.rs`, each placement
+right-to-left row. Pins: `crates/rinch/src/app/tests/sortable_slot_tests.rs`, each placement
 checked as "the slot's painted box is where the dropped card then is" (column,
 wrap, grid, RTL, clipping card, both ends, empty list, off by default), and
 the spacing on the grabbed item's line (wrap, grid, alone on its line).
@@ -623,7 +727,7 @@ the spacing on the grabbed item's line (wrap, grid, alone on its line).
 `Tree { virtualize: true }` (with a `tree` state) puts only the rows near the
 view in the document. Pimble's explorer, 1,041 open rows, was 40,654 elements
 and 806 MB. 1,000 open rows in a 400px tree, laid out, go from 4,034
-elements to 79 (`crates/rinch/src/app/tree_virtual_tests.rs`); on the mock
+elements to 79 (`crates/rinch/src/app/tests/tree_virtual_tests.rs`); on the mock
 document, which has no layout and so draws the unmeasured 30-row window,
 from 4,031 to 156 (`crates/rinch-components/tests/it/tree_virtual.rs`).
 
@@ -684,3 +788,79 @@ from 4,031 to 156 (`crates/rinch-components/tests/it/tree_virtual.rs`).
   `row_height` below 1px or not finite is taken as the default
   (`window::usable_row_height`): rows of no height would all sit at the top
   and every row would count as in view.
+
+## The Slider (#2185)
+
+`crates/rinch-components/src/slider/`: `mod.rs` (props, classes, the label
+formatter), `value.rs` (`SliderRange`: clamping, snapping, the key map; pure),
+`render.rs` (the tree, the drag, the keys, the one effect).
+
+- **The root is the Tab stop and the `role="slider"`**, not the thumb (Mantine
+  puts it on the thumb). The press lands on `.rinch-slider__overlay`, a child
+  of the root, so the press-focus rule (`focus-and-keyboard.md`, "Keyboard
+  Focus") focuses the slider as Chrome focuses a range input on press. The
+  focus ring is drawn on the thumb (`.rinch-slider:focus-visible
+  .rinch-slider__thumb`).
+- **One value signal.** `value_signal` when the app gives one (controlled: the
+  slider never writes it), otherwise an internal `Signal` seeded from `value`.
+  One effect writes the bar, the thumb, the label text, `aria-valuenow` /
+  `aria-valuetext` and the marks' fill from it. The label used to be written
+  once at render.
+- **`onchange` reports changes, not frames.** `Emitter::change` compares with
+  the value last reported (reset to the value on screen at each press and key),
+  so a drag frame on the same step reports nothing. `onchange_end` fires from
+  the drag's `on_end` **and** its `on_cancel`: a cancelled slider drag (a
+  missed release the runtime heals, rinchmon #381; a pointer cancel) has
+  already moved and reported the value, so not committing it would leave an
+  app that persists on `onchange_end` out of step with the screen. The drag
+  machinery itself is untouched.
+- **Keys** are an element `onkeydown` on the root (step 3 of "The key handler
+  order"), so the app's interceptor still hears them first. A bound key is
+  consumed at the range's ends too (no page scroll), reporting nothing.
+  Pinned through the runtime's own key path too (#3667): a Tab-focused slider
+  takes the arrows through `handle_event`
+  (`rinch/src/app/tests/slider_keys_3667_tests.rs`) and through a trusted Tab
+  and trusted arrows in Chrome (`rinch-web/tests/slider_real_keys_3667.rs`, run
+  by `run_real_keys.sh`), each with a focused plain box scrolling the page as
+  the control.
+- **Right to left (#3666).** In a slider whose computed `direction` is `rtl`
+  the track runs from `max` on the left to `min` on the right, as Chrome draws
+  a range input and Mantine its Slider: Left steps up and Right down (Up and
+  Down do not flip; `SliderRange::keyed_in`), a press and a drag read the
+  fraction from the right edge, the thumb is translated from the anchor's
+  place at the wrapper's inline start (the column flex puts it at the right
+  edge), the marks' `left` is mirrored, and the root's `rinch-slider--rtl`
+  class grows the bar from the right (from the left when `inverted`). The
+  direction comes from `NodeHandle::computed_rtl` (`DomLayout::computed_rtl`:
+  rinch-dom's `ComputedStyle::direction_rtl`, rinch-web's
+  `getComputedStyle`, the mock's nearest `dir` attribute). The drawing follows
+  the root's `NodeHandle::computed_rtl_signal` (#3735), which the backends
+  refresh with the bounds signals: desktop after each layout pass (a restyle
+  that flips `direction` is one), the web in its bounds refresh (a DOM write
+  such as a `dir`, class or `<style>` change, a window resize). It wakes only
+  on a flip, so a value change, a drag frame or a layout that keeps the
+  direction redraws nothing for it, and it sees a flip that moves nothing on
+  screen (a zero-width track). Each key and press also reads
+  `computed_rtl` afresh, so an input acts in the current direction even
+  before the next refresh. CSS cannot do the drawing (rinch-dom has no
+  `:dir()`, and a transform cannot depend on the direction), and the moving
+  parts stay paint-only transforms. Desktop draws the first frame in the
+  right direction (the refresh after the first layout settles in that frame);
+  the web, in the frame after the slider is attached. Until #3735 the slider
+  read the direction in an effect on the thumb anchor's `bounds_signal` (a
+  flip moves the anchor to the other end), which missed a flip that moved
+  nothing until the next input and read the direction on every value change.
+  Not seen on the web: a flip only a CSSOM call makes (`insertRule`,
+  `adoptedStyleSheets`), until the next DOM write or input.
+- **The label's visibility** is three classes: `--label-on-hover` gates the
+  `:hover`, `:focus-visible` and `--dragging` rules, `--label-always-on`
+  shows it always. The node exists only when one of the two props is on.
+  Before #2185 the hover rule applied to every slider that had a label node.
+- Not modelled: vertical sliders, `restrict_to_marks`, range (two-thumb)
+  sliders.
+
+Pins: `rinch-components/tests/it/slider_2185.rs`, the unit tests in
+`slider/value.rs`, `rinch/src/app/tests/slider_keys_3667_tests.rs`,
+`rinch/src/app/tests/slider_direction_3735_tests.rs`,
+`rinch-web/tests/it/components/slider_rtl_3666.rs` (both engines) and
+`rinch-web/tests/slider_real_keys_3667.rs` (Chrome, trusted keys).

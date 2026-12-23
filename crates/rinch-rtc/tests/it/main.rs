@@ -17,9 +17,6 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
-#[cfg(not(target_arch = "wasm32"))]
-mod support;
-
 #[cfg(target_arch = "wasm32")]
 wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
@@ -37,17 +34,25 @@ mod review_peer_drop_at_exit;
 mod two_peers;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+mod media_answerer_section;
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_audio_rates;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_bitrate;
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+mod media_codec_failure;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_codecs;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_dc_latency;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+mod media_device_lists;
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_drop_at_exit;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_frame_rate;
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+mod media_levels;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_longrun;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
@@ -55,15 +60,23 @@ mod media_loopback;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_loss;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+mod media_output_device;
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_paused_in_on_track;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_reenable;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_rtp_time;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+mod media_screen;
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_sizes;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_unlabelled_codec;
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+mod media_view;
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+mod media_voice_processing;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 mod media_vp8_only_offer;
 #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
@@ -71,20 +84,25 @@ mod media_wire_loss;
 
 #[cfg(target_arch = "wasm32")]
 mod web_channels;
+#[cfg(all(target_arch = "wasm32", feature = "media-core"))]
+mod web_devices;
 #[cfg(target_arch = "wasm32")]
 mod web_in_page;
+#[cfg(all(target_arch = "wasm32", feature = "media-core"))]
+mod web_levels;
 #[cfg(target_arch = "wasm32")]
 mod web_live_lite;
 #[cfg(all(target_arch = "wasm32", feature = "media-core"))]
 mod web_media;
 #[cfg(all(target_arch = "wasm32", feature = "media-core"))]
 mod web_media_native;
+#[cfg(all(target_arch = "wasm32", feature = "media-core"))]
+mod web_screen;
+#[cfg(all(target_arch = "wasm32", feature = "media-core"))]
+mod web_voice_processing;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn every_file_is_a_module() {
-    support::program_modules::assert_every_file_is_a_module(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it"),
-        33,
-    );
+    rinch_core::test_program::assert_every_file_is_a_module(env!("CARGO_MANIFEST_DIR"), 35);
 }

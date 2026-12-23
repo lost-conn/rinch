@@ -105,6 +105,81 @@ pub fn apply_value_to_style(
         (TransitionProperty::BackgroundPositionY, AnimatableValue::LengthPercentage(lp)) => {
             style.background_position_y = *lp;
         }
+        (prop, value) if prop.is_layout_sizing() => {
+            super::layout_props::write(style, prop, value);
+        }
+        (prop, value) if prop.is_svg() => apply_svg(style, prop, value),
+        (prop, value) if prop.is_svg_geometry() => apply_svg_geometry(style, prop, value),
+        _ => {}
+    }
+}
+
+/// [`apply_value_to_style`] for SVG's paint properties (#3308). An element
+/// with no SVG style is no SVG element, and nothing of it is written.
+fn apply_svg(style: &mut ComputedStyle, prop: TransitionProperty, value: &AnimatableValue) {
+    let Some(svg) = style.svg.as_mut() else {
+        return;
+    };
+    let svg = std::sync::Arc::make_mut(svg);
+    match (prop, value) {
+        (TransitionProperty::Fill, AnimatableValue::SvgPaint(p)) => svg.fill = *p,
+        (TransitionProperty::Stroke, AnimatableValue::SvgPaint(p)) => svg.stroke = *p,
+        (TransitionProperty::FillOpacity, AnimatableValue::Float(v)) => {
+            svg.fill_opacity = v.clamp(0.0, 1.0);
+        }
+        (TransitionProperty::StrokeOpacity, AnimatableValue::Float(v)) => {
+            svg.stroke_opacity = v.clamp(0.0, 1.0);
+        }
+        (TransitionProperty::StrokeWidth, AnimatableValue::LengthPercentage(lp)) => {
+            svg.stroke_width = *lp;
+        }
+        (TransitionProperty::StrokeDasharray, AnimatableValue::DashArray(d)) => {
+            svg.stroke_dasharray = d.clone();
+        }
+        (TransitionProperty::StrokeDashoffset, AnimatableValue::LengthPercentage(lp)) => {
+            svg.stroke_dashoffset = *lp;
+        }
+        _ => {}
+    }
+}
+
+/// [`apply_value_to_style`] for SVG's geometry properties (#3308). An
+/// element with no SVG geometry is no SVG element, and nothing of it is
+/// written. A radius below zero (an overshooting easing) is clamped to `0`,
+/// as CSS clamps an interpolated value to the property's range.
+fn apply_svg_geometry(
+    style: &mut ComputedStyle,
+    prop: TransitionProperty,
+    value: &AnimatableValue,
+) {
+    use crate::computed_style::{LengthPercentageAutoValue as Lpa, LengthPercentageValue as Lp};
+    let Some(geometry) = style.svg_geometry.as_mut() else {
+        return;
+    };
+    let g = std::sync::Arc::make_mut(geometry);
+    let radius = |r: &Lp| match *r {
+        Lp::Length(v) => Lp::Length(v.max(0.0)),
+        Lp::Percent(v) => Lp::Percent(v.max(0.0)),
+        other => other,
+    };
+    let radius_auto = |r: &Lpa| match *r {
+        Lpa::Length(v) => Lpa::Length(v.max(0.0)),
+        Lpa::Percent(v) => Lpa::Percent(v.max(0.0)),
+        other => other,
+    };
+    match (prop, value) {
+        (TransitionProperty::Cx, AnimatableValue::LengthPercentage(v)) => g.cx = *v,
+        (TransitionProperty::Cy, AnimatableValue::LengthPercentage(v)) => g.cy = *v,
+        (TransitionProperty::R, AnimatableValue::LengthPercentage(v)) => g.r = radius(v),
+        (TransitionProperty::Rx, AnimatableValue::LengthPercentageAuto(v)) => {
+            g.rx = radius_auto(v);
+        }
+        (TransitionProperty::Ry, AnimatableValue::LengthPercentageAuto(v)) => {
+            g.ry = radius_auto(v);
+        }
+        (TransitionProperty::X, AnimatableValue::LengthPercentage(v)) => g.x = *v,
+        (TransitionProperty::Y, AnimatableValue::LengthPercentage(v)) => g.y = *v,
+        (TransitionProperty::D, AnimatableValue::Path(p)) => g.d = p.clone(),
         _ => {}
     }
 }

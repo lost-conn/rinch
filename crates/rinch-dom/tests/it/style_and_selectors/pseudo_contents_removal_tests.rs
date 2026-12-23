@@ -43,7 +43,7 @@
 //! ghost is a Taffy node still correctly parented by a live originator, still
 //! claimed by exactly one parent, with no live DOM node behind it at all —
 //! `taffy_tree_violations`' own walk is keyed on *live DOM nodes'* `taffy_id`s
-//! (see `ifc.rs::taffy_tree_violations`, "a node outside `parents` has no DOM
+//! (see `ifc/taffy_tree_check.rs::taffy_tree_violations`, "a node outside `parents` has no DOM
 //! identity and is never asked about"), so a leaked node with no DOM identity
 //! at all is outside what that invariant can ever see. This is the probe that
 //! established that; the assertion below is a direct Taffy-tree read instead.
@@ -57,7 +57,7 @@ const VH: f32 = 200.0;
 const BEFORE_CONTENTS: &str = ".w::before { content: \"x\"; display: contents }";
 
 fn taffy_child_count(doc: &RinchDocument, node: NodeId) -> usize {
-    let taffy_id = doc.tree.get(node.0).unwrap().taffy_id.unwrap();
+    let taffy_id = doc.tree.taffy.taffy_of_node(node.0).unwrap();
     doc.tree.taffy.children(taffy_id).unwrap().len()
 }
 

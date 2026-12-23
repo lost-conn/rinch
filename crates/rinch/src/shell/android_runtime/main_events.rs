@@ -22,7 +22,11 @@ use super::{DEFAULT_FRAME_INTERVAL, REDRAW_PENDING, process_actions};
 impl LoopState {
     pub(super) fn on_main_event(&mut self, android_app: &AndroidApp, main_event: MainEvent<'_>) {
         match main_event {
-            MainEvent::InitWindow { .. } => self.on_init_window(android_app),
+            MainEvent::InitWindow { .. } => {
+                // Seen again: the next turn catches the animations up (#3328).
+                self.app.set_occluded(false);
+                self.on_init_window(android_app);
+            }
             MainEvent::TerminateWindow { .. } => {
                 // Everything that can touch the window dies here, inside
                 // the callback, before `poll_events` returns.
@@ -50,9 +54,15 @@ impl LoopState {
                 // second of black screen for a device Vulkan never
                 // invalidated.
                 self.surface = None;
+                // Nothing is drawn until a window comes back: no animation
+                // ticks, and the poll holds no wake for one (#3328).
+                self.app.set_occluded(true);
             }
             MainEvent::WindowResized { .. } => self.on_window_resized(android_app),
-            MainEvent::ConfigChanged { .. } => self.on_config_changed(),
+            MainEvent::ConfigChanged { .. } => {
+                adopt_night_mode(android_app);
+                self.on_config_changed();
+            }
             MainEvent::Resume { .. } => {
                 rinch_android::lifecycle::notify_resumed();
             }
@@ -82,6 +92,7 @@ impl LoopState {
     }
 
     fn on_init_window(&mut self, android_app: &AndroidApp) {
+        adopt_night_mode(android_app);
         if let Some(native_window) = android_app.native_window() {
             let w = native_window.width() as u32;
             let h = native_window.height() as u32;
@@ -239,4 +250,19 @@ impl LoopState {
         // the new configuration.
         REDRAW_PENDING.store(true, Ordering::Release);
     }
+}
+
+/// The configuration's night mode as the system's colour scheme (#3277), at
+/// the window and on each configuration change. Reading the configuration is
+/// android-activity's cached copy, no JNI; the change reaches what follows the
+/// scheme through the main-thread queue, which the loop body drains, so no app
+/// code runs here with the Java thread blocked.
+fn adopt_night_mode(android_app: &AndroidApp) {
+    use ndk::configuration::UiModeNight;
+    let scheme = match android_app.config().ui_mode_night() {
+        UiModeNight::Yes => Some(crate::ColorScheme::Dark),
+        UiModeNight::No => Some(crate::ColorScheme::Light),
+        _ => None,
+    };
+    crate::color_scheme::set_system_color_scheme(scheme);
 }

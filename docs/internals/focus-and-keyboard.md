@@ -7,7 +7,7 @@ Moved verbatim from `CLAUDE.md` on 2026-10-22 (the index there points here). New
 ## Keyboard Focus
 
 Exactly one widget owns the keyboard at a time — the **focus arbiter**
-(`FocusTarget` in `crates/rinch/src/app/mod.rs`, design A10): an `<input>`, an
+(`FocusTarget` in `crates/rinch/src/app/focus_target.rs`, design A10): an `<input>`, an
 open `<select>`, the rich-text editor, a render surface, or a generic focusable
 DOM node (`FocusTarget::Node`). Every transition goes through
 `RinchApp::set_focus_target`, which tears the previous owner down first.
@@ -39,7 +39,7 @@ prelude. The keys offered to element handlers carry `KeyEventData::target` (#209
 the arbiter's node on desktop, `event.target`'s node on the web — so a
 handler on a container can tell a key sent to itself from one typed in a
 field inside it (`SortableItem` does). `None` on every other path.
-Pins: `app/element_key_1678_tests.rs`,
+Pins: `app/tests/element_key_1678_tests.rs`,
 `rinch-web/tests/it/focus/element_key_1678.rs`.
 
 **App-wide key listeners** (#1784, `rinch_core::events::app_key`):
@@ -138,7 +138,7 @@ the element's `onkeyup`. See "The key handler order". rinch-web offers the key t
 no root's (it pushes document `0` around `dispatch_app_key`, while the rest of
 the key runs as the target's root's, #2811), so a web listener hears every
 island's keys and page inputs' outside any root, whichever root registered it;
-a desktop one registered from `main` hears the DevTools window's. Pins: `app/app_key_1784_tests.rs`,
+a desktop one registered from `main` hears the DevTools window's. Pins: `app/tests/app_key_1784_tests.rs`,
 `rinch-web/tests/it/focus/app_key_1784.rs`, `rinch-core` `events::app_key::tests`.
 
 **Element focus events** (#2731): `onfocus` / `onblur` / `onfocusin` /
@@ -172,12 +172,12 @@ a bare `RinchApp`, an embed host's, still starts `true`): before #2731 the app
 believed a window focused before the system's keyboard enter, while
 `window_focused()` (#1770) already said it was not — so the IME and the caret
 blink also wait for the enter now. Web: four capture listeners on the document
-(`dispatch_focus_attr`, `event_delegation.rs`) run the target's
+(`dispatch_focus_attr`, `event_delegation/attr_dispatch.rs`) run the target's
 `data-onfocus`/`data-onblur` and the target's and ancestors'
 `data-onfocusin`/`data-onfocusout`; the browser decides when. Known gap: the
 web editor's keyboard is a capture `<textarea>` under `<body>`, so an editor
 container hears none of the four on the web. Pins:
-`app/focus_events_2731_tests.rs`, `rinch-web/tests/focus_events_2731.rs`,
+`app/tests/focus_events_2731_tests.rs`, `rinch-web/tests/focus_events_2731.rs`,
 `shell/rinch_runtime/bundled_font_tests.rs` `a_shell_window_starts_unfocused_2731`.
 
 **A window focus change repaints nothing a focus change does not alter**
@@ -195,7 +195,7 @@ since #2731 a hidden window shown again presents before the keyboard enter,
 so every show after a hide paid it as a second frame. Now an unchanged
 `data-preedit` names nothing and `dispatch_input_ime` answers `false`, so the
 event asks for no redraw either (as `Enabled` already did, #2698). Pins:
-`perf_regression_tests::a_window_focus_round_trip_repaints_nothing_in_a_focused_input`
+`perf_regression_tests::idle::a_window_focus_round_trip_repaints_nothing_in_a_focused_input`
 (red before: 6656 px each way) and its editor twin in
 `perf_regression_editor_tests.rs`.
 
@@ -243,7 +243,10 @@ a posted request is cancelled by such a value write; `None` for a non-text contr
 (`form_control::painted_caret_rect`, shaped by the builder paint draws with,
 `form_control::field_text_layout`, at the origin paint uses,
 `form_control::field_text_origin`, through the field's scroll, #827; caret
-height 1.2 × font-size) and client px on the web (a hidden mirror
+height the primary font's content area, its ascent and descent rounded,
+`form_control::field_caret_height`, #3731, its top that font's ascent above the
+baseline, `form_control::field_caret_position`, #3755; paint draws that 1x rect
+scaled, #3784) and client px on the web (a hidden mirror
 `<div>` with the control's computed text styles at `clientWidth` less padding,
 its in-box offset scaled by painted/layout size for a transform; pinned
 against `caretPositionFromPoint`; height is the font's content area).
@@ -269,8 +272,14 @@ discard the focus request, and per-node because two *different* nodes'
 them — a form restoring two independent selections) must not clobber each
 other the way `FocusRequest`'s slot correctly does for focus itself (only
 one node can hold the keyboard; any node can hold a pending selection) —
-review of #1325, finding 2. Drained in full at the same points
-`FocusRequest` is, applied live to `RinchApp::focused_input_state`'s
+review of #1325, finding 2. Drained in full by every focus drain
+(`RinchApp::drain_focus_requests` ends with `drain_pending_text_selection`),
+so a selection a key handler sets is in place before the next key is routed,
+including the keys of the same platform batch, and a key the handler lets
+through is inserted at it, as a browser's `setSelectionRange` applies at once
+(#3347: the drain after an element's `onkeydown` used to apply its `focus()`
+alone, and the selection waited for the frame, behind the queued keys, then
+moved the caret back). Applied live to `RinchApp::focused_input_state`'s
 `EditableState` (converting UTF-16 to the byte offsets it keeps) if the
 node is the focused input, or stashed in `RinchApp::pending_text_selection`
 for `try_focus_input` to consult the next time that node is focused —
@@ -302,8 +311,10 @@ question, `RinchApp::node_takes_text_focus`: the text engine
 (`FocusTarget::Input`) takes every `<textarea>` and every `<input>` whose type
 takes typed text (absent, unknown, `text`, `search`, `email`, `url`, `tel`,
 `password`, `number`, … — `menu::input_type_takes_text`) **by its element**,
-whether or not the app listens to it, plus any non-`<select>` node carrying
-`data-oninput`. Until #2585 only the attribute counted, so a bare `input { }`
+whether or not the app listens to it, plus any node carrying `data-oninput`
+that is neither a `<select>` (#424) nor an `<input>` of a non-text type
+(`node_is_non_text_input`, #3714: an `<input type=range oninput>` was a text
+field whose arrows moved a caret). Until #2585 only the attribute counted, so a bare `input { }`
 (or one from `set_inner_html`) was not editable on desktop while Chrome and
 rinch-web edited it. A field with no handler is focused with
 `focused_input_handler_id: None`: typing, selection, undo, IME and paste run
@@ -311,8 +322,37 @@ as usual and only the `oninput` dispatch is skipped; its liveness
 (`live_focused_input_handler`) is its node's — still a handler-less text
 field — where a handled field's is its handler's. `readonly` and `disabled`
 gate it as any field, and the non-text types (`checkbox`, `radio`, `range`,
-`color`, `file`, `hidden`, `image`, the buttons) still take node focus. Focusable by tag: `<button>`, `<select>`,
-`<textarea>`, `<input>`, and `<a>` with a non-empty `href`. **Not** `<summary>`
+`color`, `file`, `hidden`, `image`, the buttons) still take node focus — from
+a press as well as from Tab, since `resolve_click_focus` gives the text engine
+only a text field or a `<select>` (`node_takes_text_focus`), and a press on
+the others focuses them as Chrome 159's mousedown does (#3730; before, every
+`<input>` was left to the text engine, which takes none of these). Such a
+press sets no `:focus-visible`, so a ring keyed on it is the keyboard's only:
+`Checkbox`, `Radio` and `Switch` ring their visible sibling on
+`__input:focus-visible`, not `:focus`, which drew it on every click once a
+press focused the hidden input (#3739; Chrome 159 matches `:focus-visible`
+after Tab and not after a click on the control or its label; pinned by
+`app/tests/component_focus_ring_3739_tests.rs`). A
+focused range steps on its arrows, Page Up / Down and Home / End, and a number
+field on ArrowUp / ArrowDown, as Chrome's default actions do
+(`app/numeric_input.rs`, the numbers in `rinch_dom::form_control::step`).
+Both count the step from the `min` attribute, else the **default value**:
+the `value` attribute as the app wrote it (`Node::default_value`). The
+runtime's own writes of a field's live value (a keystroke's sync, a step) go
+through `Node::write_live_value` / `RinchDocument::set_live_value`, which keep
+the app's value aside (`FormCaches::authored_value`, so `Node` does not grow) as a browser's typing changes
+`.value` and not the attribute; an app's `set_attribute`/`remove_attribute` of
+`value` makes the attribute the default again. So a field whose `value` is
+bound reactively to the text it shows counts from that text, as in rinch-web,
+which writes the attribute there too. Focusable by tag: `<button>`, `<select>`,
+`<textarea>`, `<input>`, and `<a>` with a non-empty `href`. A registered
+rich-text editor's container (`data-pm-editor`, deliberately not
+`contenteditable`) with no `tabindex` is a Tab stop at `0` while the editor is
+editable and none while it is read-only, as a Chrome `contenteditable` is
+(#3470): `collect_tab_stops_from` asks `RinchApp::implied_editor_tabindex`
+(`app/editor_tab_stop.rs`) after `effective_tabindex`, so an explicit
+`tabindex` still wins, and the read-only check is made at each Tab. Pins:
+`app/tests/editor_tab_stop_3470_tests.rs`. **Not** `<summary>`
 (rinch has no `<details>` behaviour) and **not** `data-rid` (the DropdownMenu
 backdrop carries one). `tabindex="-1"` is focusable by click and
 programmatically but not tabbable. An HTML integer attribute — `tabindex`,
@@ -369,7 +409,7 @@ Taffy box, its `layout` is a `0x0` ghost, and the box test alone skipped every
 recomputed by each IFC pass and is not kept under a `display: none` ancestor,
 inline or block, so membership is the rendered-ness test; width is not
 consulted, since Chrome 158 stops Tab on an empty `<a href></a>` (a `0x17`
-rect). Pins: `rinch/src/app/inline_tab_stops_2963_tests.rs` (Chrome-measured
+rect). Pins: `rinch/src/app/tests/inline_tab_stops_2963_tests.rs` (Chrome-measured
 order). The `:focus-visible` outline of an inline element is drawn round its
 line fragments (#2973; `paint-and-damage.md`, "Outlines of inline elements").
 
@@ -382,8 +422,9 @@ under the pointer in a paragraph's text, #2648), browser-style, so a clicked
 (`RinchApp::claim_press_focus`, issue #452): a right or middle press focuses
 before `data-oncontextmenu` or the text menu runs, as a browser's `mousedown`
 does, and only `:active` is left to the primary button. A press on an editor
-(any button) is the editor's to place and an open `<select>` popup is modal,
-so the claim stays out of both. The right/middle path
+(any button) is the editor's to place, so the claim stays out of it; a press
+while a `<select>` popup is open reaches the claim only once it has closed the
+popup (below). The right/middle path
 used to run no claim, so a right press on a nested focusable released the
 outer claim and nothing took the keyboard.
 
@@ -427,10 +468,26 @@ pins: `rinch-web/tests/it/focus/press_focus_1146.rs`, `press_focus_1580_review.r
 A focused **`<select>` is closed**, like a browser's — Enter/Space/Alt+Down
 opens its popup, which then owns the keyboard (issue #314). A pointer opens and
 picks with the primary button only (issue #1111): a right or middle press on the
-closed control falls through to the ordinary click phases, one on an open list's
-option is consumed and picks nothing, and a press of any button outside the list
-still dismisses it. It is never handed
-to the text engine, whatever handlers it carries: branching on `data-oninput`
+closed control opens nothing and focuses it, as a browser's mousedown focuses
+whatever the button (#452), and one on an open list's option is consumed and
+picks nothing. A press of any button outside the list dismisses it, and then
+goes on to the page (#3444, #3457), as in Chrome: `WebFrameWidgetImpl::HandleMouseDown`
+cancels the page popup, delivers the press to the page, and cancels the popup
+again if the press re-opened the same one. So the dismissing press focuses,
+presses and clicks what it lands on (a button outside is clicked; a `<label>`
+focuses its select), exactly as the same press with no list open.
+`handle_open_select_press` runs first in `handle_event` for every `MouseDown`:
+a press on the list is consumed there, except a primary press on the list's own
+scrollbar, which goes on to the `MouseDown` arm's scrollbar branch with the list
+still open (and skips the focus claim, which would put `:focus` on the panel);
+one elsewhere closes the popup, lays the
+document out again (so the rest of the press hits what was under the backdrop)
+and records the control in `select_closed_by_press`. That is Chrome's second
+cancel: `handle_click`'s phase 0.5 opens no list for that control on that press
+and focuses it instead, so a press on the open `<select>` itself closes it and
+leaves it focused. The field is cleared at every press. Pins:
+`app/tests/native_select_button_1111_tests.rs`, `app/tests/select_dismiss_press_3457_tests.rs`.
+A `<select>` is never handed to the text engine, whatever handlers it carries: branching on `data-oninput`
 without a tag guard used to install an `EditableState` over a select's `value`
 and make it a typable text field (issue #424). `Select`'s trigger `<div>`
 carries `tabindex="0"` + combobox ARIA (issue #251), and its **open** option
@@ -442,7 +499,10 @@ focus; Escape arrives through `arm_close_on_escape_while_open`, the other keys
 through a **key entry** on the dismiss stack. A closed `Select` consumes no key.
 
 **The dismiss stack holds two kinds of entry.** `push_dismiss_handler(doc_key,
-|| bool)` hears Escape only; `push_key_handler(owner: &NodeHandle, on_key:
+|| bool)` hears Escape only (its handler takes no key, but while the Escape scan
+runs `rinch_core::dismiss_key()` is that press, modifiers included, and `None`
+for a direct `dispatch_dismiss` such as Android Back, even one made from inside
+an Escape's scan; a menu offers it to its `on_key` hook this way, #3442); `push_key_handler(owner: &NodeHandle, on_key:
 |&KeyEventData| -> bool, on_focus_leave: || ())` (in `rinch_core` and the
 `rinch` prelude, #434) hears **every key press** (never a release), ahead of the
 Escape scan, from `dispatch_popup_key` (step 4 of "The key handler order") —
@@ -492,8 +552,29 @@ for the popover. `Modal`/`Drawer`/`Popover` (`arm_close_on_escape`),
 `arm_close_on_escape_while_open` and the rendered menus anchor at their root;
 the runtime popups (text menu, `<select>`) push anchorless, at open, so LIFO
 puts them on top. Pins: `dismiss::tests` (`an_entry_anchored_inside_…`,
-`dom_order_…`) and `app/overlay_dismiss_tests.rs`
+`dom_order_…`) and `app/tests/overlay_dismiss_tests.rs`
 `a_popover_written_inside_a_modal_or_drawer_takes_escape_before_it_803`.
+
+**Light dismiss: an outside press that is not swallowed** (#2168).
+`rinch_core::events::push_outside_press_handler(&root, f)` registers an
+overlay's root; each backend calls `dispatch_outside_press(doc_key, target)`
+once per pointer press of any button, with the node it landed on, **before**
+delivering it, and every live entry of that document whose root does not
+contain the target runs `f` (batched, untracked, in its owner's scope; a dead
+owner's entry is dropped). Nothing is consumed and nothing covers the page, so
+the press reaches its target. Desktop calls it at the end of
+`event_preamble` (after the `<select>` popup and the text menu, which consume
+their own presses), with `shared_target`; when an entry was told it then
+drains the parked focus work (`drain_focus_before_input`), so a restore from
+the close applies before the press moves the focus, the order a browser's
+popover hide and its `mousedown` focus run in. `rinch-web` listens for
+`pointerdown` in the capture phase on `window`, ahead of every `document`
+listener, once per page, with the nearest `__nid` ancestor (doc key `0`).
+"Inside" is the DOM's: an overlay written inside another one's root, with its
+own fixed backdrop or not, is inside the outer one. `Popover` uses it by
+default (`outside_press_passthrough`); `false` keeps its backdrop. Pins:
+`outside_press::tests`, `app/tests/popover_light_dismiss_2168_tests.rs`,
+`rinch-web/tests/it/components/popover_light_dismiss_2168.rs`.
 
 **The inline popovers are not modal** (#799, decided per row). `ColorInput`,
 `Select`'s option list and `DropdownMenu` take Escape at open (the dismiss
@@ -531,14 +612,20 @@ consumed, focus unmoved — not an endless retry. `register_focus_target`'s
 `on_key` is the obvious-looking route and silently does nothing: the arbiter
 offers a key to a registered target only while it holds `FocusTarget::Node`, and
 the focused element inside a dialog is normally an `<input>`.
-`crates/rinch/src/app/trap_focus_tests.rs` and
+`crates/rinch/src/app/tests/trap_focus_tests.rs` and
 `crates/rinch-web/tests/it/focus/trap_focus.rs` are the pins — twins, not shared code,
 since the focusable set is a tree walk on one backend and a CSS selector on the
 other.
 
 **`trap_focus` also moves focus in and gives it back** (issue #695) — the half
-#474 deferred, and the same prop, because `trap_focus` is rinch's spelling of
-"this overlay is modal". Opening remembers whatever holds the keyboard and
+#474 deferred, and the same prop on `Modal` and `Drawer`, because `trap_focus`
+is rinch's spelling of "this overlay is modal". `Popover` has both halves on
+their own props since #2168 (`initial_focus`, `return_focus`), on by default
+with no trap, as a browser's `popover="auto"` focuses an `autofocus` child on
+show and returns the focus on hide; it arms `overlay_focus::arm_focus_move`,
+the switch-per-half function `arm_overlay_focus` now calls, and moves the
+keyboard into its **dropdown** while counting focus anywhere in its root
+(trigger included) as inside for the restore. Opening remembers whatever holds the keyboard and
 focuses inside: an `autofocus` descendant wherever it sits, else the first
 focusable (`Modal`/`Drawer`) or nothing at all (`Popover`, matching the HTML
 popover API rather than the dialog). Closing — and unmounting while still open,
@@ -586,7 +673,7 @@ it was aborted with the runtime's flush guard set, and later signal writes
 stopped reaching the DOM. The verb does not ask for a mutation the backend
 will refuse (`can_take`: a reference that is not the parent's child, a node
 into its own subtree), which moves nothing and keeps the focus. The ask is
-free while nothing is focused: `FOCUS_MAY_BE_HELD` (`web_document.rs`, raised
+free while nothing is focused: `FOCUS_MAY_BE_HELD` (`web_document/focus_state.rs`, raised
 by `focusin`, lowered by a `focusout` that leaves `activeElement` at `<body>`)
 answers with no JS call, and a text write to a text node asks only `nodeType`.
 A modified field's `onchange` runs from that blur only while its handler is
@@ -639,7 +726,7 @@ the two hooks. Pins: `rinch-web/tests/it/focus/focused_node_displaced_1478.rs`.
 inside an outer overlay closed first, releases the keyboard instead. Identity is
 not checked, so a recycled node id (issue #304, live on desktop through
 `NodeTree::remove_subtree`) would still be focused.
-`crates/rinch/src/app/overlay_focus_tests.rs` and
+`crates/rinch/src/app/tests/overlay_focus_tests.rs` and
 `crates/rinch-web/tests/it/focus/overlay_focus.rs` are the pins, twins like the
 containment pair. **A focused rich-text editor is where its container is**
 (#1126): the web editor holds the keyboard through the capture
@@ -669,7 +756,7 @@ tree order, as HTML and Chrome do. A start that is not a stop — a focused
 `tabindex="-1"` node (even one nested inside a stop), or a claim whose box just went — resumes at its **tree**
 neighbour (next stop after it for Tab, previous for Shift+Tab; with nothing
 after it, the first stop at `0`), all measured in Chrome 153 and pinned by
-`app/tab_order_tests.rs` and the #435 fixtures in `rinch-web/tests/it/focus/trap_focus.rs`.
+`app/tests/tab_order_tests.rs` and the #435 fixtures in `rinch-web/tests/it/focus/trap_focus.rs`.
 
 **Scroll into view moves every scroll container, the page last** (#842).
 Tab focus, the editor's caret and reveal probes, `<select>`'s and `Tree`'s
@@ -693,7 +780,30 @@ page scroller is `<body>` (the UA sheet's `overflow-y: auto`). The walk stops
 above a `position: fixed` box (`box_position()`): nothing outside it moves it.
 A placed request (`scroll_to_fraction`) is placed in the first ancestor that
 scrolls vertically and is `nearest` everywhere else, as the web backend's
-`request_scroll_to_fraction` does. A scroller is marked scrolled (paint-dirty,
+`request_scroll_to_fraction` does. The placed axis reads neither
+`scroll-padding` nor `scroll-margin`, on both backends. The browser's
+`scrollIntoView` moves the placed scroller too, so the web no longer calls it on
+the target after placing (#3631: under `scroll-margin-top: 20px` a target placed
+at 500 went to 480, and a target taller than the scrollport placed `margin`
+below the top was aligned to the top). `rinch-web/src/web_document/placed_scroll.rs`
+settles the scrollers inside with the target's `nearest` call and then puts the
+placed one and every outer one back, and has the outer ones bring in the
+target's `scroll-margin` area clipped to the scrollports up to the placed one
+through a `scrollIntoView` of the placed scroller, given for that call the
+inline `scroll-margin` that makes its margin area that rect. The placement is
+measured after that `nearest` call has moved the scrollers inside the placed one
+(sideways ones, `overflow-x: auto; overflow-y: hidden`, on desktop; the web
+also scrolls and clips to an `overflow: hidden` box, #2013), from the target
+clipped to their scrollports, as desktop's walk measures it; with the page as
+the placed scroller the same call and clip come first, and the page used to
+measure the bare target (#3652: a 300px target in a 100px sideways box placed
+at the window's bottom stopped 200px short, and the box was not scrolled to it).
+A smooth scroller on the page path (a smooth page, or a smooth sideways box
+around the target) is left where it was and glides to the placement, as on the
+other path. Pins, one answer on both backends: `app/tests/placed_scroll_3631_tests.rs`,
+`placed_scroll_3652_tests.rs`, `placed_scroll_3684_tests.rs` (the smooth page path),
+`rinch-web/tests/it/document/placed_scroll_3631.rs`, `placed_scroll_3652.rs`,
+`placed_scroll_3684.rs`. A scroller is marked scrolled (paint-dirty,
 hit cache) only when its offset changed, and then hears its `onscroll`
 (review of #3209): `reveal` queues it with `NodeTree::queue_scroll_event`
 for each scroller it moved at once (a smooth one is heard from the
@@ -707,7 +817,7 @@ a caret reveal in a text control and a smooth request landed by
 nothing (compared after the device snap) queues nothing, so a handler that
 writes back the offset it was told cannot loop, and one that scrolls again
 is heard on a later drain, not re-entered. Pins:
-`app/scroll_into_view_event_tests.rs`, rinch-dom's
+`app/tests/scroll_into_view_event_tests.rs`, rinch-dom's
 `programmatic_scroll_event_tests.rs`. Until #842 desktop moved the nearest
 `overflow-y` scroller only, vertically only, from its border-box top against
 its content-box height (#1367): a caret in a scroller below the fold of a
@@ -717,10 +827,10 @@ DOM ancestors, so a scroller between it and its containing block is moved
 although it cannot move the box), and `overflow: hidden` scrollers (above). A
 scroller whose `scroll-behavior` is `smooth` animates its part from the next
 frame (#2291; `docs/internals/pointer-drag-tooltips.md`, "Smooth programmatic
-scrolls"). Pins: `app/scroll_into_view_nested_842_tests.rs` (Chrome 156,
+scrolls"). Pins: `app/tests/scroll_into_view_nested_842_tests.rs` (Chrome 156,
 two and three levels of padded, bordered scrollers in a scrolling page, both
 axes, a placed target, a scroller taller than the window, a fixed boundary,
-#1367's padded rows), `app/mod.rs` `scroll_into_view_tests` (transforms), and
+#1367's padded rows), `app/tests/scroll_into_view_tests.rs` (transforms), and
 `editor_scroll_gate_tests::nested_scrollers_the_outer_one_follows_too`.
 
 **`data-nofocus` takes the click without the keyboard** (issue #312) — the
@@ -870,14 +980,14 @@ register_focus_target(
   just a bool, because desktop has to know which subtree may still scroll.
   Desktop records the locking roots on `NodeTree` and refuses a container
   outside every one of them (`NodeTree::scroll_locked_out`) at two input sites:
-  the **wheel arm** in `event_dispatch.rs` (`hit_testing::wheel_scroll_target`:
+  the **wheel handler** (`on_mouse_wheel` in `wheel_dispatch.rs`) (`hit_testing::wheel_scroll_target`:
   a locked-out container cannot move under `scrollbar::can_scroll_toward`, on
   both the ancestor walk and the geometric fallback — an open overlay is
   exactly the shape that fallback exists for — and a walk that met one does not
   fall back around it) and **`find_scrollbar_hit`**, so the page's #178 thumb
   cannot be dragged either. Nothing is restyled: the page does not reflow and
   keeps its `scroll_offset`. Web sets `overflow: hidden` on the real `<html>`
-  (page-global and counted in `web_document.rs`, previous inline value saved and
+  (page-global and counted in `web_document/scroll_lock.rs`, previous inline value saved and
   restored), because rinch cannot gate the browser's own wheel. **The
   divergence to know:** web removes the page's *scrollbar* too, so a classic
   (non-overlay) scrollbar there shifts the layout on open; on desktop a locked
@@ -918,7 +1028,7 @@ register_focus_target(
   against 200) and in the borderless titlebar layout (both 200, the layer later
   in the document), so a menu past `95vh` could not be scrolled while a
   `lock_scroll` overlay was open. Pins: section 8 of
-  `app/overlay_scroll_lock_tests.rs`. The dropdown's scrollbar *thumb* is
+  `app/tests/overlay_scroll_lock_tests.rs`. The dropdown's scrollbar *thumb* is
   grabbable as well, though it hangs below its 28px bar (#1441: until #2678
   the scrollbar search pruned a subtree at an ancestor's own box). What
   the lock does **not** gate:
@@ -949,7 +1059,7 @@ register_focus_target(
 all menu** (#813) — an `<input>` of a text-like type, a `<textarea>`, or the
 rich-text `Editor`; not a checkbox, a plain focusable node or a render surface.
 It is a runtime-built DOM overlay in the `<select>` popup's shape
-(`app/text_context_menu.rs`): body-portal nodes, a dismiss-stack entry pushed at
+(`app/text_menu_panel.rs`): body-portal nodes, a dismiss-stack entry pushed at
 *open* and released on close, closed by any outside press (swallowed), a wheel,
 a window blur, a focus move, or the field leaving the document (checked on
 every event). A live `data-oncontextmenu` on the field or an ancestor wins and
@@ -973,6 +1083,8 @@ shell with its own toolbar: `RinchApp::text_edit_state()`,
 `set_text_context_menu_presentation(Shell)`, under which the gesture emits
 `AppAction::ShowTextContextMenu` instead of opening the DOM menu — what the
 Android half of #813 builds on.
+The menu key and Shift+F10 open it too, at the selection's start caret
+(#3342, "The context-menu keys" below).
 
 **A right press on a misspelled word adds spelling rows above the edit rows**
 (#2862 stage 3; detail in `spellcheck.md`, "The context menu"). The caret rule
@@ -987,13 +1099,13 @@ runs (a suggestion goes in as `EditCommand::InsertText` / `insert_text`, the
 typing path). The spelling rows are built at the first menu that needs them, so
 a menu over an unmarked word has exactly the panel it had; a row is found by its
 node among the open rows (`text_menu_hit`), since the spelling rows shift the
-edit rows' places. Pins: `app/spellcheck_menu_tests.rs`.
+edit rows' places. Pins: `app/tests/spellcheck_menu_tests.rs`.
 
 **An open runtime popup owns the input** (#822, the rule for the text menu and
 the native `<select>` popup alike, as a native popup menu holds the pointer and
 the keyboard until it closes). Pointer events and `KeyDown` were already
 theirs; the rest is decided in `RinchApp::runtime_popup_intercept`
-(`text_context_menu.rs`, called just ahead of the text menu's pointer arm) and
+(`text_menu_input.rs`, called just ahead of the text menu's pointer arm) and
 beside it:
 - **`App::menu` chords do not run** under either popup:
   `RinchApp::try_menu_shortcut` answers `false` while one is open, so the shell
@@ -1011,7 +1123,7 @@ beside it:
   menu is there; other presses outside are still swallowed.
 - **A field disabled under its open menu closes it** (`text_menu_target_is_live`).
 - F12, Tab and every other key stay swallowed while a popup is open.
-Pins: `app/runtime_popup_822_tests.rs`.
+Pins: `app/tests/runtime_popup_822_tests.rs`.
 
 **Key auto-repeat: the press says so** (#463). Enter/Space on a focused
 `FocusTarget::Node` activates **once per physical press**, and the OS delivers a
@@ -1089,8 +1201,8 @@ into a field. The clipboard, select-all and undo chords count as used whatever
 they found. A focused `RenderSurface` uses a key only by claiming it with
 `set_key_handler`; an unclaimed one goes through the fallback like any other,
 so Back can leave a game. It is reset by every `KeyDown`, and a `KeyUp` leaves
-it alone. Tests are in `app/key_down_unused_3062_tests.rs` and
-`app/key_down_unused_review_3072_tests.rs`. Not checked on a device.
+it alone. Tests are in `app/tests/key_down_unused_3062_tests.rs` and
+`app/tests/key_down_unused_review_3072_tests.rs`. Not checked on a device.
 
 Not carried to `KeyEventData`, so a registered node's `on_key` still cannot tell
 a repeat from a press: the honest field is the same three-state one, and
@@ -1152,9 +1264,11 @@ selection. rinch's UA sheet makes `code, kbd, samp, pre` `text`, and `[draggable
 only the inline `style` attribute was read and the code default was patched on
 by tag after the cascade. A press in
 `user-select` text starts `RinchApp::text_selection` (`app/text_selection.rs`):
-an anchor and a focus, each an IFC root and a byte offset. `TextSelection::runs`
-gives every selectable root between them with its part, the ends ordered
-where they stand (`text_selection_copy::before`, as the copy orders them):
+an anchor and a focus, each an IFC root and a byte offset (the gestures; which
+roots are selectable and their text are `app/text_selection_roots.rs`, the word,
+paragraph and `user-select: all` extents `app/text_selection_units.rs`).
+`TextSelection::runs` (`app/text_selection_runs.rs`) gives every selectable root between them with its part, the ends ordered
+where they stand (`text_selection_order::before`, as the copy orders them; `app/text_selection_order.rs`):
 a root holding an end is covered from (or to) where the root holding that
 end stands in it (`box_offset`), and a root in an end root's lines (an
 `inline-block` in the paragraph) only when the part reaches past where it
@@ -1271,7 +1385,7 @@ fallback for a drag over no text) is not drawn to them.
   is a root of its own: `selectable_roots` lists it, its text is
   `rinch_dom::text_query::text_leaf_text` (the text node's text with its
   white space processed as the leaf was shaped from it: offsets index
-  that), and `text_selection::root_text`/`root_len` answer for either kind.
+  that), and `text_selection_roots::root_text`/`root_len` answer for either kind.
   A press or hover over the container beside its text is in the leaf
   nearest the point (`leaf_at`, through `RinchApp::selectable_at`); the
   offset is the grapheme under the point in the leaf's own layout. The
@@ -1296,17 +1410,92 @@ fallback for a drag over no text) is not drawn to them.
 - An `<img>` or `<iframe>` is written as nothing, but counts as written, so its
   block ends with a line break. An `<svg>`, `<canvas>`, `<video>` or hidden
   picture is not written, nor one that cannot be selected (#2256).
-- Pins: `app/text_selection_chrome_tests.rs`, `app/text_selection_copy_tests.rs`
-  and `app/text_selection_copy_boxes_tests.rs` (each case with Chrome's
+- Pins: `app/tests/text_selection_chrome_tests.rs`, `app/tests/text_selection_copy_tests.rs`
+  and `app/tests/text_selection_copy_boxes_tests.rs` (each case with Chrome's
   string; the last selects as `setBaseAndExtent(#a, 0, #b, end)` does);
-  gestures in `app/text_selection_copy_gesture_tests.rs` and
-  `app/text_selection_2256_tests.rs` (Playwright's mouse in Chrome 158; an
+  gestures in `app/tests/text_selection_copy_gesture_tests.rs` and
+  `app/tests/text_selection_2256_tests.rs` (Playwright's mouse in Chrome 158; an
   inline span's point is a caret in its text, its painted box being empty).
 - Each text's own element gives its `white-space` (a `pre` span in a root
   that collapses keeps its spaces), and a cell that cannot be selected has no
   tab.
 - The walk runs only on copy; a drag's move reads `runs` and the roots
   cache, never the walk.
+
+**Mouse selection in a text field** (desktop; #3255). A primary press in an
+`<input>` of a text-like type or a `<textarea>` selects as Chrome's does
+(`app/field_select.rs`); until #3255 every press only placed the caret.
+
+- The press runs in the click path's input arm (`press_field_selection`,
+  from `click_handling.rs`): one press places the caret, two select the word
+  (`rinch_words::text_word_range`: the rich editor's double-click segment, a
+  run of spaces or one punctuation char included, within the pressed line),
+  three select the line of an `<input>` (all of it) or the paragraph of a
+  `<textarea>` through its `'\n'`. A password field selects all for a word.
+- The press arms a `FieldSelectGesture` (`RinchApp::field_select`): its unit,
+  the range it selected (its anchor) and the selection it last made. It holds
+  the pointer (`pointer_captured`) until the release; `MouseMove` extends the
+  selection to the pointer's unit, the union of the two ranges, backward when
+  the pointer is before the anchor.
+- **Autoscroll.** A move outside the field lands on the text beyond its edge,
+  and the caret sync (`reveal_caret`) scrolls the field to show the head. With
+  the pointer held still outside the field's box, each `AboutToWait` extends
+  again (`tick_field_select_auto_scroll`), so the field scrolls on toward the
+  pointer, as Chrome's autoscroll timer updates a drag-selection each frame.
+  The clock stops when the head stops moving (the text's end).
+- **Shift+press** in the field already focused keeps the selection's anchor
+  and moves its head. While the field still has the selection a gesture made,
+  it continues that gesture by its unit (after a double-click, by words). A
+  Shift+press that focuses the field is a plain press: a blurred field keeps
+  no selection.
+- The gesture is released on the button's release and by the missed-release
+  heal (`release_press_gestures`), and dropped with the field's focus. A right
+  press keeps the text context menu's caret rule above.
+- Pins: `app/tests/field_select_3255_tests.rs`, each gesture through the desktop
+  event path.
+
+## An editor's Tab stop on the web (#3474)
+
+The browser walks the Tab order on the web, so an editor's container is a stop
+only if it carries a real `tabindex`: it is not `contenteditable`, and the
+capture textarea that holds the editor's keyboard is `tabindex="-1"` at the end
+of `<body>`. Desktop computes the stop in its Tab walk (#3470,
+`app/editor_tab_stop.rs`); the web writes it
+(`rinch-web/src/editor_input/tab_stop.rs`):
+
+- `WebDocument`'s `set_attribute` / `remove_attribute` re-decide the
+  container's `tabindex` whenever `data-pm-editor` or `data-pm-readonly`
+  changes (the view keeps `data-pm-readonly` in step with
+  `EditorHandle::set_read_only` from the first frame): `0` while the editor is
+  editable and the app wrote none, nothing while it is read-only.
+- The written value is **implied**, marked by an expando property on the
+  element (`__rinchImpliedTabindex`). An app's own `tabindex` write clears the
+  mark and wins (`-1` out of the order, a positive one ordering it); removing
+  it brings the implied one back. `get_attribute("tabindex")` (and so
+  `attribute_list`) answers `None` for an implied one, as desktop, which never
+  writes it.
+- A `focusin` on a registered editor's container (the browser's Tab, rinch's
+  trapped Tab, `focus_into`, a script's `focus()`) hands the keyboard to the
+  editor (`give_editor_keyboard`, the capture textarea), as desktop's
+  `focus_element` does (#3455). This holds for an app's explicit `tabindex`
+  too, which used to leave the focus on the container and the keys going
+  nowhere.
+- So `activeElement` is never the container: the focus-then-verify loops of
+  `move_tab`, `focus_into` and the press focus's `focus_press_target` also
+  accept the container of the editor that holds the keyboard
+  (`keyboard_is_with`, `focus_landed_on`).
+- A press on a node view's own content (not the editor's: `editor_owning`
+  answers `None`) whose nearest focusable is now the container moves no focus
+  when that editor already holds the keyboard (`press_focus_for`), as before
+  the container was focusable: focusing it would blur the capture textarea and
+  focus it again, and climbing past it to a `tabindex` ancestor (a `Sortable`
+  item) took the keyboard away, which happened before #3474 as well.
+
+Pins: `rinch-web/tests/it/editor/editor_tab_stop_3474.rs` (Chrome and
+Firefox: the browser's `tabIndex`, explicit values, a focus of the container,
+the trapped Tab, a press on a node view's handler) and `tests/editor_node_view_real_tab.rs`'s
+`a_real_tab_stops_at_an_editable_editor_with_no_tabindex` (trusted Tab and
+Shift+Tab, Chrome only, through `run_real_keys.sh`).
 
 ## The key handler order
 
@@ -1330,7 +1519,7 @@ offered in this order, and the first party that consumes it ends the walk:
 | 3 | The target phase: the focused editor's `EditorHandle::on_key`, a node view's `on_key`, or the focused element's `onkeydown` and then its ancestors'. | `offer_key`, `offer_node_view_key`, `offer_element_key` |
 | 4 | The open popups' key entries (`push_key_handler`), then for Escape the dismiss stack. | `events::dispatch_popup_key` |
 | 5 | By the focus arbiter. Editor: the app-wide listeners (`on_app_key`), then its Tab handling and keymap (only while the editor still holds the keyboard). Surface: its `set_key_handler` claim, then the app-wide listeners. Input / Node / nothing: a registered widget's `FocusEntry::on_key` (#147), then the app-wide listeners. | `offer_app_key` |
-| 6 | Rinch's defaults: the field's editing, Tab, activation, `onsubmit`, the DevTools keys. | `handle_unclaimed_key_fallback` |
+| 6 | Rinch's defaults: the field's editing, Tab, activation, `onsubmit`, the DevTools keys, the context-menu keys (#3342; for the editor, in its step-5 arm, after the app-wide listeners and before its keymap, which binds neither key). | `handle_unclaimed_key_fallback`, `keyboard_context_menu` |
 
 A release goes to the interceptor, then the element's `onkeyup` (whose
 consumption stops only its ancestors), then the app-wide listeners — only when
@@ -1345,7 +1534,7 @@ before it makes the `KeyDown` event at all, as a browser's own shortcuts run
 before the page. The app owns its accelerators, so it can leave Escape unbound.
 The popups beat the interceptor as a browser's native popup takes the keyboard
 before the page sees a key. Before #3062 an interceptor that took every key
-left an open list unable to close. Pins: `app/key_order_3062_tests.rs`, and the
+left an open list unable to close. Pins: `app/tests/key_order_3062_tests.rs`, and the
 menu-chord suppression in `shell/rinch_runtime/focus.rs`'s tests.
 
 **Web** (`rinch-web/src/event_delegation/keys.rs`). Three listeners carry the
@@ -1401,6 +1590,350 @@ Pins: `rinch-web/tests/it/focus/key_order_3062.rs`, `element_key_1678.rs`,
 - On desktop, `on_app_key` is not offered a key while the rich-text editor
   shows an IME composition (it already was not for a composing field).
 
+## The context-menu keys (#3342)
+
+`app/keyboard_context_menu.rs`. The menu key (`KeyCode::ContextMenu`, key and
+code `"ContextMenu"`) with no modifier, and F10 with Shift alone, send
+`contextmenu` to the focused element, as Chrome does. Measured in Chrome 159 on
+Linux, and pinned by `keyboard_context_menu_3342_tests`:
+
+- **Only those two chords.** Shift, Ctrl or Alt with the menu key, and Ctrl or
+  Alt added to Shift+F10, send nothing.
+- **It is the press's default action.** Every party in the key order before
+  rinch's defaults is offered the press first, and one that consumes it
+  cancels the event (a `keydown` listener's `preventDefault`). So it runs from
+  `handle_unclaimed_key_fallback` (step 6), and for the rich-text editor from
+  its step-5 arm, after the app-wide listeners (its keymap, which comes
+  next, binds neither key).
+- **The target** is the document's active element, or `<body>` with nothing
+  focused (so a handler inside the page never hears that case).
+- **The point**, given to the handler as its click context's `mouse_x` /
+  `mouse_y`: the centre of the element's painted box clipped to the viewport
+  (a box at 100,50 sized 200x40 gives 200,70; a box half below the window
+  gives the centre of the part inside it). In a text control, an `<input>`,
+  `<textarea>` or the editor, it is the caret at the selection's **start**,
+  whatever the direction: its left edge, halfway down it. With nothing
+  focused, `(1, 1)`.
+- **No modifiers**, Shift+F10's included (`shiftKey` false). Chrome's `button`
+  is -1; rinch's click context has no such value and says `Right`, as for a
+  right press.
+- **The caret** is the one paint draws: `painted_caret_rect` for a field (an
+  empty field's caret where its alignment puts it), the editor's
+  `caret_rect` (a blank line's included).
+
+The nearest live `data-oncontextmenu` on the target's chain runs, as for a
+right press (`oncontextmenu_handler_at`, `fire_oncontextmenu`), then the focus
+requests it made are drained. With none, a focused text control opens the
+built-in text menu (#813) at that point, keeping its selection, since no press
+moved it; under `TextContextMenuPresentation::Shell` the key emits
+`AppAction::ShowTextContextMenu` instead. Anything else leaves the key unused.
+`TestApp` sends the key as `press_key("ContextMenu")`.
+
+While the handler runs, `rinch_core::events::context_menu_from_keyboard()` is
+true (#2170): a `ContextMenu` opened so focuses its first item, as Chrome
+selects it, and one with `open_on_menu_key: false` ignores the key.
+
+**Web** (`rinch-web/src/event_delegation/context_menu.rs`, #3386, #3491). The
+browser sends the `contextmenu` itself, so rinch-web has to recognise it. What
+the engines send for a key (Chrome 159 measured with trusted input; Firefox's
+`KeymapWrapper::MaybeDispatchContextMenuEvent` and WebKit's
+`EventHandler::sendContextMenuEventForKey` read): Chrome and Firefox make it a
+`PointerEvent` with `pointerType` `"mouse"`, like a right press. Chrome's has
+`button` -1, Firefox's `button` 0, WebKit's `button` 2, and none holds a
+button (`buttons` 0); a right press where the menu follows the press (Linux,
+macOS) has `button` 2 and `buttons` 2. So, in order:
+
+1. **A button held is the pointer's**, whatever the mark below says. A mark can
+   stay armed by a chord that sends no menu (Shift+ContextMenu in Chrome,
+   Ctrl+Shift+F10 in Firefox); a right-click whose press a page's earlier
+   `window` listener hid from rinch would otherwise read as the keyboard's. On
+   Windows the menu follows the release, with nothing held, and the mark
+   decides.
+2. **`button` -1 or an empty `pointerType` is the keyboard's**: Chrome's key,
+   and what the Pointer Events spec asks of all (Chrome 159 and Firefox do not
+   send the empty `pointerType`; #3386 had assumed Chrome did).
+3. **Otherwise the key's press just before it decides.** `window` capture
+   listeners keep a mark: a `keydown` of the menu key or of F10 with Shift, or
+   the `keyup` of such a press (Windows sends the menu on the release; Shift
+   may be up first, so the release is matched by key) when no `contextmenu`
+   came since the last `keydown` (Linux and macOS sent it on the press), marks
+   the next `contextmenu` as the keyboard's. Other modifiers are not read: if a
+   `contextmenu` follows the press, the press sent it. The mark is spent by that
+   `contextmenu`, handled or not. It is dropped by any `pointerdown` or
+   `mousedown`, and by a `keydown` of any other key. A `keydown` whose
+   `defaultPrevented` is set marks nothing, since the browser sends no menu for
+   it; its release still marks (whether Windows sends a menu on the release of
+   a prevented press is not measured).
+
+There is no timeout or same-task rule. Windows routes Shift+F10 through
+`WM_CONTEXTMENU`, so the menu can arrive in a later task than the key. A
+pointer's `contextmenu` follows its own press, which drops the mark. A page's
+own `window` capture listener added before rinch's can still hide the key by
+stopping its propagation, and then only Chrome's signal is left; one that hides
+a pointer press on Windows leaves an armed mark for the right-click after it,
+which then reads as the keyboard's. So can a script's own `contextmenu` after
+such a key.
+
+The editor's capture textarea dispatches an app's `data-oncontextmenu` straight
+from the key (`editor_input/keyboard.rs`, #814) and sets the flag around it.
+
+A keyboard `contextmenu` repeats nothing.
+
+### A right press delivered again past an overlay, on the web (#3488)
+
+`rinch-web/src/event_delegation/repeat_press.rs`. The desktop delivers a
+repeated press (`events::repeat_press`) whole. The browser hit-tests a press
+once for its `pointerdown` and `mousedown`, and again for its `contextmenu`,
+whether that follows the press or the release (Chrome 159 and Firefox 162,
+measured with trusted input: an overlay hidden during `pointerdown`, or even
+`mousedown`, still gets the `mousedown`, and the `contextmenu` goes to what was
+under it). So the web takes the press apart:
+
+- **`pointerdown`** (`window` capture): a context press of a mouse or a pen
+  (`editor_input::is_context_press`: the right button, a pen's barrel button,
+  or a macOS Control-click) whose nearest live
+  `data-oncontextmenu` is a backdrop's runs that handler there, on the press,
+  as the desktop takes a right press's `contextmenu` first. If it asked for a
+  repeat, the overlay is out of the hit test already; the press stops, and a
+  copy goes to `elementFromPoint`, through rinch's whole `pointerdown`
+  delegation (`data-onmousedown`, `data-nofocus`) and the page's listeners.
+- **`mousedown`**: the browser's goes to the overlay; it is stopped and
+  prevented (its focus move is the overlay's), and a copy goes to the element
+  under the point, where the editor's right-press rule parks its capture
+  textarea. Unless that copy was prevented, rinch then does the browser's
+  default: the nearest focusable at the point takes the focus
+  (`focus_press_target`), or the focused element loses it where there is none,
+  and a text field or editable content gets its caret at the point
+  (`caretPositionFromPoint`, both engines answer a field's own offset), except
+  that a press inside the selection of the field that already had the focus
+  keeps it. That is the Linux and Windows behaviour. On macOS Chrome then
+  selects the word under the press itself, as the default of the real
+  `contextmenu` below when it opens its own menu
+  (`ContextMenuController::ShowContextMenu` →
+  `UpdateSelectionForContextMenuEvent`, Mac and ChromeOS; by reading, not
+  measured on a Mac), so rinch adds nothing for it; Firefox's sources have no
+  such step. A `pointerdown` copy that was prevented sends no `mousedown`, as
+  the browser sends none then.
+- **`contextmenu`**: real, on what was under the overlay: its handler runs, and
+  with none the browser opens its own menu for the field, link, image or parked
+  textarea there.
+
+With no repeat asked (`reopen_on_context_click: false`) the press only closes,
+and the `contextmenu` that follows, now on what was under the overlay, is taken
+and does nothing (`take_press_answered`; dropped by the next press or key). A
+press rinch never saw still reaches the overlay through `contextmenu`, where the
+older repeat runs only the handler under the point. The copies are untrusted
+events: a page listener that checks `isTrusted` ignores them.
+
+The other context presses are taken apart the same way (#3509; engine shapes
+by reading their sources, not measured on a Mac or with a pen):
+
+- **A macOS Control-click.** Chrome sends a `button` 0 press with `ctrlKey`
+  and no `click` after it (`MouseEventManager::DispatchMouseClickIfNeeded`);
+  Firefox makes it a right press, `button` 2 with `buttons` 1. Both are
+  context presses on a Mac (`is_mac`), and Chrome's runs no `data-rid` either,
+  anywhere: before #3509 its `pointerdown` ran the overlay's left-press close
+  (so `reopen_on_context_click: false` was not honoured) and a `Button`'s
+  `onclick`. Off the Mac a Control-click is a click.
+- **A pen's barrel button** (`button` 2, `pointerType` `"pen"`). The browser
+  sends its `mousedown` on contact, as for a mouse, so its focus moves on
+  contact; rinch's release-time focus for pens is only for taps that may turn
+  into a pan.
+- **A right press while another button is held.** It sends no `pointerdown`:
+  Pointer Events makes it a `pointermove` whose `button` names the button
+  (bit set in `buttons`; a release clears it), and that `pointermove` starts
+  the take-apart. Only if the bit was clear at the pointer's previous pointer
+  event (#3516): `repeat_press` keeps each pointer's `buttons` while it holds
+  one, from every `pointerdown`, `pointermove`, `pointerup` and
+  `pointercancel`. Chrome and Firefox name a button on a move only when it
+  changed, so there this changes nothing; WebKit before its September 2023
+  change ("PointerEvent.button should be -1 when mouse buttons are in released
+  state", read, not measured) did not send -1 on every plain move, and a left
+  drag with Control held over the overlay on a Mac would have read as a
+  Control-click on each move. A drag that came in from outside the window
+  has no record, so there its first move in still would.
+
+A touch has no context press: its menu is a long press, a `contextmenu` with
+no press behind it, which the older fallback repeats.
+
+Pins: `rinch-web/tests/it/pointer/context_menu_keyboard_3386.rs`,
+`context_menu_repeat_press_3488.rs`, `context_menu_press_kinds_3509.rs`,
+`context_menu_chorded_move_3516.rs` (the fixture is `repeat_press_fixture.rs`)
+and the editor's `menu_key.rs` (Chrome and Firefox).
+
+## `:focus-visible` on a script's focus move (#2170)
+
+`app/focus_modality.rs`. Chrome shows the keyboard ring on a script's
+`focus()` when the user has pressed a key since the pointer last moved the
+focus. `RinchApp::keyboard_modality` records it: a `KeyDown` sets it, and a
+pointer press or release clears it only when it moves the keyboard focus
+(#3429). Blink clears `HadKeyboardEvent` in `Element::SetFocused` for a focus
+change of type `kMouse`: a press that focuses an element, or blurs the focused
+one by landing on something that takes no focus. A press on the focused
+element, on a plain area with nothing focused, or a prevented `mousedown`
+(`data-nofocus` here) leaves it set; measured in Chrome 159. `handle_event`
+marks the `FocusTarget` as a `MouseDown`/`MouseUp` dispatch begins
+(`pointer_focus_mark`; a `<select>` is one element whether its popup is open,
+`Select`, or not, `Node`); a change from it is the pointer's, settled before each
+script focus applied inside the dispatch (which then re-marks, so a click
+handler's own `focus()` is never taken for the pointer's) and once more as the
+dispatch ends.
+
+**The kind of the last user focus counts too** (#3440). Blink's
+`SelectorChecker::MatchesFocusVisiblePseudoClass` (`core/css/selector_checker.cc`)
+is `!last_focus_from_mouse || had_keyboard_event` (besides text inputs, the
+`focusVisible` option and the always-show-focus setting), with
+`last_focus_from_mouse` being `Document::LastFocusType() == kMouse`.
+`Document::SetFocusedElement` (`core/dom/document.cc`) calls `SetLastFocusType`
+only in its branch for an element *gaining* the focus, and skips `kNone` and
+`kScript` ("ignoring focus from code"); it starts as `kNone`. So a script focus
+is ringed before any user focus move, and after Tab even when a later click only
+blurred. `RinchApp::last_user_focus` (`LastUserFocus::{None, Pointer,
+Keyboard}`) holds it: `settle_pointer_focus` records `Pointer` when the pointer
+moved the `FocusTarget` to something other than `None`, `handle_tab` records
+`Keyboard` once the DOM focus is on its target (`note_keyboard_focus`), and a
+blur or a script focus records nothing. `script_focus_shows_ring` is the
+predicate; `apply_focus_request` (every parked `focus()`, `focus_into`,
+restore) sets the ring on the focused node when it holds. The focus moves the
+runtime makes for the app's code go through `focus_element_by_script`, which
+rings by the same predicate: `focus_into_subtree` (an overlay's `focus_into`,
+the mount's `autofocus`) and `restore_onto`. Before #3440 they used Tab's
+`focus_element`, which always rings, so a dialog a click opened ringed its
+first control; Blink's dialog focusing steps call `Focus()` with no user focus
+type and its restore uses `kScript`, so the predicate decides there too. Measured in Chrome
+159: no interaction, a click on a plain `<div>` only, and Tab then a blurring
+click all ring a script focus; a click on a button then a blurring click does
+not. **`App::startup_focus_ring(false)`** (`set_startup_focus_ring_default`, a
+thread-local default read when the window's `RinchApp` is made, as
+`title_tooltips` is; `RinchApp::set_startup_focus_ring` for an embedder) makes
+`LastUserFocus::None` count as the pointer's, so an app's startup `focus()` is
+unringed until a key press or the user's first focus move. Pinned by
+`tests/it/focus_visible_script_3440.rs` and the unit test
+`the_pointer_records_its_focus_only_on_a_gain`.
+
+So the rendered menus' arrow keys and a keyboard-opened `ContextMenu` show
+their selection (`.rinch-dropdown-menu__item:focus-visible`), and a click
+handler's `focus()` draws no ring. Which key presses count is
+Chromium's rule (#3388, `counts_as_keyboard`): Blink's `KeyboardEventManager`
+sets `HadKeyboardEvent` on every keydown with no Ctrl, Alt or Meta held, with
+no list of ignored keys. So Shift, CapsLock, NumLock, ScrollLock, AltGraph, Fn
+and Hyper alone count, and Control, Alt and Meta (Super) alone, or a chord with
+one, do not. Measured in Chrome 159 on Linux for all of these but Fn and Hyper,
+which follow from the source. Blink's modifier-and-lock list
+(`IsDomKeyForModifier`) gates user activation, not the ring. Tab
+(`focus_element`) and the pointer path set the ring their own way, as before. rinch-web leaves it to the
+browser. Pinned by `tests/it/context_menu_2170.rs`
+(`a_script_focus_shows_the_ring_only_after_a_key`) and
+`tests/it/focus_modality_click_3429.rs`.
+
+Not mapped yet: Android's `KEYCODE_MENU`.
+
+**The focused element's own ring follows the same live predicate** (#3749,
+#3750). Blink evaluates `:focus-visible` on the focused element each time, so
+it can turn on without a focus move and turns off only with one. A key that
+counts (`counts_as_keyboard`) rings the element the arbiter holds as a
+`FocusTarget::Node` or `Select` when it is the DOM's focused node too
+(`ring_focus_after_key`, from `note_input_modality`, before the key is
+dispatched): a clicked checkbox then toggled with Space shows its ring. Text
+targets (`Input`, `Editor`) need nothing: a text field matches on every focus
+(below) and the editor's container takes no `:focus`; and a
+`Release` press leaves `:focus` on the plain node it hit, which must not ring.
+A press drops the ring only through `update_focus` moving the focus
+(`claim_press_focus` no longer clears it first): a press of any button on the
+focused element or inside it, or a `data-nofocus` press, keeps it; a press on
+a focused checkbox's label still drops it, since the label press moves the
+focus off the input first. Measured in Chrome 159 with trusted input (the
+cases are in `app/tests/focus_visible_live_3749_3750_tests.rs`). Because
+`has_focused_key_consumer` reads the same flag, a clicked plain button that
+then gets a key reaching rinch answers `wants_keyboard()` `true` from then on,
+as a Tab-focused one does. #147 decision 2's "a click clears the ring" is
+superseded.
+
+**A text field, a `<select>` and editable content match on every focus**
+(#3758). Blink's predicate has a third term, `MayTriggerVirtualKeyboard()`,
+that matches whatever moved the focus. rinch-dom answers it from the focused
+element itself (`node/focus_ring.rs`: `rings_on_any_focus`, and
+`matches_focus_visible` = the runtime's `Node::is_focus_visible` flag, or
+`is_focused` and that term), read by Stylo's state bits
+(`stylo_impl::element_state`, `FOCUSRING`) and by `:focus-visible` matching,
+so nothing in the runtime sets a ring for these. The term is: an `<input>`
+whose `type` (ASCII case-insensitive, untrimmed) is not `range`, `checkbox`,
+`radio`, `button`, `submit`, `reset`, `image`, `color`, `file` or `hidden`;
+`<textarea>` and `<select>`; never `<button>`, `<fieldset>` or `<output>`;
+any other element when editable: its computed `-webkit-user-modify` is not
+`read-only` (#3768; `editable_by_style`, from the nearest styled
+ancestor-or-self). The property is a servo-only longhand in the Stylo fork
+(`dependencies.md` "Stylo Fork"), inherited; the UA sheet maps
+`contenteditable` onto it as Blink does (`""`/`true`: `read-write`,
+`plaintext-only`: `read-write-plaintext-only`, `false`: `read-only`), so an
+invalid value inherits and an author rule outranks the attribute either way.
+Live, as Blink: a focused field whose `type` becomes `checkbox` stops
+matching. `type` is a `STATE_ATTRIBUTES` entry, so its write snapshots the
+element's state. Editability cannot be: Stylo asks for the element's state
+while the element's own style is borrowed for its cascade, so the focused
+element's answer is a copy, `Interaction::focused_editable`, set by
+`update_focus` and re-read after each resolve (`sync_focused_editable`, in
+`resolve_styles`). When it moved and a rule depends on the element's focus
+state, the element is snapshotted with the old copy, the copy moves and the
+resolve runs once more. Once only: a rule that keys the property on
+`:focus-visible` itself would flip it back, and is left as the second pass
+computes it (Chrome 159 leaves such a div unringed and `read-only` too),
+and with such a rule each later resolve pays the second pass again. Cost
+otherwise: nothing in the perf baselines moves (none focuses editable
+content), and a `contenteditable` write now re-cascades the subtree, as any
+inherited property's change does.
+Chrome's `el.matches(':focus-visible')` moves at once on a class change;
+its rendered style lags one style update behind (an outline of `0px` after
+adding `read-write`, `5px` after removing it). rinch renders the `matches()`
+answer. A focus change costs nothing new: the `FOCUS` bit moves on the same
+node in the same snapshot. Measured in Chrome 159 with trusted clicks and,
+for elements a click does not focus, a script `focus()` after a click on a
+button: every text and date/time type, a missing or unknown type, `readonly`
+fields, `<textarea>`, `<select>` (`multiple` too), a `contenteditable` root
+(`""`, `true`, `TRUE`, `plaintext-only`) and a `tabindex` span, `<img>`,
+`<label>`, `<progress>` or link inside one match; `range`, `checkbox`,
+`radio`, `button`, `submit`, `reset`, `image`, `color`, `file`, a button or
+a checkbox or `<fieldset>` or `<output>` inside a `contenteditable`, a
+`contenteditable="false"` island and an element whose only `contenteditable`
+is invalid do not. For `-webkit-user-modify`, measured the same way: a
+`tabindex` div styled `read-write`, `READ-WRITE` or
+`read-write-plaintext-only` matches, and a span inside one; `write-only` does
+not parse; a `contenteditable` styled `read-only` (inline or by an author
+`[contenteditable]` rule) and a `read-only` span inside one do not match; a
+`contenteditable="false"` styled `read-write` does. The text-entry
+components keep drawing no outline (their field's `:focus { outline: none }`
+outranks the theme's ring); `wants_keyboard()` reads the same predicate, so a
+clicked closed `<select>` and a clicked focusable element of editable content
+(both `FocusTarget::Node`) answer `true`. The
+rich-text editor's container takes no `:focus` (#1126) and so no ring, as on
+the web, where Chrome's focus is on the hidden capture `<textarea>`. Pinned by
+`rinch-dom/tests/it/style_and_selectors/focus_visible_text_fields_3758_tests.rs`
+and `rinch/src/app/tests/focus_visible_text_fields_3758_tests.rs`;
+`-webkit-user-modify` by `focus_visible_user_modify_3768_tests.rs` beside the
+first.
+
+**`focus_with(FocusOptions)`: HTML's `focusVisible` option** (#3767).
+`NodeHandle::focus_with` / `DomFocus::focus_element_with` take a
+`FocusOptions` (`rinch-core/src/dom/traits/types.rs`, `#[non_exhaustive]`,
+built by `FocusOptions::new().focus_visible(b)`). On desktop the request is
+`FocusRequest::NodeWith` (`request_focus_with`; default options post a plain
+`Node`), applied like a `Node` request, then `apply_focus_options`
+(`app/focus_modality.rs`) forces the answer on the newly focused node with
+`RinchDocument::force_focus_visible` (`Interaction::focus_visible_forced`, which
+`matches_focus_visible` reads before anything else). Chrome's rules, measured
+in Chrome 159 with trusted input: the forced answer holds through a key
+press, a click on the element and a `type` change, ends when the element
+loses the focus (`update_focus` clears it), and does not touch the modality,
+so the next plain focus of any element follows the usual rules; a focus of
+the element that already has it changes nothing (`before == Some(node)`);
+`{}` or an unset option is a plain focus. `wants_keyboard()` does not follow
+the forced answer: it reads `rings_unforced`, the predicate without it, since
+the option is about the indicator and a `<select>` focused with
+`focusVisible: false` still takes its arrows. On `rinch-web` the options go to
+`HTMLElement.focus({focusVisible})` (`web_document/focus.rs`), set only when
+the caller set them. Pinned by `rinch/tests/it/focus_visible_option_3767.rs`
+and `rinch-web/tests/it/focus/focus_options_3767.rs`.
+
 ## Keyboard scrolling (#2977)
 
 `app/keyboard_scroll.rs`. `handle_unclaimed_key_fallback` asks
@@ -1451,29 +1984,3 @@ every key), and the editor's own Page Up / Page Down (#2020), which still
 jumps (its caret placement reads the scrolled offset at once). Pins:
 `rinch/tests/it/keyboard_scroll_2977.rs`.
 
-## Ending an editor's composition
-
-`EditorHandle::finish_composition` (`rinch-editor-view/src/handle/ime.rs`) commits the
-preedit into the document the editor holds. On the web (a `blur_handler` is registered) it
-blurs and refocuses the capture textarea, and the browser's `compositionend` does the work.
-On desktop it inserts the text and notes `(doc_key, text)` in the registry
-(`take_ended_composition`), as does `load_doc_inner` when it drops one.
-
-Callers in the desktop loop: `RinchApp::finish_composition_before`, ahead of a `MouseDown`,
-`WindowFocus(false)`, `CloseRequested` and `Ime(Disabled)`; and `fire_focus_work`, for focus leaving the
-editor any other way (deferred, because `on_change` is user code). A press inside the
-composing text is laid out first and dispatched as far from the pointer as the character
-pressed has moved (`composing_press`, `moved_since`), with no drag-select armed if it
-moved; any other press is hit-tested on the page as it was pressed, because an app may
-hide the very thing pressed when `on_change` runs. Before this the preedit
-was cleared, and an input method that committed late wrote into whatever the editor held.
-
-The input method is not told by any of that. `take_ime_restart` makes `sync_ime` ask winit
-for `Disable` then `Enable`, which resets the composition on every platform;
-`RinchContext::take_ime_change` answers them on two calls. Some input methods commit what
-they were composing as they are switched off, so `is_ime_echo` ignores **one** commit of
-exactly that text within five seconds, unless a key or a new preedit came first. A late commit
-of a *different* text (a converted candidate) is not recognised and is inserted.
-
-`rinch::exit()` and closing a window from code ask nobody: an app that saves there calls
-`finish_composition` itself. Tests: `app/editor_composition_end_tests.rs`.

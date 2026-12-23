@@ -1,6 +1,6 @@
-# Dependencies: Taffy, Parley, skrifa, Stylo (pins and their traps)
+# Dependencies: Taffy, Parley, skrifa, Stylo, webrtc-rs, yrs, AccessKit (pins and their traps)
 
-Read this page when your task touches: a Taffy, Parley, skrifa, Stylo, wgpu or Vello bump, text shaping/line breaking, white space, tabs, NBSP, justify.
+Read this page when your task touches: a Taffy, Parley, skrifa, Stylo, wgpu, Vello, yrs or AccessKit bump, text shaping/line breaking, white space, tabs, NBSP, justify.
 
 Moved verbatim from `CLAUDE.md` on 2026-10-22 (the index there points here). New mechanism notes for this area go on this page, not in `CLAUDE.md`. A code comment that cites a `CLAUDE.md` section by name means a section now on one of these pages: `grep -rn '<name>' docs/internals/`.
 
@@ -9,7 +9,7 @@ Moved verbatim from `CLAUDE.md` on 2026-10-22 (the index there points here). New
 Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, Taffy, Parley, and dual rendering backends (Vello for GPU, tiny-skia for software). The goal is to provide a reactive GUI framework using HTML/CSS for layout.
 
 **Key dependencies:**
-- **rinch-dom** - HTML/CSS DOM implementation (Taffy for layout, Parley for text, Painter trait for rendering). Taffy is pinned at **0.14** in one place, `crates/rinch-dom/Cargo.toml`, and comes from rinch's fork (see **Taffy Fork** below) (its `[dependencies]` and `[dev-dependencies]` lines must agree, **features included**: rinch builds Taffy without the four default features it never reads — `content_size`, `calc`, `flexbox_balance`, `detailed_layout_info`; `float_layout` was the fifth until floats came in — which cost about 4% of a structural edit's instructions whether read or not (#1260), and a dev-dependency left on the defaults would unify them back into every test build; the vendored `crates/stylo-taffy` that used to pin it too was unused and was deleted with the 0.14 bump, #1236). 0.9 could not resolve a percentage `min-height`/`max-height` against a block containing block (its block algorithm hard-coded that basis as indefinite), so `min-height: 100%` silently collapsed to the content height. 0.12 numbered grid lines as `i16` and **panicked** on a grid past 32,767 lines (40,000 auto-placed rows, stacked `span`s, #1210) and on `repeat(auto-fill, 0px)` or `minmax(0px, 1fr)` at any width (#1231); 0.14 clamps each grid axis at **10,000 tracks** instead (css-grid-1 §7.2.4), which is not Chrome's geometry: every item past the 10,000th track lands in the last one and they overlap, so a grid of 10,001–32,767 lines that 0.12 laid out correctly now overlaps too (`crates/rinch-dom/tests/it/grid_line_overflow_tests.rs`). Both measure closures (`layout_engine.rs`, `ifc.rs`) return a `LayoutOutput` through `taffy::compute_leaf_layout` with the same `0.0` calc resolver 0.12 used, and set its first baseline (`ifc::with_first_baseline`, #1013): an IFC root's or text leaf's first Parley line's baseline plus the box's top padding and border, since Taffy measures from the border-box top. `ifc_measure_cache` keeps the baseline beside each size (`IfcMeasure`), and Taffy's block algorithm hands a block item its first in-flow child's, so flex/grid `align-items: baseline` lines items up by their first lines (`tests/it/block_flex_and_grid/flex_baseline_tests.rs`). It used to synthesize every item's from its bottom border edge. A **form control** still reports none and is aligned by its bottom edge (an `<input>` beside a 32px line sits 6px higher than Chrome's, #1273), and so is an image, which is right. An item whose first line holds an atomic inline (an `inline-block`, a `Button`) is aligned by that box's baseline since parley 0.12 (#663): beside a 32px line Chrome 156 puts the `A` at 0 and the item at 1, as rinch does (it put the `A` at 18 before, 9 before #1013), pinned by `an_items_first_line_holding_an_inline_block_is_aligned_by_its_baseline_issue_663`. `min_size`/`max_size` are `LengthPercentageAuto` in 0.14 (`DimensionValue::to_taffy_lpa`), and `size`/`flex_basis` carry the intrinsic keywords, which rinch hands over since #691 (see **Common Issues**). The bump itself moved layout in a few shapes, every one to Chrome 153's answer (`crates/rinch-dom/tests/it/block_flex_and_grid/taffy_014_layout_changes_tests.rs`): flex auto margins absorb free space **before** `justify-content` (0.12 justified first and pushed an auto-margin item off the end), a `min-height` parent keeps its last child's bottom margin inside it, and an empty scroll container's margins collapse through it — so a horizontal `Tabs` nested in a vertical `Tabs` now gets an inner panel 44px wide where 0.12 gave 85 (Chrome: 42.9). An editor table of more than 10,000 rows (which #1209 places by auto-placement past 9,999 tracks) now overlaps its rows from the 10,000th on, on desktop.
+- **rinch-dom** - HTML/CSS DOM implementation (Taffy for layout, Parley for text, Painter trait for rendering). Taffy is pinned at **0.14** in one place, `crates/rinch-dom/Cargo.toml`, and comes from rinch's fork (see **Taffy Fork** below) (its `[dependencies]` and `[dev-dependencies]` lines must agree, **features included**, except that the dev-dependency adds `taffy_tree`, which gates only the `TaffyTree` type the layout tree's test oracle lays trees out with since stage 4 of `docs/design/taffy-own-storage.md` removed it from rinch-dom: rinch builds Taffy without the four default features it never reads — `content_size`, `calc`, `flexbox_balance`, `detailed_layout_info`; `float_layout` was the fifth until floats came in — which cost about 4% of a structural edit's instructions whether read or not (#1260), and a dev-dependency left on the defaults would unify them back into every test build; the vendored `crates/stylo-taffy` that used to pin it too was unused and was deleted with the 0.14 bump, #1236). 0.9 could not resolve a percentage `min-height`/`max-height` against a block containing block (its block algorithm hard-coded that basis as indefinite), so `min-height: 100%` silently collapsed to the content height. 0.12 numbered grid lines as `i16` and **panicked** on a grid past 32,767 lines (40,000 auto-placed rows, stacked `span`s, #1210) and on `repeat(auto-fill, 0px)` or `minmax(0px, 1fr)` at any width (#1231); 0.14 clamps each grid axis at **10,000 tracks** instead (css-grid-1 §7.2.4), which is not Chrome's geometry: every item past the 10,000th track lands in the last one and they overlap, so a grid of 10,001–32,767 lines that 0.12 laid out correctly now overlaps too (`crates/rinch-dom/tests/it/grid_line_overflow_tests.rs`). Both measure closures (`layout_engine/taffy_compute.rs`, `ifc/atomic_root.rs`) return a `LayoutOutput` through `taffy::compute_leaf_layout` with the same `0.0` calc resolver 0.12 used, and set its first baseline (`ifc::with_first_baseline`, #1013): an IFC root's or text leaf's first Parley line's baseline plus the box's top padding and border, since Taffy measures from the border-box top. `ifc_measure_cache` keeps the baseline beside each size (`IfcMeasure`), and Taffy's block algorithm hands a block item its first in-flow child's, so flex/grid `align-items: baseline` lines items up by their first lines (`tests/it/block_flex_and_grid/flex_baseline_tests.rs`). It used to synthesize every item's from its bottom border edge. A **form control** still reports none and is aligned by its bottom edge (an `<input>` beside a 32px line sits 6px higher than Chrome's, #1273), and so is an image, which is right. An item whose first line holds an atomic inline (an `inline-block`, a `Button`) is aligned by that box's baseline since parley 0.12 (#663): beside a 32px line Chrome 156 puts the `A` at 0 and the item at 1, as rinch does (it put the `A` at 18 before, 9 before #1013), pinned by `an_items_first_line_holding_an_inline_block_is_aligned_by_its_baseline_issue_663`. `size`/`flex_basis` carry the intrinsic keywords, which rinch hands over since #691, and `min_size`/`max_size` (`LengthPercentageAuto` in 0.14) are `Dimension`s in the fork and carry them since #1275 (item 43 below; see **Common Issues**). The bump itself moved layout in a few shapes, every one to Chrome 153's answer (`crates/rinch-dom/tests/it/block_flex_and_grid/taffy_014_layout_changes_tests.rs`): flex auto margins absorb free space **before** `justify-content` (0.12 justified first and pushed an auto-margin item off the end), a `min-height` parent keeps its last child's bottom margin inside it, and an empty scroll container's margins collapse through it — so a horizontal `Tabs` nested in a vertical `Tabs` now gets an inner panel 44px wide where 0.12 gave 85 (Chrome: 42.9). An editor table of more than 10,000 rows (which #1209 places by auto-placement past 9,999 tracks) now overlaps its rows from the 10,000th on, on desktop.
 - **parley** - Text shaping and line breaking, at **`0.12.0` from rinch's fork** (see **Parley Fork** below; from 0.11.1 by
   the parley 0.12 upgrade, Refs #624; Joe's decision of 2026-10-29). It was a git `rev` on an
   unmerged 22-commit "Floats WIP" branch off `v0.7.0` until #659; upstream landed that work in
@@ -33,7 +33,7 @@ Rinch is a lightweight cross-platform GUI library for Rust, built on rinch-dom, 
   - **`parley::Glyph::y` is Y-down** since parley #528 (0.8.0). The struct did not change, only the
     sign of what parley puts in it, so a consumer that subtracts it still compiles and still looks
     right in English: `y` is 0 for ordinary Latin shaping and non-zero only for mark positioning.
-    `crates/rinch-dom/src/paint/text/draw.rs` (the main pass) and `paint/text_shadow.rs` (the shadow pass) **add** it alike;
+    `crates/rinch-dom/src/paint/text/draw.rs` (the main pass) and `paint/text_shadow/mod.rs` (the shadow pass) **add** it alike;
     `crates/rinch-dom/tests/it/text_and_fonts/glyph_y_ydown_tests.rs` is the pin, one fixture per site.
   - **Break opportunities between printable ASCII characters are Chrome's, not UAX #14's**
     (#2369, #1910). parley's segmenter (ICU4X) follows UAX #14, which breaks after `/` (SY),
@@ -364,7 +364,9 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
     off their stops, 3.8–5px from Chrome's, from about its fifth line on (Refs
     #1593; `review_1587_tests.rs` pins a paragraph that needs all four). The rule is Chrome 155's: stops every `tab-size`
     — a number of spaces of the **block's** font, its letter- and word-spacing
-    included, or a length as it is — taking the `tab-size` of the element the
+    and its OpenType features and variation axes included (a
+    `font-variation-settings` that widens the space moves the stops, #3381:
+    `tab_stop_font_settings_3381_tests.rs`), or a length as it is — taking the `tab-size` of the element the
     tab's text is in (#1584: `IfcText::set_tab_size` records it per tab, and
     `TabStops::width_at` takes it), from the line's start edge in logical
     order before `text-align`; the first stop strictly past the tab's start,
@@ -409,10 +411,10 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
     line non-empty. A split inline (#513) gets no edge boxes.
     `tests/it/inline_edge_room_1426_tests.rs` is the pin.
 - **skrifa** - read directly by rinch-dom only to size a text control from its font's OS/2 and `head` tables (#1177). Pinned at **0.44**, the version parley 0.12.0 (and 0.11.1 before it) depends on — and Vello 0.11 too (`vello`/`vello_encoding` ^0.44; the Vello 0.7 rinch had before #1955 built a second skrifa, 0.40). parley does not re-export it, so a parley (or Vello) bump that moves skrifa silently builds a second copy unless this pin moves with it. (swash 0.2, the software painter's glyph rasteriser, still brings its own skrifa 0.37.)
-- **stylo** - the CSS engine, at **0.22** (crates.io `stylo`, servo feature), with the family at the
-  versions it builds with: `stylo_traits`, `stylo_dom`, `stylo_atoms`, `stylo_static_prefs` 0.22,
-  `servo_arc` 0.5, and in `crates/rinch-dom/Cargo.toml` `cssparser` 0.38, `selectors` 0.41,
-  `web_atoms` 0.3. Move them together: a second `cssparser` or `selectors` is a second copy of every
+- **stylo** - the CSS engine, at **0.22.0 from rinch's fork** (see **Stylo Fork** below; servo
+  feature), with the family from the same checkout: `stylo_traits`, `stylo_dom`, `stylo_atoms`,
+  `stylo_static_prefs` 0.22.0, `servo_arc` 0.5.0 and `selectors` 0.41.0, and from crates.io, in
+  `crates/rinch-dom/Cargo.toml`, `cssparser` 0.38 and `web_atoms` 0.3. Move them together: a second `cssparser` or `selectors` is a second copy of every
   type that crosses the boundary. Upgraded from 0.11 (with selectors 0.35, cssparser 0.36) for
   `:has()` (#680), as a dependency-only change. What a bump has to know:
   - **Preferences are process-global atomics** (`stylo_static_prefs::set_pref!`, defaults in that
@@ -422,8 +424,12 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
     0.11's answers: `layout.threads` 0 (0.22 defaults to −1, a style thread pool of up to six), and
     off `@property` (`properties-and-values`, off in 0.11) and five gates of syntax 0.11 did not
     parse that upstream turns on (`alpha()`, typed `calc()` arithmetic, multi-colour `color-mix()`,
-    `revert-rule`, `@supports at-rule()`). Turning any on is its own change. **`:has()` is
-    `layout.css.has-selector.enabled`**, off; the follow-up to #680 sets it there.
+    `revert-rule`, `@supports at-rule()`). Turning any on is its own change. **`:has()`,
+    `:nth-child(… of S)` and `@scope`** are on since #3551 (`layout.css.has-selector.enabled`,
+    `layout.css.nth-child-of.enabled`, `layout.css.at-scope.enabled`, all off by default): 0.22
+    parses and matches them (the fork's one change, #3604, is to the `:has()` invalidation
+    dependencies, **Stylo Fork** below); the restyles need the host's half of Gecko's
+    invalidation (`docs/internals/layout-and-style-invalidation.md`, "Style invalidation").
   - **Every computed `font-size` is rounded to 11 significant bits**
     (`specified::FontSize::quantize_font_size`, Gecko's rule, no pref): the form controls' and
     `smaller`'s 13.3333px is 13.328125, 16.6667 is 16.65625, 19.2 is 19.1875 (at most 2⁻¹¹ of the
@@ -443,8 +449,9 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
     `ElementDataWrapper` hands out, so `Node::stylo_element_data` is a `node::StyloData` (the
     wrapper plus a present flag) where it was `AtomicRefCell<Option<ElementData>>`. The wrapper's
     borrow checks run in debug builds only.
-  - Newly parsed, and laid out by nothing in rinch: `text-underline-offset` and `scrollbar-color`
-    (servo-enabled behind `layout.unimplemented`; rinch does not read either, #580). Newly
+  - Newly parsed: `text-underline-offset` and `scrollbar-color` (servo-enabled behind
+    `layout.unimplemented`). Rinch does not read `text-underline-offset` (#580); it reads
+    `scrollbar-color` and `scrollbar-width` since #3512. Newly
     evaluated media features: `height`, `aspect-ratio`, `orientation`, `device-width`/`-height`
     (the window's size, `build_device`), `hover`/`any-hover`, `pointer`/`any-pointer` (stylo's
     default: fine with hover on desktop, coarse on Android); with 0.11 a query on any of them never
@@ -456,7 +463,7 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
 - **resvg / usvg 0.49** - SVG files as images (#2111, `svg_image.rs`), a plain dependency of rinch-dom (no feature gate: the cost below is small, and a build without it would quietly draw nothing for an `.svg`). **Default features off**: no `text` (fontdb + harfrust + skrifa shaping; SVG `<text>` is not drawn — usvg can take a `fontdb::Database`, not rinch's fontique collection, so supporting text means a second font database), no `system-fonts`/`memmap-fonts` (a fontconfig scan at startup), no `raster-images` (an `<image>` inside a file is refused anyway), no `svgz`. 0.49 is the version whose graph lines up: tiny-skia 0.12, kurbo 0.13 (peniko's), roxmltree 0.21 (already built), base64 0.23 only behind `writer`, which is off. **New crates**: resvg, usvg, svgtypes, simplecss, data-url, imagesize, pico-args, float-cmp (eight), no second copy of anything: `cargo tree -d -e normal --target all` lists the same set as main minus tiny-skia/tiny-skia-path. 0.45 (tiny-skia 0.11) would have added kurbo 0.11, roxmltree 0.20 and svgtypes 0.15 as second copies. `roxmltree` is locked at **0.21.2**: 0.21.1 recursed once per nesting level and a 28 KB SVG overflowed a load thread's stack in release (review of #2125; rinch's own `svg_image::prescan` also caps nesting before it parses). rinch-dom also names `svgtypes = "0.16"` (usvg's own) for the root's `viewBox`/`preserveAspectRatio`. An `embed` build (no software painter) gets tiny-skia through resvg; that is its rasteriser for SVG files. Measured on #2111 (release `hello-rinch-dom`, desktop features, against the same main): the binary grows 37,006,952 → 37,630,680 bytes (+624 KB, +1.7%), stripped 26,218,680 → 26,707,112 (+488 KB, +1.9%). Build: the eight new crates take 20 s of compile time between them (usvg 10.6 s, the rest under 2.5 s each; `--timings`, `-j 4`, a loaded host), and dropping tiny-skia 0.11 saves 16 s, so a clean build is about even (wall clock 408 s on the branch, 466 s on main, inside the noise).
 - **softbuffer** - Software window presentation (default mode)
 - **winit** - Cross-platform windowing and input. **0.31.0-beta.4 from `joeleaver/winit-fork` (branch `rinch-patch-beta4`) at a pinned rev**, a workspace dependency, not a `[patch]` (#1962): upstream's tag plus the `wlr-layer-shell` window role. Apps copy no patch lines. Wayland drag and drop is upstream's data transfer API (`shell::os_file_drag`). The fork takes crates.io `dpi`, so there is one `dpi` in the graph (muda's too). Detail: `app-and-windows.md` "winit Fork".
-- **muda** - Native menus: the window menu bar on Windows and macOS and the menus a tray shows. `muda = "0.15"` with its default features, behind rinch's `native-menus` feature, which `desktop` (and `system-tray`) turn on. **On Linux muda always links GTK 3** (`gtk 0.18`, not optional in its manifest) **and libxdo** (its default `libxdo` feature), though a Linux window never shows a native menu: that is where every desktop build's `libgtk-3-dev`/`libxdo-dev` need and its ten GTK-stack `NEEDED` entries come from. Nothing else under `desktop` brings them (`gtk` and `tray-icon` are `system-tray`'s, `rfd` is `file-dialogs`'). With GTK come the rest of the gtk-rs stack and the C libraries under it: `glib`, `gio`, `gobject-sys`, `atk`, `cairo-rs`, `pango`, `gdk`, `gdk-pixbuf` and their `-sys` crates (GLib, GIO, GObject, ATK, Cairo, Pango, gdk-pixbuf). `windowing` is `desktop` without `native-menus` (#2435), and `a11y`, `collaboration` and `global-hotkeys` imply `windowing`, not `desktop`: none of their trees has muda or any crate of that stack. CI's clippy job fails if `cargo tree -e normal` for `windowing`, `windowing,gpu-renderer` or any of the three lists one of the 22 crates its step names, and also fails unless the `desktop` tree lists every one of them, so the check cannot pass on an empty tree or a stale name.
+- **muda** - Native menus: the window menu bar on Windows and macOS and the menus a tray shows. `muda = "0.22"` with its default features, behind rinch's `native-menus` feature, which `desktop` (and `system-tray`) turn on. **On Linux and the BSDs muda links GTK 3** (`gtk 0.19`, its default `gtk3` feature; `gtk4` is the other choice), though a window there never shows a native menu: that is where every desktop build's `libgtk-3-dev` need and its GTK-stack `NEEDED` entries come from. Nothing else under `desktop` brings them (`rfd` is `file-dialogs`'). muda had no BSD backend before 0.17.2, so until #3716 (0.15 → 0.22) the default features did not build on the BSDs; it linked libxdo until 0.21. **tray-icon** (`0.28`, `default-features = false`) moves with muda, since its menus are muda's types. It is built everywhere but Linux and the BSDs (a target table; of those, rinch's tray code runs on Windows and macOS) in `crates/rinch/Cargo.toml`): Linux and the BSDs show the tray through ksni, so its one default feature, the `libappindicator` backend for those systems, is off and in no build. With GTK come the rest of the gtk-rs stack and the C libraries under it: `glib`, `gio`, `gobject-sys`, `atk`, `cairo-rs`, `pango`, `gdk`, `gdk-pixbuf` and their `-sys` crates (GLib, GIO, GObject, ATK, Cairo, Pango, gdk-pixbuf). `windowing` is `desktop` without `native-menus` (#2435), and `a11y`, `collaboration` and `global-hotkeys` imply `windowing`, not `desktop`: none of their trees has muda or any crate of that stack. CI's clippy job fails if `cargo tree -e normal` for `windowing`, `windowing,gpu-renderer` or any of the three lists one of the 20 crates its step names, and also fails unless the `desktop` tree lists every one of them, so the check cannot pass on an empty tree or a stale name.
 
 **Design philosophy:** Declarative UI with fine-grained reactive programming. The `rsx!` macro generates DOM construction code with Effects for reactive updates. Only changed DOM nodes are updated - no full re-renders.
 
@@ -464,13 +471,26 @@ Likewise an IFC's measure is `InlineLayout::measured_width`, not
 
 **Carried since #2080** (floats). rinch-dom depends on `taffy` from
 https://github.com/joeleaver/taffy-fork, pinned by rev
-(`02d4ac22d65e7d3cdb8a92781b5050fa6ed18fb1`, the head of fork PR joeleaver/taffy-fork#30 (item 36) on branch `rinch-patch`, with fork PRs #29 (item 35), #27 (item 34), joeleaver/taffy-fork#14 (#2541's two, `a319a29e` and `37899060`), #15 (`99d66827`, #2403 #2395 #2328), #16 (`f85df4be`, #2333), #17 (`4a6a6e73` and `20e46064`, #2392, item 29) and #18 (`1a9fe737`, `f1a3c1a1`, `31be5276`, `b76ecd84` and `4fe4d315`, #2596 #2598, item 30), #19 (`d93e6685`, #2377, item 31), #21 (`bab141f8`, `1553ab1c` and `6e4523b9`, #2700 #1280, item 32) and #22 (`6b6efe5d` and `c1b43f9a`, #2717, item 33) merged): fifty-nine commits on the taffy `v0.14.0` tag (two of them aspect-ratio's, `77ed3108` and `85244a41`, #1561 #1562 #1570 #1571 #2536)
+(`d5f98cf554d851a23e60514f453d17506c901e5f`, the head of fork PR joeleaver/taffy-fork#41 (item 44) on branch `rinch-patch`, with fork PRs #40 (item 43), #39 (items 41 and 42), #38 (item 41), #37 (item 40), #36 (item 40's gentest fix), #35 (item 39), #33 (item 38), #31 (item 37), #30 (item 36), #29 (item 35), #27 (item 34), joeleaver/taffy-fork#14 (#2541's two, `a319a29e` and `37899060`), #15 (`99d66827`, #2403 #2395 #2328), #16 (`f85df4be`, #2333), #17 (`4a6a6e73` and `20e46064`, #2392, item 29) and #18 (`1a9fe737`, `f1a3c1a1`, `31be5276`, `b76ecd84` and `4fe4d315`, #2596 #2598, item 30), #19 (`d93e6685`, #2377, item 31), #21 (`bab141f8`, `1553ab1c` and `6e4523b9`, #2700 #1280, item 32) and #22 (`6b6efe5d` and `c1b43f9a`, #2717, item 33) merged): eighty-five commits on the taffy `v0.14.0` tag (two of them aspect-ratio's, `77ed3108` and `85244a41`, #1561 #1562 #1570 #1571 #2536)
 (item 10 is two of them, item 15 three, item 18 four, item 19 three: two and a comment, `5fd0f954`, #2403). It is a dependency, not a
 `[patch.crates-io]` entry, so an app on rinch gets it with nothing to copy, and
 Taffy's types never reach an app (nothing re-exports them). The rev is pinned
 so a push to the fork's branch never changes rinch; moving it is a commit here,
-and a Taffy bump rebases the fifty-nine commits onto the new tag. All are upstream
+and a Taffy bump rebases the eighty-five commits onto the new tag. All are upstream
 candidates.
+
+Since stage 4 of `docs/design/taffy-own-storage.md`, rinch-dom builds Taffy
+without `taffy_tree` and keeps no `TaffyTree`: its own layout tree
+(`crates/rinch-dom/src/node/layout_tree/`) implements the fork's layout traits
+and holds the styles, the shape and the layout state. The items below that
+change `src/tree/taffy_tree.rs` (1, 8 and the glue they add) reach rinch only
+through the test oracle (`layout_tree/oracle.rs`), which lays the same trees out
+with `TaffyTree` in tests; rinch's `LayoutTree::compute_layout_with_block_measure`
+re-creates item 1 over its own view. The port is complete: rinch keeps no Taffy
+id beside its tree either (a box is named by its DOM node's id, a measure leaf
+by its IFC root's), so what rinch takes from the fork is the layout algorithms,
+the style types and the `Cache`. The per-node storage items below (34, 35, 36)
+describe `TaffyTree`, which only the test oracle builds now.
 
 1. **`TaffyTree::compute_layout_with_block_measure`.** Taffy's block algorithm
    hands each in-flow child in the same block formatting context a
@@ -479,14 +499,15 @@ candidates.
    it, and the trait route around that (`LayoutBlockContainer`) needs
    `TaffyTree` internals that are private. The new method takes a measure
    function with a fifth argument, `Option<&mut BlockContext>`; the two
-   compute sites (`layout_engine.rs`'s root compute, `ifc.rs`'s atomic-inline
+   compute sites (`layout_engine/taffy_compute.rs`'s root compute, `ifc/`'s atomic-inline
    compute) use it so an IFC root wraps its lines around floats
    (`float_wrap.rs`, `common-issues.md` "Floats"). A box laid out while floats
    of its context are active (`has_active_floats(0.0)`) is computed afresh
    rather than answered from Taffy's layout cache, whose key does not hold
    where the floats are: a paragraph would otherwise keep lines broken around a
-   float that has since moved. A document with no floats takes exactly the old
-   path (the perf counter baselines are unchanged).
+   float that has since moved. So is a box whose last layout placed floats in
+   that context (item 37, #3339). A document with no floats takes exactly the
+   old path (the perf counter baselines are unchanged).
 2. **`ContentSlot::height`.** `FloatContext::find_content_slot` always
    reported `f32::INFINITY`, so a caller could not tell where the room beside
    the floats next changes. It is now the distance to the end of the slot's
@@ -736,7 +757,7 @@ candidates.
 19. **A table's captions and imposed heights** (#2350 and #2358, commits `68e87bfc` and
    `4d5e0b8c`). `size_table_rows` empties the gutters on either side of a caption row: a caption
    is outside the table box, with no `border-spacing` between it and the rows or another caption
-   (rinch takes the table's padding out of the caption's margins, `table_layout.rs` *Captions*).
+   (rinch takes the table's padding out of the caption's margins, `table_layout/mod.rs` *Captions*).
    And a sized table grows to its rows when its parent hands it its height as well: the grid grows
    past `known_dimensions.height`, `GridItemStyle` and `FlexboxItemStyle` gain
    `resolves_own_height` (as `BlockItemStyle` has), and grid item placement and the
@@ -1051,11 +1072,13 @@ candidates.
    (slotmaps 6.0, boxed styles 3.0). Left: the two `Layout`s (92 bytes each) in every slot, the
    slotmap's doubling, and the node contexts (`NodeContext` is 144 bytes in Taffy's
    `SparseSecondaryMap`: dhat puts 1.3 MiB on the text page and 2.5 in the editor at its main
-   insertion site, `ifc.rs`'s `setup_inline_formatting_contexts`; a text node's `TextMeasure`
+   insertion site, `ifc/setup.rs`'s `setup_inline_formatting_contexts`; a text node's `TextMeasure`
    (`build_text`) also kept a copy of its text). Since then the context is 16 bytes and names
    its DOM node (`memory.md`, fix table, "Taffy's node contexts").
    Rinch's own way out of most of the rest would be no Taffy node at all for an IFC member,
    which nothing lays out; that has since landed (#3165, `text_leaf.rs`).
+   None of what is left reaches rinch since stage 4 of `docs/design/taffy-own-storage.md`, which
+   holds each box's state in rinch's own layout tree instead of a `TaffyTree`.
 
 35. **Nodes of equal style share one allocation** (fork PR #29, commits `b1cd8c1d`, `8bd376ea` and `5a8b656a`). After item
    34 every element still held its own boxed `Style` (608 bytes with its header), and a list or
@@ -1095,6 +1118,132 @@ candidates.
    the size pin now runs (its old gate, `not(detailed_layout_info)`, was never met in the test
    build, as the test helpers turn the defaults on). Measured in `memory.md`, "The rounded
    layout is computed when read".
+37. **A node that places floats in its block context is laid out afresh there** (fork PR
+   #31, commit `53230e33`, #3339). A block in normal flow holding a float that leaves it was
+   answered from its cache whenever its parent laid out again with the block itself clean (a
+   later text write, a colour restyle): the cache holds its size but not the floats it places
+   in the block formatting context, so the float was left out and the blocks after it were
+   placed as if it were not there. `Cache::places_floats` records whether the node's last
+   compute in a block context placed floats there (`BlockContext::has_placed_floats`, the
+   context's float extent is finite), taken after each uncached compute in one; `Cache::clear`
+   forgets it, as the next compute is uncached and records it again. `TaffyView::compute_child_layout`
+   and rinch's `LayoutView::compute_child` lay such a node out afresh in a block context, as
+   they do one beside floats: the block holding the float and its block ancestors up to the
+   context's root. A box that loses its float is cached again. The flag sits in the cache's
+   padding (`BoxLayoutState` stays 216 bytes). `tests/float_cache.rs` and
+   `cache::tests::clear_forgets_placed_floats` pin it in the fork, and
+   `float_text_write_3339_tests` and the #3313 oracle (whose floats leave their parents again)
+   in rinch.
+
+38. **Each level of a deep tree holds less stack** (fork PR #33, commits `29336d35` to
+   `42b3a0c7`, #3177). Layout recurses once per level of nesting, and Taffy's recursive
+   functions held every local of a level on the stack while the levels below were laid out:
+   in a debug build a nested flex box cost 11.7 KB of Taffy frames (`compute_flexbox_layout`
+   1,632, `compute_preliminary` 4,624, `determine_flex_base_size` 5,424), a block 17.9 KB and
+   a grid 28.3 KB, so 140 nested flex boxes overflowed a 2 MiB thread. Each recursive function
+   is now a spine that keeps only what is live across the call into the level below; the rest
+   of a level's work is in `#[inline(never)]` helpers that return before it (item 39 lets a release
+   build inline the ones that run once per child again). Pure code motion,
+   with the large files split along the way (`flexbox/{absolute,base_size,container,cross_size,main_size}.rs`,
+   `grid/{container,item_alignment,item_layout,passes}.rs`, `grid/track_sizing/*`,
+   `grid/types/grid_item/contributions.rs`, `block/{absolute,container,context,float_items,in_flow,intrinsic}.rs`). rinch's per-level numbers,
+   before and after, are in `paint-and-damage.md` ("Stack depth of layout, paint and hit testing");
+   `tests/deep_nesting_stack.rs` lays out 100 nested containers of each kind on a 1 MiB stack.
+39. **The per-item helpers are inlined again in a release build** (fork PR #35, `89c25372` and `50b2f456`,
+   #3566). Item 38's `#[inline(never)]` helpers made each child of a container a few calls,
+   and rinch's relayout benchmarks ran 3.6–6.4% more instructions. The helpers that run once
+   per child (block's in-flow input, insets, float hand-off and placement; flex's base size,
+   hypothetical cross size, intrinsic contribution and absolute-child helpers) are `#[inline]`:
+   a debug build never inlines, so its frames are unchanged. Block's content-based width and
+   hidden-children pass are `#[inline(never)]`, so that a release build no longer folds them into
+   `compute_inner` (1,088 bytes a level with them, 560 without), which more than pays for the
+   inlining. `Rect::map`, `Rect::zip_size` and the `ResolveOrZero` impls are `#[inline]`, since
+   resolving each item's padding, border, margins and insets had become calls. The rule is in
+   the fork's `compute/mod.rs`; the numbers are in `paint-and-damage.md` ("Stack depth of layout
+   and paint").
+40. **`flexbox.rs` split, and the flex final layout's per-item helpers inlined** (fork PRs #36
+   and #37, rinch #3595). The 2,527-line `flexbox.rs` moves, unchanged, into
+   new modules, `flexbox/{setup,lines,flexible_lengths,alignment,final_layout,balance}.rs`, and the
+   existing `flexbox/cross_size.rs`. The move changed how the crate falls into codegen units, and a release build
+   then inlined block's `perform_final_layout_on_in_flow_children` into `compute_inner` (496 →
+   1,384 bytes), whose frame absolutely positioned and floated children pay too (1,584 → 2,480
+   and 2,320 → 2,527 bytes a level); it is now `#[inline(never)]`. `final_item_layout_input` and
+   `place_flex_item` are `#[inline]`: 0.36–0.43% fewer instructions on the four `list_500`
+   relayout benchmarks, no level's frame larger. Fork PR #36 fixes the fork's "Generated Test
+   Freshness" check, red since item 23: the generator still rounded a location parent-relative,
+   so regenerating wrote item 23's eight hand-updated expectations back.
+41. **Grid's and float layout's long files split, and their per-item helpers measured and kept
+   out of line** (fork PRs #38 and #39, rinch #3595). The code in `grid/placement.rs`,
+   `grid/explicit_grid.rs`, `grid/types/named.rs` and `float.rs` moves unchanged into modules,
+   so every file under `compute/{grid,block}` and `float` is under 700 lines. The unit tests go to
+   their own files, `GridLineNames` goes to `named/line_names.rs`, and the float slots and the
+   floats' intrinsic width go to `float/{slots,intrinsic}.rs`. The split moved no frame by more
+   than a byte and no benchmark by more than 0.01%.
+   #38 also made six grid and float per-item helpers `#[inline]`, and #39 put them back to
+   `#[inline(never)]`, because the instruction gain did not hold. Grid's measuring and lay-out
+   helpers make a release level of nested grids 55 bytes smaller, and the float helpers a level
+   of floats 48 bytes smaller. But the 430-card grid benchmark ran 0.34% fewer instructions on
+   develop `4e0d9d70` and 0.21% more on `d918a90d`, and inlining only the float helpers, which
+   that benchmark never calls, moved it by 0.51%: codegen layout, not work saved. The other
+   per-item helpers grow a level's frame when inlined, and stay out of line too:
+   - `place_grid_item`: grid +6%.
+   - `resolve_grid_item`: grid +13.6%.
+   - `float_avoiding_placement`: block +8%.
+   - The four absolutely positioned helpers: absolutely positioned +5%.
+
+   The fork's `compute/mod.rs` keeps the rule and these numbers. The table is in
+   `paint-and-damage.md` ("Stack depth of layout and paint").
+
+42. **The helpers the flex and block spines call to lay children out kept out of line** (fork PR
+   #39, rinch #3623). Flexbox's `perform_absolute_layout_on_absolute_children` has one caller,
+   the spine `compute_preliminary`, and had no inline attribute. In some rinch builds the
+   optimizer inlined it, and the spine's frame grew from 328 to 1,032 bytes on every flex level,
+   whether or not the level had an absolutely positioned child. A release level of nested flex
+   boxes then took 1,775 to 1,919 bytes instead of 1,087, depending only on unrelated code
+   elsewhere in the binary. It is now `#[inline(never)]`. So is every other helper that a spine
+   calls once and that lays children out: block's `lay_out_absolute_children` and
+   `content_based_outer_width`, and flexbox's `determine_flex_base_size`,
+   `determine_container_main_size`, `determine_hypothetical_cross_size` and
+   `calculate_children_base_lines`. These were out of line in every build measured, and are now
+   kept there by attribute. On develop `d918a90d`:
+   - **Stack:** flex goes from 1,775 to 1,103 bytes per level. Block, floats and absolutely
+     positioned boxes take 16 bytes less (1,920, 2,304 and 1,568), and grid and paint are
+     unchanged.
+   - **Instructions:** the relayout benchmarks run 0.01-0.12% more, the cost of a call per
+     container.
+43. **The sizing keywords on `min-*`/`max-*`** (fork PR #40, rinch #1275 #3820). 0.14's
+   `min_size`/`max_size` are `LengthPercentageAuto`, with no keyword to carry, so rinch laid
+   `min-height: min-content` and the rest out as `auto`. They are `Size<Dimension>` now, and a
+   keyword is resolved where the parent sizes the child, as css-sizing-3 §5 and each layout spec
+   do for `width`/`height` (`compute/common/sizing_keyword.rs`: `resolve_min_max_keyword`,
+   `with_own_stretch`): `min-content`/`max-content` are the child's content size measured under
+   that available space, `fit-content` under the stretch room, `stretch` the room itself; in
+   the block axis a content keyword is the content height at the used width. Block in-flow,
+   float, intrinsic contributions and absolute children (`compute/block/min_max_keywords.rs`),
+   flex base and cross sizes, grid item contributions and alignment
+   (`compute/grid/item_alignment/min_max_keywords.rs`), flex absolute children, and a root
+   block (`compute_root_layout`) resolve them; a node's own `stretch` is resolved from its
+   `parent_size` less its margins, and an absolutely positioned node's insets (block, flex and grid
+   containers and leaves). In an intrinsic contribution (a shrink-to-fit parent measuring a
+   block child) `stretch` is no constraint: it counts as `auto` there, as in Chrome. A grid item's **minimum
+   contribution** takes the `min-width` keyword only: Chrome 159 does not grow flexible rows for a
+   `min-height` keyword (the item overflows its area), though it does for a length. Pinned by
+   `tests/min_max_sizing_keywords.rs` (16 tests, Chrome 159's numbers; each fails without the
+   change it pins) and by rinch's `tests/it/block_flex_and_grid/min_max_sizing_keywords_tests.rs`.
+44. **The edges of item 43** (fork PR #41, rinch #3824), each Chrome 159's answer. A block
+   child's `stretch` height, min or max height keeps a margin that **collapses through its
+   parent** (an edge with no padding or border, the parent not a formatting-context root):
+   `LayoutInput::block_stretch_ignores_margins`, set by the block container and in the cache
+   key, whose flags are now one byte so the key stays 20 bytes. An absolutely positioned child
+   with **both insets `auto`** on an axis stretches over the room its static position leaves:
+   in a block container from the static position to the containing block's far edge, in a flex
+   container from the edge its alignment puts it at, or the widest centred span
+   (`compute/flexbox/static_edge.rs`, which placement shares); `with_own_stretch` leaves such an
+   axis to the parent. (Rinch bakes the same room for a box whose containing block is further
+   up: `out_of_flow/static_anchor.rs`.) A grid item's **definite size is clamped by its min and
+   max sizes** in its minimum contribution, so `height: 100px; max-height: 40px` makes an
+   `auto` row 40. Pinned by `tests/min_max_sizing_keywords_edges.rs` (7 tests, 5 failing
+   without the change) and rinch's `min_max_sizing_keywords_edge_tests.rs`.
 
 The fork's own tests (`tests/block_measure.rs`) cover 1–5; `tree::cache` tests cover 6; rinch's
 fixtures named in 7 and 8 cover those; Taffy's suite (6,021 generated tests) passes unchanged with 7
@@ -1102,21 +1251,25 @@ and 9, (6,286 tests) with 10, (6,021 generated tests, 6,293 in all) with 12, (6,
 with 13 and 14, (6,021 generated, plus `tests/table_rows.rs`) with 15, (6,021 generated, plus
 `tests/fit_content_flex.rs`) with 18, (6,345 in all) with 19, (6,348 in all) with 20, with 21 and with 22, and with 23 (eight generated expectations updated, item 23; 6,349 in all), with 24 (6,021 generated), with 26 (6,021 generated), with 28 (6,021 generated, 6,357 in all), with 29 (6,021 generated, 31 in `tests/fit_content_flex.rs`), with 30 (6,363 in all), with 31 (6,021 generated, 6,369 in all), and with 32 (6,373 in all on `6e4523b9`), and with 33 (6,021 generated, 6,380 in all on `c1b43f9a`), and with 34 (6,021 generated, with rinch's features and with the defaults; `tree::cache` and `tree::stored_style` unit tests pin 34), and with 35 (6,396 in all on
 `5a8b656a`; `tree::stored_style` unit tests and `tests/style_sharing_allocations.rs` pin 35), and with 36 (6,021 generated; `tests/hand_written/rounding_on_read.rs` pins 36 against a
-frozen copy of the old rounding arithmetic).
+frozen copy of the old rounding arithmetic), and with 37 (19,204 tests across the default,
+all-features and `taffy_tree`-only runs; `tests/float_cache.rs` pins 37), and with 38 and 39 (6,408
+passed with the defaults, 6,412 with all features, `tests/deep_nesting_stack.rs` among them), and with 40 (`cargo test --tests`: 6,403 passed with the defaults, 6,407 with all features, the same as on item 39's rev counted this way; regenerating the 6,021 generated tests in Chrome changes none), and with 41 and 42 (6,403 with the defaults, unchanged), and with 43 (`cargo test --tests`: 6,419 with the defaults, 6,423 with all features, 16 of them new), and with 44 (6,426 with the defaults, 7 of them new).
 
 
 ## Parley Fork
 
 **Carried since the parley 0.12 upgrade.** The workspace depends on `parley` from
 https://github.com/joeleaver/parley-fork, pinned by rev
-(`3f0748fb598fc40ed09a7447f960c22f992e41f9`, on `rinch-patch`, whose merge of fork PR
-joeleaver/parley-fork#19, item 23, keeps that commit).
+(`a47151f2987d1fb508f3c8881ddb1ac410520a0d`, on `rinch-patch`, its merge of fork PR
+joeleaver/parley-fork#27, item 31).
 `rinch-patch` has fork PRs joeleaver/parley-fork#6 and #8 (items 7 and 8), #7 (item 9), #9 (item
 10), #10 (items 11 and 12), #12 (`BreakLines::line_indent`, #2628), #13 (items 14 and 15), #14
 (items 16 and 17), #15 (item 18), #16 (items 19 and 20, rinch #2940 and #2950), #17 (item 22,
-rinch #2962) and #18 (item 21, rinch #2944) merged. All of them are commits on parley's
-`v0.12.0` tag. Like the Taffy and Vello forks it is a dependency, not a `[patch]` entry. The git
-dependency brings the fork's whole workspace (`parley_engine`, `parley_data`, `parley_emoji`,
+rinch #2962), #18 (item 21, rinch #2944), #19 (item 23), #20 (item 24, rinch #3249), #21
+(item 25, rinch #3380), #22 (item 26, rinch #3450), #23 (item 27, rinch #3157), #24 (item
+28, rinch #3700), #25 (item 29, rinch #3717), #26 (item 30, rinch #3782 and #3781) and #27 (item 31, rinch #3831) merged. All
+of them are commits on parley's `v0.12.0` tag. Like the Taffy and Vello forks it is a
+dependency, not a `[patch]` entry. The git dependency brings the fork's whole workspace (`parley_engine`, `parley_data`, `parley_emoji`,
 `fontique`, `parlance`), so `rinch`'s own `parlance` line names the same repository and rev:
 crates.io's `parlance` beside it would be a second copy of `GenericFamily`. Moving the rev is a
 commit here; a parley bump rebases these commits onto the new tag. Nothing is filed upstream.
@@ -1622,6 +1775,129 @@ commit here; a parley bump rebases these commits onto the new tag. Nothing is fi
     `style_index` with them, which touches every reader in `atom.rs` and the line breaker: a
     change of its own.
 
+24. **`Layout::break_fit_range`: the widths a line breaking holds at** (`85fdc0d3`, `d75aee4b`,
+    `parley/src/layout/line_break.rs`; fork PR joeleaver/parley-fork#20, rinch #3249). Gives
+    `(lo, hi)`: every line max advance `m` with `lo <= m < hi` makes each decision the last
+    breaking made, so it commits the same lines. The breaker records each comparison it makes
+    against the max advance (an atom or inline box fitting or overflowing, a soft hyphen's and a
+    split ligature's fit, white space hanging, and the conditional hang `commit_line` reads,
+    which pins the range to the max advance) once the opportunity it belongs to commits, and
+    takes back what a line reverted to its last opportunity undoes. `hi` is glyph-granular (the
+    first atom that overflowed): sound, and narrower than it could be. rinch keeps a
+    soft-wrapped paint layout across a width change inside the range (`ifc::WidthKeep`, see
+    `layout-and-style-invalidation.md`). Pinned by the fork's `test_break_fit_range.rs` (ten
+    styles, 60 widths, five widths inside each range commit the same lines; a width below `lo`
+    breaks otherwise) and rinch's `paint_layout_width_keep_3249_tests.rs`.
+25. **`font-optical-sizing`** (`427881e8`, `5136d2a8`; fork PR joeleaver/parley-fork#21, rinch
+    #3380). `StyleProperty::FontOpticalSizing` (`TextStyle::font_optical_sizing`), `Auto` by
+    default as CSS's initial value: a face with an `opsz` axis is shaped, measured and drawn at
+    an optical size equal to the font size in unscaled pixels (`ResolvedStyle::optical_size`,
+    the font size over the layout's scale), clamped to the axis, as Chrome does; `None` leaves
+    the face's default. The size rides on the font's synthesis
+    (`fontique::Synthesis::with_optical_size`, set only where `FontInfo::has_optical_size_axis`;
+    `vars` grew from three slots to four), so the shaper, a run's normalized coordinates, the
+    style metrics and every cache keyed on the synthesis take it, and a face without the axis is
+    untouched. The author's `font-variation-settings` are applied after the synthesis, so an
+    `opsz` there wins. `FontInstanceRef::synthesis` is owned so the selector can hand out the
+    adjusted value. The fork's `parley_tests` snapshots push `None`, which they were drawn with.
+    rinch pushes the computed value with `ComputedStyle::font_settings` (`FontSettings::
+    optical_sizing`). Pinned by the fork's `test_optical_sizing.rs` and rinch's
+    `font_optical_sizing_3380_tests.rs`, on the generated "Rinch Axis Test" face, against
+    Chrome 159. rinch's `font_metrics` reads `ex`/`ch` at the same location since #3449
+    (`platform.md`).
+26. **Shape plans shared across variation locations; run metrics reused at any location**
+    (`1a50d3a7`, merged as `63015037`; fork PR joeleaver/parley-fork#22, rinch #3450). Item 25
+    made every font size of an `opsz` face its own location, and the shaper's plan cache was keyed on the location
+    (the synthesis and the variations): a page with more sizes than its 16 entries built a plan
+    for every run. A harfrust plan depends on the location only through the `GSUB`/`GPOS`
+    feature variation records it selects, so `parley_engine`'s `ShapePlanId` drops the location
+    and each entry keeps up to four plans, the one used being the one
+    `harfrust::ShapePlanKey::matches` (`LruCache::entry_mut`). `resolve_style_metrics` reuses a
+    shaped run's metrics at any location: the run's font (its synthesis, the optical size
+    included) and its item's variations, read from its first character's style, fix its
+    coordinates; it used to require the default location, so every style of an `opsz` face
+    computed `FontMetrics::from_font_instance` again. Measured by rinch-bench's `text_opsz`
+    (48 paragraphs re-shaped at 24 sizes in an `opsz` face): `auto` 41.80M → 38.31M
+    instructions, `none` 35.26M either way. What `auto` still costs over `none` (about 3.0M)
+    is harfrust applying each advance's `HVAR` delta (`populate_advance_widths`), which any
+    shaping at a location other than the default pays; the shaper-instance cache, still keyed
+    on the location, rebuilds an instance per size past 16 sizes, about 0.1M instructions in
+    all in that bench (0.26%), so it was left alone. Pinned by the fork's
+    `a_shared_plan_keeps_each_sizes_feature_variations` (a generated face whose `rvrn` swaps a
+    glyph from opsz 40 up, shaped at six sizes through one layout context).
+27. **`Run::script`: the script a run was shaped with** (`e5128710`, `97f82f8b`, merged as
+    `d7aa78bb`; fork PR
+    joeleaver/parley-fork#23, rinch #3157). `parley_engine`'s `ShapedRun` keeps its segment's
+    script (`ShapedRun::script`), and parley's `Run::script` reports it: the script resolved over
+    the whole text, so a run of characters with no script of their own (Common, Inherited,
+    Unknown) has the script before them, leading ones the first real script, and a text with none
+    is Latin. `rinch_dom::ink`'s second shaping sets it (`ink/drawn.rs`), where it used to let
+    harfrust guess from the run's own characters, which gives no script for a run of digits at
+    their own bidi level after Arabic (`platform.md`). Pinned by the fork's
+    `test_run_script.rs` and rinch's `a_run_is_shaped_again_with_parleys_script`.
+28. **`font-size-adjust`: each font shaped at its own adjusted size** (`1ecdddeb`, `df4a5d98`,
+    `4576b3c2`, `9b8649cb`, merged as `b2a5386f`; fork PR joeleaver/parley-fork#24, rinch #3700).
+    `StyleProperty::FontSizeAdjust(Option<FontSizeAdjust>)` (`TextStyle::font_size_adjust`,
+    `None` by default). `parley_engine::FontSizeAdjust::used_size` is the size a font is used
+    at: `factor * size / aspect`, found in steps (the fixed point until item 30), the aspect (x-height, cap height, or
+    the advance of `0` or `水`, over the size) read at the font's synthesis, the used size's own
+    optical size under `font-optical-sizing: auto` and the variations the caller passes, in
+    whole 1/64 px rounded down (item 30 has Chrome's rounding); a missing OS/2 height is measured from its glyph hinted at the
+    used size, and a missing metric takes Stylo's `from-font` fallbacks. The font selector
+    records each adjusted font's size (`AdjustedFont`, one per font, size, adjustment, optical
+    sizing and variations) and the engine asks it per run (`parley_engine::FontSelector::
+    font_size`, by default the item's size), so text in `A, B` that `A` lacks is drawn in `B`
+    at `B`'s own size, as Chrome 159 draws it. Items split where the adjustment changes. The
+    style metrics read the first available font at its adjusted size, so `line-height: normal`
+    grows with it; a `FontSizeRelative` line height becomes absolute at the style's computed
+    size in `as_layout_style`, so a number stays relative to the computed size whatever size
+    the runs are at. The text's aspect is read at the author's `font-variation-settings`
+    (Chrome's `"opsz" 72` on the axis face: 17.125px at `0.6`, item 30); rinch's `ex`/`ch` units
+    pass none, as Chrome reads those without them (`font_metrics/size_adjust.rs`). Without an
+    adjustment nothing moves but a `None` test per font selection and per run. Pinned by the
+    fork's `test_font_size_adjust.rs` and rinch's `font_size_adjust_text_3700_tests.rs`. The
+    fork's test copy of the Rinch Axis Test face is rinch's current one (#3449's MVAR x-height).
+29. **`font-size-adjust`'s x-height fallbacks are Chrome's** (`66eb8248`, fork PR
+    joeleaver/parley-fork#25, rinch #3717). A face with no `x` glyph and no OS/2 x-height is
+    sized at its ascent as the aspect, and one whose `x` has no ink at `1`, as Chrome 159 sizes
+    them (Skia reads a missing glyph's height as the ascent): at 20px, `0.6` is 15px and 12px on
+    rinch's two ink test faces (no `x`, an empty `x`), where both took Stylo's `0.5` (24px). The
+    cap height already fell back to the ascent, the `0` advance to `0.5` and the ideographic
+    advance to `1`, which Chrome agrees with. Pinned by the fork's
+    `a_missing_metric_takes_chromes_fallback` (the ink faces are copied into its test assets) and
+    rinch's `font_size_adjust_fallbacks_3717_tests.rs`.
+30. **`font-size-adjust`'s used size is Chrome's three steps, kept across layouts** (`095d93d6`, merged as `89b7d177`;
+    fork PR joeleaver/parley-fork#26, rinch #3782 and #3781). Chrome 159 does not settle on the
+    fixed point: it takes three steps of `factor * size / aspect(previous)` from the computed
+    size, each reading the aspect at the optical size of the step before, at Chrome's effective
+    size (the step's size in whole hundredths, `kFontSizePrecisionMultiplier`), an advance
+    (`ch-width`, `ic-width`) read at that size in whole 1/64 px (where `FreeType` sets it) over
+    the effective size; the used size is the third step's, in hundredths, then whole 1/64 px.
+    On the axis face at 20px `ch-width 0.659` steps 27.73, 25.17, 25.94 and is drawn at
+    25.9375px, where the fixed point is 25.78. Measured in Chrome 159 on the axis face over 1,764
+    cases (9 sizes from 10 to 64px, 49 factors from 0.45 to 0.75, `ch-width` and `ex-height`,
+    `auto` and `none`): exact in 421 and 440 of each basis's 441 under `auto` and 262 and 440
+    under `none`, the rest within 1/64 px but two `ch-width` cases under `auto`; eight steps
+    toward the fixed point gave 34 and 194 under `auto`, and missed by up to 99/64 px. The
+    layout context keeps the answers (`parley_engine::UsedSizes`, the 64 most recently used, by
+    font blob, synthesis, variations, size, device scale, optical sizing and adjustment), which
+    its layouts' shaping and line metrics ask, so a page of paragraphs at a few sizes searches
+    once per size; `LayoutContext::take_size_adjust_searches` counts the searches (rinch's
+    `size_adjust_searches`). Pinned by the fork's `the_used_size_is_three_steps_from_the_computed_size`
+    and `layouts_of_one_context_search_once`, and rinch's `an_adjusted_size_is_chromes_three_steps`
+    and `font_size_adjust_searches_3781_tests.rs`.
+31. **A line can be aligned to a width it overflows by drift alone** (`370850c1`, merged as
+    `a47151f2`; fork PR joeleaver/parley-fork#27, rinch #3831).
+    `BreakLines::set_prior_line_fit_width` sets the last committed line's width, as
+    `set_prior_line_width` does, and marks it to be aligned as a line that fits: end and centre
+    alignment apply where its content is wider, and justification shrinks its gaps to the width
+    (`amount_per_opportunity` negative). Every other line keeps `AlignmentOptions`' overflow rule,
+    start-aligned. rinch's textarea paint commits a device line re-broken past the wrap with it
+    (`form_control::break_line_at`): the line fits its 1x column, and Chrome 159 puts each line of
+    a right-, centre- or justify-aligned box at the same CSS px at device scale 1, 1.5 and 2.
+    Pinned by the fork's `tests/test_fit_width.rs` and rinch's
+    `form_control::device_lines::tests::a_line_rebroken_past_the_wrap_keeps_its_alignment`.
+
 **Hebrew and hyphens** (#2622): the UAX #14 data and rules ICU4X carries allow no break after a
 hyphen or a soft hyphen between Hebrew letters (the old LB21a, `HL (HY | BA) ×`); Unicode 15.1 has
 `HL (HY | BA) × [^HL]`, and Chrome 157 breaks `שלום&shy;עולם` and `שלום-עולם` there.
@@ -1666,3 +1942,399 @@ Three more such breaks, all Chrome 156's (`tests/it/line_breaking/nowrap_seam_br
   after content of the run keeps the run on one line, overflowing. Laid out again beside the
   floats it placed (no placer), a line holding its own float after content does not move down
   for it, as in the pass that placed it (#2331).
+
+## Stylo Fork
+
+**Carried since 2026-12-15** (for #3604). rinch depends on Stylo from
+https://github.com/joeleaver/stylo-fork, pinned by rev (`7456f6cbb3141d8c5c0e019a765eb800c1f23a77`,
+the merge of fork PR joeleaver/stylo-fork#12 into `rinch-patch`, after #11's `d30c31a7`) in the root `Cargo.toml`'s
+`[workspace.dependencies]`: `stylo`, `stylo_traits`, `stylo_dom`, `stylo_atoms`,
+`stylo_static_prefs`, `servo_arc` and `selectors` all name the same repository and rev, so every
+Stylo-family crate (with `stylo_derive`, `stylo_malloc_size_of`, `to_shmem` and
+`to_shmem_derive`, which Stylo's own workspace names by path) is built from one checkout, and
+`Cargo.lock` holds one of each. `rinch-dom` and `rinch-html` take `selectors` from the workspace.
+
+**Branch `rinch-patch`** starts at upstream's `v0.22.0` tag, `34d25f741765a0bdb894f8271852e633299352d8`
+("Bump stylo to 0.22.0, and more", servo/stylo#473). That is the commit every crate rinch used
+from crates.io was published from (each crate's `.cargo_vcs_info.json` names it), and the published
+sources of all eleven crates are byte-identical to the tag's directories, apart from the
+workspace `README.md` that `cargo publish` copies into six of them. So pinning the tag itself
+changed nothing: no perf counter baseline moved (#3617). Fork PRs merge into `rinch-patch`; nothing is
+filed or pushed upstream to servo/stylo. A Stylo bump rebases the fork's commits onto the new tag.
+
+**One `[patch.crates-io]` entry, for `selectors`.** `css-inline` (a dependency of `rinch-html`)
+depends on crates.io's `selectors` 0.41. Without the patch the build would compile a second
+`selectors` (and through it a second `servo_arc`) beside the fork's. Nothing would break, since no
+`selectors` type crosses between css-inline and rinch (`rinch-html`'s `user_sheet.rs` has its own
+`selectors` implementation, and `clean.rs` only calls `CSSInliner`), but each copy is compiled
+and linked. The patch names the same repository and rev as the
+workspace line, so cargo resolves both to the one package. No other crate outside the Stylo family
+names a Stylo-family crate (`cargo tree -i servo_arc`, `-i stylo_atoms`, `-i to_shmem`). Move the
+patch's rev with the workspace lines; a mismatch shows as two `selectors` in `Cargo.lock`.
+A `[patch]` applies only to the workspace that declares it, so an app on rinch builds a second
+`selectors` and `servo_arc` (crates.io's, for css-inline) unless it copies the line; no type crosses between the two
+copies, and `docs/src/guide/getting-started.md` gives the line as optional. The rev in that guide
+moves with this one.
+
+The fork's commits on top of the tag:
+
+1. **`:has()` dependencies for every compound** (fork PR #1, `df2c3cda`, rinch #3604): upstream's
+   a971ee945 (Bug 2090823, landed after 0.26), cherry-picked unchanged with `-x`.
+   `RelativeSelectorDependencyCollector::visit_whole_selector` reset the per-compound state but not
+   `compound_state_attributes`, and it visits compounds right to left, so once one compound had
+   filed a dependency every compound to its left skipped `add_non_unique_info`. A compound holding
+   only a type, `*` or `:not()` (the `p` of `div:has(> p + .y)`, `*`, `:not(.y)`) got no
+   `type_to_selector` / `any_to_selector` entry, and a child arriving or leaving before the `.y`
+   never restyled the anchor, in Stylo's mutation invalidator and in rinch's own passes
+   (then `relative_own_dependencies.rs`, gone since #3619) alike. Test: `tests/it/style_and_selectors/has_3604_3611_tests.rs`
+   and the patterns added to `has_child_list_twin_3598_tests.rs`'s random oracle. A bump to a
+   Stylo that has the commit drops it.
+2. **`font-optical-sizing` and `font-variation-settings` are prioritary** (fork PR #2, `ff3af0b0`,
+   rinch #3463; not upstream, whose `main` still cascades them in declaration order).
+   `ex`, `ch`, `cap` and `ic` read the first available font at its optical size and variation
+   axes (`font_metrics.rs`), and a non-prioritary longhand is applied in declaration order, so a
+   `width: 10ex` declared before `font-optical-sizing: none` on the same element was computed
+   with the inherited value. Chrome reads the element's own. Both now depend on `appearance`, as
+   `font-weight` does, and `line-height` depends on both. Test:
+   `tests/it/text_and_fonts/font_metric_units_opsz_3449_tests.rs` (three tests fail without it).
+3. **The scroll-snap properties and `scrollbar-gutter` in the servo build** (fork PR #2,
+   `9db87c32`, rinch #3629; not upstream). `scroll-snap-type/align/stop`, `scroll-padding-*`,
+   `scroll-margin-*` (logical longhands and shorthands included) and `scrollbar-gutter` were
+   `engine = "gecko"` and dropped at parse; they are behind `layout.unimplemented`, which
+   `dom_impl::set_stylo_prefs` turns on. No Rust changed: their value types already built for
+   servo. What rinch does with each: `paint-and-damage.md`, at the viewport propagation of the
+   scroll properties, and "Scroll snapping" there. Tests:
+   `tests/it/style_and_selectors/scroll_snap_properties_tests.rs`,
+   `rinch/src/app/tests/scroll_padding_tests.rs`.
+4. **`:has()` invalidation at the front of a child list and for `of S`** (fork PR #3,
+   `6c0efca8`, rinch #3619; not upstream, whose `main` has both gaps). `can_be_ignored` no longer
+   takes the next sibling as the stand-in for a mutated first child when a `+`/`~` follows the
+   dependency's compound (under `div:has(> .x + .y)`, removing the first of `[.x, .x.y]` was
+   skipped because `.x.y` matches `.x`), and `:nth-child(… of S)` / `:nth-last-child(… of S)` are
+   filed under `TSStateForInvalidation::NTH` (never an edge state), so the position hook
+   (`relative_position.rs`) finds them as it does a plain `:nth-child()`. rinch carried both as
+   workarounds from #3598 to #3619 (`relative_own_dependencies.rs`, `NthOfInHas`); they are gone.
+   Tests: `has_child_list_twin_3598_tests.rs`, `has_3604_3611_tests.rs`,
+   `perf_has_position_scenarios.rs` (seven fail without the commit).
+5. **A registered custom property in `ex`/`ch`/`cap`/`ic` sees the element's own font
+   properties** (fork PR #4, `c4757294`, rinch #3632; not upstream). The `FontUnits` reference
+   ensured only `font-size` (and `font-family`, through `-x-text-scale`), so `--x: 10ex` read the
+   face at the inherited weight, width, style, size adjust, optical size and axes. It now applies
+   every property in `FIRST_AVAILABLE_FONT_PROPERTIES` (`data.py`, with `writing-mode` and
+   `text-orientation`) first (`Cascade::ensure_first_available_font`), except one whose value
+   references a custom property or `attr()` not resolved yet, which is applied after the custom
+   properties and read meanwhile at its inherited value, as Chrome does. Reached only with
+   `@property` on, which rinch holds off; the test turns it on in a program of its own:
+   `crates/rinch-dom/tests/registered_font_units_3632_tests.rs`. Which properties are postponed
+   is item 7.
+6. **Public accessors for `ScrollSnapType` and `ScrollSnapAlign`** (fork PR #5, `ca614381`,
+   rinch #3630; not upstream). Their fields were private to Stylo, so nothing outside it could
+   read a computed snap type or alignment; `axis()`, `strictness()`, `block()` and `inline()`
+   return them. No behaviour changed. Read by `computed_style` for scroll snapping
+   (`paint-and-damage.md`, "Scroll snapping").
+7. **A font property is postponed only on a real cycle** (fork PR #6, `91fb4014`, rinch #3646;
+   not upstream). Item 5 postponed a property on any reference not resolved yet, so the answer
+   depended on the order custom properties are visited in (`--w2: 900; --w: var(--w2);
+   font-weight: var(--w)` was applied or not as `--x` came before or after `--w`). Now:
+   - The `FontUnits` node of `substitute_all`'s traversal has edges to the custom properties and
+     `attr()`s that those properties' declarations reference (`visit_font_property_references`),
+     so they are resolved before the font is applied. A reference that may lead back to the node
+     (`may_reach`, an over-approximation: a missed path would be a real cycle edge and invalidate
+     `font-size`) gets none, and its property is postponed as before; that is Chrome's answer for
+     `--w: calc(var(--x) / 1px * 8); font-weight: var(--w)`.
+   - Only the winning declaration decides (`apply_prioritary_declarations`): an overridden
+     `font-weight: var(--w)` no longer postpones the element's own `font-weight: 900`. Only a
+     fallback that is used counts (`references_resolved`).
+   - Line-height depends on the same properties. The `LhUnits` node gets the same edges and
+     applies the postponed properties it can before line-height; a property still postponed is
+     kept out of line-height's dependencies (`Cascade::postponed_prioritary`) until the final
+     pass, and line-height itself waits when such a property may lead back to the `lh` unit, which
+     then reads the parent's line-height, as Chrome does.
+
+   Tests in `registered_font_units_3632_tests.rs`; each #3646 case fails on `ca614381` or on an
+   earlier commit of the PR. Item 8 narrows where the postponement applies.
+8. **A font property's custom properties read the parent's font** (fork PR #7, `7144da7b`, rinch
+   #3688; not upstream). Chrome applies the font properties together and builds the font after
+   them, so a custom property it resolves for one of them reads the inherited font and
+   line-height in every font-relative unit (`--y: 2lh; --num: calc(var(--y) / 1px * 20);
+   font-weight: var(--num)` gives `--y` twice the parent's line-height, whatever the element's own
+   font-size and line-height), keeps that value wherever it is read, and the weight is applied
+   before a `--x: 10ch` beside it. Item 7 postponed the weight past `--x` whenever its chain held
+   a font-relative unit. `resolve_font_property_chains` now runs first in `substitute_all`:
+   - It resolves the references of font-size's winning declaration, with the `FontUnits` node's
+     edges limited to that declaration's (`Context::font_size_pass`): font-size's references are
+     cycle edges, but only its winner's (`--y: 1ex; font-size: calc(var(--y) * 3)` beside the
+     weight gives `--y` its initial value; an overridden `font-size: var(--y)`, or line-height's
+     `var(--y)`, does not).
+   - Then what the other font properties' winning declarations reach (fallbacks where used), with
+     no edge to `FontUnits` or `LhUnits` (`Context::in_font_property_chain`): nothing of the font
+     is applied yet, so they read the parent's.
+
+   Item 7's postponement is left for a winner decided by a `var()` that substitutes a revert
+   keyword or by cascade flags, and for a chain through `attr()`, whose value keeps its edges.
+   Outside the pass, the nodes' edges are item 9's. Tests in `parent_font_chains_3688_tests.rs`,
+   against Chrome 159; each fails on `91fb4014` or on an earlier commit of the PR.
+9. **`line-height: normal` is the font's, a node's cycle edges are its winner's, and `from-font`
+   reads the font's own aspect** (fork PRs #8, `95a281be`, rinch #3695 and #3698, and #9; not
+   upstream).
+   - Servo's `Device::calc_line_height` answered 0 for `normal`, so `lh` and `rlh` against it
+     were 0. `FontMetricsProvider` has a required `query_normal_line_height`, which rinch answers
+     (`crate::font_metrics`) with the first available font's ascent, descent and line gap at the
+     used size, each rounded to whole pixels, then summed: the height parley's quantized layout
+     gives a line of it, and Chrome 159's (Inter 13px is 16, not 15.73). Asking marks font
+     metrics used. rinch also hands the Device the root's line height
+     (`sync_root_line_height`, beside the `rem` basis), so a descendant's `rlh` reads it; before,
+     it read Stylo's initial 19.2px. A change of it restyles every descendant once some style has
+     read it (`root_line_height_used`, `full_restyle_root_line_height`).
+   - Outside item 8's pass, the `FontUnits`, `LhUnits` and `ColorScheme` nodes had edges to
+     every declaration recorded for them, overridden ones too, and `FontUnits` to line-height's.
+     `cycle_declarations` keeps each node's own property's winning declaration, and the next while
+     one may substitute a revert keyword (a fallback or an `attr()`): an overridden `font-size:
+     var(--y)` or `line-height: var(--y)` puts `--y` in no cycle, nor does `--y: 1em; line-height:
+     var(--y)`, as in Chrome.
+
+   - `font-size-adjust: from-font` (fork PR #9, `ee1c2646`, rinch #3701) is resolved against
+     the font with `font-size-adjust: none` (`Context::query_unadjusted_font_metrics`): while
+     the property is computed the style holds the inherited adjustment, which rinch's provider
+     applies, so under an adjusted ancestor `from-font` read the ancestor's factor.
+
+   Tests in `line_height_units_3695_3698_tests.rs` and `font_width_size_adjust_3687_tests.rs`
+   (`from_font_under_an_adjusted_parent_reads_the_faces_own_aspect`), against Chrome 159; each
+   fails on the pin before its fork PR.
+
+10. **`font-size-adjust` after the element's own font properties** (fork PR #10, `01f42cb3`,
+    rinch #3719). `from-font` queries the element's first available font, but in
+    `PrioritaryPropertyId` order `font-size-adjust` comes before `font-style`,
+    `font-variation-settings`, `font-weight` and `font-width`, so the query saw the parent's
+    values of those (a `font-weight: 900` child of a 400 parent read the 400 face). `data.py`
+    makes every first-available-font property a dependency of `font-size-adjust` (an assert
+    keeps the list in step with `FIRST_AVAILABLE_FONT_PROPERTIES`), and
+    `ensure_first_available_font` applies each property's own font dependencies before it
+    (`ensure_first_available_font_property`, postponing it while one of them waits on an
+    unresolved reference, as before). Tests in `from_font_own_font_3719_tests.rs`, against
+    Chrome 159; they fail on `ee1c2646`.
+
+    The postponed path is pinned too (#3745, `registered_font_units_3632_tests.rs`'
+    `from_font_waits_for_a_postponed_font_property`): a `font-weight` waiting on a registered
+    `--x: 10ex` holds `font-size-adjust: ch-width from-font` back with it, which then reads the
+    face at the final weight, as Chrome 159 does in either declaration order. A `line-height` in
+    `lh` met while `font-size-adjust` waits is applied after the postponed properties (item 7's
+    order), so it reads the element's own adjustment, not the parent's; Chrome agrees
+    (`lh_beside_a_postponed_size_adjust_reads_the_elements_own`).
+
+11. **`-webkit-user-modify` in the servo build** (fork PR #11, `249fb262`, merged as
+    `d30c31a7`, rinch #3768; not upstream). A servo-only inherited longhand in `longhands.toml`
+    (`inherited_ui`, keywords `read-only | read-write | read-write-plaintext-only`, initial
+    `read-only`), the three Chrome 159 parses. rinch reads its computed value to decide whether a
+    focused element is editable for `:focus-visible` (`focus-and-keyboard.md`, #3758's
+    paragraph), and its UA sheet maps `contenteditable` onto it. `data.py` drops a name the
+    engine declares as a longhand from the counted unknown properties: Gecko counts
+    `-webkit-user-modify` there, and the servo build put both lists in one phf map, a duplicate
+    key. Tests in `focus_visible_user_modify_3768_tests.rs`; they fail without the property.
+
+12. **Media queries say when they read the initial font's face; `from-font` with no x-height is
+    `1`** (fork PR #12, rinch #3746 and #3717). `Device::used_media_query_font` is set when a
+    media query resolves a length in `ex`, `ch`, `cap`, `ic`, `lh` or a root form (`em` and `rem`
+    read only the initial size; `NoCalcLength::reference_font_size_and_length`). rinch resolves
+    the initial font's face before evaluating media queries only once one has
+    (`style_resolution/media_font.rs`): before, every document resolved it on each flush and
+    Device install, and a font registration re-evaluated every media query. In the servo build
+    `font-size-adjust: from-font` takes an aspect of `1` for a face with no x-height (rinch's
+    provider answers none only for an `x` glyph with no ink), as Chrome 159 leaves such a face's
+    size alone though its `ex` is half an em; gecko keeps `0.5`. Tests in
+    `style_resolution/media_font_tests.rs` and `font_size_adjust_fallbacks_3717_tests.rs`; they
+    fail on `01f42cb3`.
+
+## tiny-skia Fork
+
+**Carried since #3314 (clip masks the size of their clips).** `rinch-dom`'s software painter
+depends on `tiny-skia` 0.12.0 from https://github.com/joeleaver/tiny-skia-fork, pinned by rev
+(`4b1ab30f301acd62c14b5a68c52ec633ad9c8414`, on `rinch-patch`, its merge of fork PR
+joeleaver/tiny-skia-fork#3, far bounds, for #3757; before it `1891061`, the merge of #2, full
+masks, for #3660, and `7c7cace`, the merge of #1:
+`ec91150`, masks of any size with an origin, and `a65ee0c`, the review's fixes: a faster load of
+a full-size mask, `MaskCtx::load`, and origins far from the surface). The line is in one place, `crates/rinch-dom/Cargo.toml`. Like the Taffy, parley and
+Vello forks it is a dependency, not a `[patch]` entry; nothing is filed upstream.
+
+**What it changes.** A `Mask` may be smaller than the pixmap it is drawn through and sit at an
+origin (`Mask::new_at`, `origin`, `set_origin`): coverage outside its rect reads 0, so a draw
+through it is byte-identical to a draw through the surface-sized mask with the same bytes in that
+rect and zeros elsewhere. `set_pixmap_size(Some(size))` names the pixmap a mask is used with;
+`fill_path` and `intersect_path` accept a mask of another size only when it is set, so the painter
+sets it on every mask it makes (`skia_painter/mask_pool.rs`, `wrap_mask`). A mask with no origin
+and no pixmap size behaves as upstream's.
+
+**Full masks (#3660).** `Mask::new_full_at(x, y, w, h)` is a mask of coverage 255 over its rect
+(0 outside, as for any mask at an origin) that holds no bytes; `is_full()` says so and `data()` is
+empty. `MaskCtx::load` fills 255 for the lanes inside it, so a draw through it is byte-identical
+to one through a mask of 255 bytes. Anything that writes or hands out its bytes (`data_mut`,
+`take`, `fill_path`, `subpixmap`) gives it its 255s first; `intersect_path` takes the path's
+coverage as its bytes; `invert` and `clear` leave zeros. Equality is by coverage. The painter makes
+one for every whole-pixel rect clip (`paint-and-damage.md`, "The software painter's caches"); the
+fork's `tests/integration/mask_full.rs` holds it to a mask of 255s through every draw.
+
+**Far bounds (#3757).** Upstream rounds a path's bounds to `i32` with saturation, so a fill or
+clip with a side past about `±2^31` (yet under the quarter of `f32::MAX` that
+`is_too_big_for_math` refuses whole, such as `Rect::new(-1e30, 3.0, 1e30, 10.0)` pushed through
+`Painter`) drew nothing without anti-aliasing, and with it shifted its saturated first row past its
+last: a debug assertion in `scan/path.rs`'s `walk_edges`, and wrong rows in release. The fork cuts
+the bounds to the clip grown by a pixel (`scan::bounds_near_clip`) before rounding them; nothing
+is drawn outside the clip and roundings at its edge are unchanged, so every fill that worked
+covers the same pixels, and a far one covers what it would with its sides just past the surface.
+A diagonal side is cut by the clipper in `f64`, exact to well under a pixel only while its points
+are within about `1e13`. The fork's `tests/integration/huge_coords.rs` and rinch's
+`skia_painter/huge_clip_3757_tests.rs` hold far sides to near ones.
+
+**Two copies of tiny-skia.** `resvg` (SVG images, `svg_image.rs`) and `sctk-adwaita` (winit's
+Wayland decorations) still depend on crates.io's `tiny-skia` 0.12.0, so the build has both. No type
+crosses between them: `svg_image` (`svg_image.rs` and `svg_image/`) uses `resvg::tiny_skia` throughout and hands rinch plain
+RGBA bytes, and the painter's own pixmaps and masks are the fork's. Do not pass a `Pixmap`,
+`Mask` or `Transform` from one to the other; it would not compile, and converting by hand would
+copy the pixels. The second copy, with this change's painter code, added 397,656 bytes to a release `hello-rinch-dom` (45,482,032 → 45,879,688, 0.9%; measured 2026-12-11). Moving `resvg` onto the fork would need a
+fork of `resvg` too; a tiny-skia bump rebases the fork's commits onto the new tag.
+
+## webrtc-rs Forks
+
+**Carried since #3267 (screen share's far-end end, #3207).** `rinch-rtc`'s native backend
+depends on `webrtc` and `rtc` (webrtc-rs 0.21.1) from https://github.com/joeleaver/webrtc-fork,
+pinned by rev (`6c5663ef47d302cdac7c27a4cece7e4bae8ec27b`, on `rinch-patch`, its merge of
+joeleaver/webrtc-fork#3). Both lines in `crates/rinch-rtc/Cargo.toml` name that repository and
+rev, and they are the only place either crate is named. Like the other forks it is a dependency,
+not a `[patch]` entry. Nothing is filed upstream to webrtc-rs.
+
+There are two forks, because upstream `webrtc` carries its sans-IO core, `rtc`, as a **git
+submodule** (path `rtc`, a workspace of `rtc-*` crates), and its `Cargo.toml` names it by path:
+
+- **joeleaver/rtc-fork**, `rinch-patch`: upstream `rtc` at the v0.21.1 rev (`2a732df5`) plus
+  joeleaver/rtc-fork#1 and #2, merged at `f7d98a20`. A stopped transceiver's m-section is offered and
+  answered with **port 0** (RFC 9429 5.2.2, 5.3.1), outside BUNDLE, with `a=inactive`.
+  Upstream offered it on port 9 with `a=inactive`, so the far peer's transceiver went inactive
+  and its remote track only muted. The same patch handles a remote port-0 section that has no
+  direction attribute, as browsers write it: it stops the transceiver for that mid. Before the
+  patch, such a section was skipped because no direction was read. With no transceiver, the
+  answer still has an m-line for it, rejected (RFC 3264 6). An answer that rejects a section
+  stops the offerer's transceiver (5.11), and the candidates go on the first section that is
+  not rejected, not on section 0. #2 makes `inactive` a direction again: upstream stopped a
+  transceiver on any remote `a=inactive` (its stand-in for the port 0 it never sent), which with
+  #1 became permanent, so a section set inactive could not come back to sendrecv. An answer now
+  writes the transceiver's direction intersected with the offer's reverse (RFC 3264 6.1), and
+  negotiationneeded compares an answer with that (W3C webrtc 4.7.3, 5.3.2). One consequence: an
+  unpatched webrtc-rs peer, which stops a transceiver by sending port 9 with `a=inactive`, now
+  only mutes a rinch peer's remote track (JSEP reads that as a pause), where it used to end it.
+  The tests are rtc-fork's `tests/stopped_transceiver_rejected.rs`.
+  joeleaver/rtc-fork#3 (merged at `3edf00f1`, #3276) gives **every transceiver a receiver**
+  (W3C webrtc 5.4: a transceiver always has one), whatever its direction. Upstream made one only
+  for a direction that received, so the transceiver an answerer makes for a recvonly offer
+  (sendonly) had none, and when the offerer later sent on that section `start_rtp` found no
+  receiver and the track never surfaced. An undeclared SSRC still binds only to a transceiver
+  whose direction receives. It also adds `RTCRtpTransceiver::kind`. Tests: rtc-fork's
+  `tests/receive_after_direction_gains_recv.rs` and the `bind_undeclared_ssrc` unit tests.
+- **joeleaver/webrtc-fork**, `rinch-patch`: upstream `webrtc` at its v0.21.1 rev
+  (`d658b5a8`, the release rinch took from crates.io before), with `.gitmodules` and the `rtc` gitlink pointed at rtc-fork's `f7d98a20`
+  (joeleaver/webrtc-fork#1, #2), then at `3edf00f1` (#3). #3 also adds
+  `RtpTransceiver::kind`: a transceiver a remote offer made has no sender track and no receiver
+  until media flows, so nothing else tells its kind (`tests/transceiver_kind.rs`).
+
+**One `rtc` in the graph.** Cargo fetches a git dependency's submodules and finds the `rtc`
+package (and every `rtc-*` crate) inside webrtc-fork's checkout. So `rtc` named from the same
+repository and rev is the very package `webrtc` uses. Naming crates.io's `rtc`, or rtc-fork
+directly, would put a second copy beside it, and `SctpMaxMessageSize` would then be a different
+type. Check with `cargo tree -p rinch-rtc -e normal -i rtc` (one `rtc`, from webrtc-fork), and
+check that every `rtc-*` entry in `Cargo.lock` has webrtc-fork as its `source`.
+
+**Moving a fix in.** Branch rtc-fork from `rinch-patch`, open the PR against `rinch-patch`, and
+merge it there. Then move webrtc-fork's `rtc` gitlink to the new `rinch-patch` tip, in a PR on
+webrtc-fork's `rinch-patch`. Finally, change the rev on both lines in rinch-rtc's `Cargo.toml`
+to webrtc-fork's new merge commit. **Bumping webrtc-rs** rebases each fork's commits onto the
+new upstream revs: rtc-fork first, then webrtc-fork with the gitlink moved. The rinch side's
+`tests/it/media_screen.rs` (`a_shared_screen_reaches_the_far_peer_fitted_and_ends_when_the_person_stops`)
+pins the port-0 behaviour end to end, offer and answer, and
+`media_loopback::native_media_end_to_end` an inactive section coming back to sendrecv.
+
+## yrs Fork
+
+**Carried since 2026-12-15** (for #3485). `rinch-editor-collab` depends on yrs 0.28.2 (the
+CRDT under collaborative editing) from https://github.com/joeleaver/yrs-fork, pinned by rev
+(`6c272c93a8d9349d2037158dcd32b74784b3ffb7`, on `rinch-patch`, its merge of fork PR joeleaver/yrs-fork#2, after #1) in the root `Cargo.toml`'s
+`[workspace.dependencies]`. `rinch-editor-collab` and `rinch-editor-view`'s tests (which forge raw
+CRDT bytes) both name it from there, so `Cargo.lock` holds one yrs. Like the other forks it is a
+dependency, not a `[patch]` entry. Nothing is filed or pushed upstream to y-crdt/y-crdt. The fork
+was an older fork named `joeleaver/y-crdt`, renamed; its other branches are upstream's old ones
+and mean nothing to rinch.
+
+**Branch `rinch-patch`** starts at upstream's `v0.28.2` tag, `1c77e8b456828535ed7e71284cd43a14c5d9c237`
+("release v0.28.2"). The published crate's `.cargo_vcs_info.json` names that commit, and its
+sources are byte-identical to the tag's `yrs/` directory (its `Cargo.toml.orig` matches the tag's
+`Cargo.toml`). Fork PRs merge into `rinch-patch`.
+
+The fork's commits on top of the tag:
+
+1. **Deleting and collecting nested shared types without recursing** (rinch #3485).
+   `TransactionMut::delete` deleted a shared type's items by recursing into each nested type,
+   and `ItemContent::gc` collected them the same way through `Item::gc`, so both used stack in
+   proportion to how deep the types nest, about 1.3 KB a level for the delete in a debug build.
+   A peer can nest them as deep as it likes, one level a transaction, so deleting a block 5,000
+   quotes deep overflowed a 1 MiB stack in the peer that deleted and in every replica that
+   integrated the delete (`apply_update` reaches the same delete, then GC on commit), before
+   rinch's read ran. A session poisoned by such a block (#3475) could not be healed. Both now
+   keep an explicit work list, visited in the order the recursion visited, so the delete set,
+   the changed types, the merge queue, the GC marks and so every encoded update are unchanged:
+   a differential run of random three-peer edits (nested maps, arrays and text, deletes, syncs,
+   explicit GC, GC on and off; 3,000 seeds at 60, 200 and 600 steps) against crates.io's 0.28.2
+   produced identical v1 and v2 updates, delete sets and final states (compared decoded, with
+   adjacent GC ranges merged: upstream squashes those in hash-map order, so two runs of the same
+   code can split one differently). Visit order is not observable in encoded output (a delete
+   set is sorted), so it is kept by construction, not shown by that run. Tests: the fork's `tests::deep_nesting`, and rinch's
+   `depth_3475.rs` (`a_poison_from_depth_heals_when_a_peer_deletes_the_block`, 5,000 levels on a
+   1 MiB stack), which overflows on crates.io's yrs. Fork PR #1: `26fd9c12` and `6668d760`.
+2. **A nesting limit on decoded `Any` values** (rinch #3640, fork PR #2: `9984201c`).
+   `Any::decode`, its encoding, comparison and drop recurse once per level of nested arrays
+   and maps, and a level costs a peer two bytes, so a v1 update of about 1.2 KB (600 levels)
+   overflowed a 1 MiB stack in a debug build while rinch decoded it (a release build at a few
+   thousand). Making the decode iterative alone would not help: the decoded value is then
+   dropped, re-encoded in a full-state sync and compared, all recursively, and `Any` cannot get
+   a custom `Drop` without breaking every by-value `match` on it. So `Any::decode` refuses more
+   than `yrs::any::MAX_NESTING_DEPTH` (**256**) levels, one level per array or map, with
+   `Error::Malformed(MalformedKind::NestingTooDeep)`; 256 decode, 257 do not. Every update
+   decoder reads values through it: item content and subdoc options in v1 and v2, and v2's
+   JSON content. v1 carries embed and format values as JSON, read by `Any::from_json`, which
+   refuses the same depth by scanning the text before serde_json parses it, so the bound holds
+   even if some crate in a build turns on serde_json's `unbounded_depth`. Without that feature,
+   serde_json's own recursion limit applies first (127 levels), as upstream: a v1 mark or embed value
+   can nest 127 deep, a v2 one 256. Encoding is unchanged, byte for byte. rinch sees the
+   refusal as any undecodable update, `CollabError::Engine("decode failed: …")`: nothing is
+   applied and the session is not poisoned. rinch's own reading of `Any` (`attr_value.rs`)
+   looks one level deep and keeps only scalars; the error that refuses a nested mark value
+   prints it with `Debug`, which recurses, but no deeper than the limit. Tests: the fork's
+   `tests::any_nesting`, and rinch's `any_depth_3640.rs`, which overflows on the earlier pin.
+
+**What still recurses.** The other walks over nested shared types are loops already (integrating
+an item, an event's `path`, `is_parent_of`, observers walking up to the root), and updates are
+encoded and decoded block by block, flat. `call_type_observers` recurses only through weak links
+(the `weak` feature, off in rinch). `ItemPtr::redo` redoes a deleted parent by recursing, once
+a level, so an `UndoManager` undoing the delete of a deep tree overflows; rinch does not use
+yrs's undo manager. `ToJson` on a shared type recurses, which is why rinch's read does not use
+it (`depth.rs`). Nested `Any` values still decode, encode, compare and drop by recursing, but
+only as deep as the limit in commit 2 lets a peer nest them. yrs's awareness
+(`sync::Awareness::state`) parses a peer's JSON into the app's own type, bounded by serde_json's
+127 levels; rinch does not use it.
+
+**Moving it.** yrs's maintainer is rewriting the API (y-crdt#795, rinch #3346). Commit 1 is two
+functions (`TransactionMut::delete` with its `delete_one`, `ItemContent::gc` with its
+`push_gc_children`) and one test module, kept self-contained so it is easy to redo on the
+rewrite: a bump rebases the fork's commits onto the new tag and runs `tests::deep_nesting`. A
+release that has made both walks iterative drops the commit. Commit 2 is a constant, one
+`MalformedKind` variant, a depth argument through `Any::decode`, a text scan in
+`Any::from_json`, and `tests::any_nesting`; it stays until upstream bounds value nesting itself.
+
+## AccessKit
+
+The accessibility tree (`docs/design/accessibility-tree.md`, #2737) and the editor's tree
+use **accesskit 0.24** (`rinch-editor-core`, `rinch`, `rinch-a11y`), with **accesskit_unix
+0.22** as rinch's Linux adapter (AT-SPI over D-Bus) and **accesskit_consumer 0.37**, the
+version accesskit_unix itself builds on, in `rinch-a11y`'s tests only: they apply each
+update to a consumer `Tree`, as a platform adapter does, and assert on what it holds. All
+three come from crates.io and must move together: a consumer of another major reads a
+different `TreeUpdate`. `accesskit_winit` is not used, since it binds winit 0.30 and
+rinch's winit is the 0.31 fork (`app-and-windows.md` "winit Fork"); the adapters are
+called directly. Windows and macOS have no adapter yet.

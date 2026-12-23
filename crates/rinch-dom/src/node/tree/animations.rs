@@ -68,6 +68,32 @@ pub struct Animations {
     /// so the frame that starts a transition already hands its start value
     /// down, and every tick's value reaches what inherits it.
     pub animated_recascade: Vec<RawNodeId>,
+    /// The nodes whose samples the last tick wrote (or whose animation it
+    /// ended): those it judged would be drawn differently (#3318). The rest
+    /// kept the frame on screen, so what follows a tick — the text-measure
+    /// and colour bookkeeping, the inherited recascade — is owed only here.
+    pub ticked: Vec<RawNodeId>,
+    /// When the running animations next need a tick, on the animation clock
+    /// (ms), as the last tick found it (#3318): the soonest time at which a
+    /// node's drawn output changes or an animation reaches a boundary (the
+    /// end of its delay, an iteration or its active duration). `None` when
+    /// nothing runs. The shell sleeps until then instead of ticking at the
+    /// display's rate (`crate::animation::schedule`).
+    pub next_tick_due_ms: Option<f64>,
+    /// The transition twin of [`Self::ticked`] (#3344): the nodes whose
+    /// transition samples the last `tick_transitions` wrote, or whose
+    /// transition it ended. A transition whose sample would be drawn as the
+    /// frame on screen is not written, and its node is not here.
+    pub transitions_ticked: Vec<RawNodeId>,
+    /// The transition twin of [`Self::next_tick_due_ms`] (#3344): when the
+    /// running transitions next change what is drawn, or one of them begins
+    /// or ends, as the last `tick_transitions` found it. `None` when none
+    /// runs.
+    pub transitions_due_ms: Option<f64>,
+    /// How far an animated position may drift, in device pixels, before the
+    /// change is drawn ([`crate::animation::visible::DEFAULT_TOLERANCE_PX`]);
+    /// `0` draws every change.
+    pub motion_tolerance_px: f32,
 }
 
 impl Animations {
@@ -80,6 +106,11 @@ impl Animations {
             ended_animations: Vec::new(),
             transitions_enabled: false,
             animated_recascade: Vec::new(),
+            ticked: Vec::new(),
+            next_tick_due_ms: None,
+            transitions_ticked: Vec::new(),
+            transitions_due_ms: None,
+            motion_tolerance_px: crate::animation::visible::DEFAULT_TOLERANCE_PX,
         }
     }
 }

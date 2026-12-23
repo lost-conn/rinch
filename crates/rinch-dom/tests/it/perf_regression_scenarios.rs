@@ -1,7 +1,7 @@
 //! Performance regression scenarios on a bare `RinchDocument`: one per
 //! **increment site** of the counters that have more than one (#879).
 //!
-//! `perf_counter_baselines.rs` pins each counter on the paths that matter for
+//! `perf_counter_baselines/` pins each counter on the paths that matter for
 //! responsiveness, and its positive control checks that every counter fires
 //! *somewhere*. That is per-counter, not per-site: `shape_paint` is bumped at
 //! three sites, and deleting the `<select>` label's increment survived the
@@ -18,36 +18,36 @@
 //! | `shape_form_control_metrics` | `form_control.rs` `cached_char_metrics` (a text control's intrinsic width, #1177) | [`a_text_control_finds_its_font_only_when_the_font_changes`] |
 //! | `shape_form_control_label` | `form_control.rs` `cached_label_width` (a button label or picker representative string, #1195, review of #1302) | [`a_form_control_label_is_shaped_only_when_the_font_changes`] |
 //! | `shape_paint` | `paint/contenteditable.rs` (`<input>` value) | [`an_input_value_is_shaped_by_paint`] |
-//! | `shape_paint` | `paint/mod.rs` (text with no cached layout) | [`a_text_leaf_with_no_cached_layout_is_shaped_by_paint`] — constructed: since #904 a text leaf keeps the layout its measure shaped, in either compute |
-//! | `ellipsis_builds` | `ifc.rs`, IFC root | [`an_ifc_root_ellipsis`] |
-//! | `ellipsis_shapes` | `ifc.rs`, the "…" of the paint-time cut (#1100) | [`a_pre_block_ellipsis_cuts_every_line_without_shaping`], [`a_rich_nowrap_root_ellipsis_shapes_only_the_ellipsis`] |
-//! | `ellipsis_builds` | `ifc.rs`, text leaf — **deleted in #982** | none: [`a_text_leaf_ellipsis`] pins that a flex container's own text builds none, and [`a_contents_wrapped_flex_item_ellipsis`], the last route to the site until #998, now reaches the IFC-root one |
-//! | `shape_atomic_inline` | `ifc.rs`, `NodeContext::InlineRoot` | [`an_inline_block_holding_an_ifc`] |
-//! | `shape_atomic_inline` | `ifc.rs`, `NodeContext::Text` | [`an_inline_flex_holding_a_text_leaf`] |
+//! | `shape_paint` | `paint/node_paint/text_leaf.rs` (text with no cached layout) | [`a_text_leaf_with_no_cached_layout_is_shaped_by_paint`] — constructed: since #904 a text leaf keeps the layout its measure shaped, in either compute |
+//! | `ellipsis_builds` | `ifc/`, IFC root | [`an_ifc_root_ellipsis`] |
+//! | `ellipsis_shapes` | `ifc/`, the "…" of the paint-time cut (#1100) | [`a_pre_block_ellipsis_cuts_every_line_without_shaping`], [`a_rich_nowrap_root_ellipsis_shapes_only_the_ellipsis`] |
+//! | `ellipsis_builds` | `ifc/`, text leaf — **deleted in #982** | none: [`a_text_leaf_ellipsis`] pins that a flex container's own text builds none, and [`a_contents_wrapped_flex_item_ellipsis`], the last route to the site until #998, now reaches the IFC-root one |
+//! | `shape_atomic_inline` | `ifc/`, `NodeContext::InlineRoot` | [`an_inline_block_holding_an_ifc`] |
+//! | `shape_atomic_inline` | `ifc/`, `NodeContext::Text` | [`an_inline_flex_holding_a_text_leaf`] |
 //! | `pseudo_element_passes` | `resolve.rs`, `::before` | [`only_before_rules`] |
 //! | `pseudo_element_passes` | `resolve.rs`, `::after` | [`only_after_rules`] |
-//! | `inset_shadow_mask_px` | `paint/borders.rs`, blurred inset shadow (full repaint: cropped to the window) | [`a_blurred_inset_shadow_builds_its_visible_area`] |
+//! | `inset_shadow_mask_px` | `paint/borders/inset_shadow.rs`, blurred inset shadow (full repaint: cropped to the window) | [`a_blurred_inset_shadow_builds_its_visible_area`] |
 //! | `inset_shadow_mask_px` | the same, partial repaint (cropped to the damage) | [`a_partial_repaint_builds_only_the_damaged_part_of_an_inset_shadow`] |
-//! | `text_shadow_masks_rasterised` | `paint/text_shadow.rs`, a blurred text-shadow's first paint | [`a_blurred_text_shadow_is_rasterised_once`] |
-//! | `ifc_hang_passes`, `ifc_hang_lines` | `ifc.rs` `build_ifc_layouts` (the paint layout) and `layout_engine.rs` (the root compute's measure) | [`a_padded_span_at_a_soft_wrap_pays_one_pass_per_layout`] — 1 from each site; [`a_double_spaced_pre_wrap_paragraph_pays_no_pass`] (0 since parley 0.12, 40 lines from each site before) |
-//! | `ifc_hang_passes`, `ifc_hang_lines` | `ifc.rs`, `NodeContext::InlineRoot` (an atomic inline's measure) | [`an_inline_block_with_a_padded_span_at_a_soft_wrap_pays_one_pass`]; [`an_inline_block_wrapping_at_double_spaces_pays_no_pass`] (0 since parley 0.12) |
-//! | `ifc_hang_passes`, `ifc_hang_lines` | `ifc.rs`, a paragraph with seams (atomic inlines and an element that does not wrap, #1238) | [`a_paragraph_with_seams_pays_one_hang_pass_per_layout`] (passes; its `ifc_hang_lines` is 0 since #2353, when the CSS line came to end where parley's does) |
-//! | `ifc_hang_passes`, `ifc_css_line_scans` | `ifc.rs`, a paragraph with a `pre` element's spaces (#1243) | [`a_pre_wrap_paragraph_with_pre_spaces_scans_only_lines_near_them`], [`pre_spaces_nothing_wrapping_touches_pay_no_pass`] (0) |
-//! | `ifc_css_line_scans` | `ifc.rs` `hang_pass`, a paragraph with seams or edge boxes | [`a_paragraph_with_seams_pays_one_hang_pass_per_layout`], [`a_text_edit_in_a_paragraph_of_pills_walks_each_pill_s_lines_once`] |
-//! | `ifc_unglue_rebreaks` | `ifc.rs` `build_ifc_layouts` and `layout_engine.rs`'s measure (an IFC root) | [`an_nbsp_glued_chain_pays_no_rebreak`] (0): since parley 0.12 an NBSP does not hang, and no shape in the suite reaches the site (an instrumented run over the NBSP, line-separator and #1238 suites never did) |
-//! | `ifc_unglue_rebreaks` | `ifc.rs` `NodeContext::Text` and `layout_engine.rs`'s leaf measure (`shape_text_leaf`) | [`an_nbsp_glued_chain_in_a_flex_items_own_text_pays_no_rebreak`] (0, as above) |
-//! | `ifc_phantom_rebreaks` | `ifc.rs` `build_ifc_layouts` and `layout_engine.rs`'s measure, together | [`a_paragraph_ending_in_a_br_is_rebroken_without_parleys_empty_line`] — 1 from each |
+//! | `text_shadow_masks_rasterised` | `paint/text_shadow/masked.rs`, a blurred text-shadow's first paint | [`a_blurred_text_shadow_is_rasterised_once`] |
+//! | `ifc_hang_passes`, `ifc_hang_lines` | `ifc/paint_layouts.rs` `build_ifc_layouts` (the paint layout) and `layout_engine/taffy_compute.rs` (the root compute's measure) | [`a_padded_span_at_a_soft_wrap_pays_one_pass_per_layout`] — 1 from each site; [`a_double_spaced_pre_wrap_paragraph_pays_no_pass`] (0 since parley 0.12, 40 lines from each site before) |
+//! | `ifc_hang_passes`, `ifc_hang_lines` | `ifc/`, `NodeContext::InlineRoot` (an atomic inline's measure) | [`an_inline_block_with_a_padded_span_at_a_soft_wrap_pays_one_pass`]; [`an_inline_block_wrapping_at_double_spaces_pays_no_pass`] (0 since parley 0.12) |
+//! | `ifc_hang_passes`, `ifc_hang_lines` | `ifc/`, a paragraph with seams (atomic inlines and an element that does not wrap, #1238) | [`a_paragraph_with_seams_pays_one_hang_pass_per_layout`] (passes; its `ifc_hang_lines` is 0 since #2353, when the CSS line came to end where parley's does) |
+//! | `ifc_hang_passes`, `ifc_css_line_scans` | `ifc/`, a paragraph with a `pre` element's spaces (#1243) | [`a_pre_wrap_paragraph_with_pre_spaces_scans_only_lines_near_them`], [`pre_spaces_nothing_wrapping_touches_pay_no_pass`] (0) |
+//! | `ifc_css_line_scans` | `ifc/line_break.rs` `hang_pass`, a paragraph with seams or edge boxes | [`a_paragraph_with_seams_pays_one_hang_pass_per_layout`], [`a_text_edit_in_a_paragraph_of_pills_walks_each_pill_s_lines_once`] |
+//! | `ifc_unglue_rebreaks` | `ifc/paint_layouts.rs` `build_ifc_layouts` and `layout_engine/taffy_compute.rs`'s measure (an IFC root) | [`an_nbsp_glued_chain_pays_no_rebreak`] (0): since parley 0.12 an NBSP does not hang, and no shape in the suite reaches the site (an instrumented run over the NBSP, line-separator and #1238 suites never did) |
+//! | `ifc_unglue_rebreaks` | `ifc/` `NodeContext::Text` and `layout_engine/taffy_compute.rs`'s leaf measure (`shape_text_leaf`) | [`an_nbsp_glued_chain_in_a_flex_items_own_text_pays_no_rebreak`] (0, as above) |
+//! | `ifc_phantom_rebreaks` | `ifc/paint_layouts.rs` `build_ifc_layouts` and `layout_engine/taffy_compute.rs`'s measure, together | [`a_paragraph_ending_in_a_br_is_rebroken_without_parleys_empty_line`] — 1 from each |
 //! | `ifc_phantom_rebreaks` | none since #2944: an inline box too wide for its line no longer leaves an empty line (a min-content measure of a paragraph ending in one paid 1 alone) | [`an_overflowing_last_chip_pays_no_rebreak`], [`a_flex_items_paragraph_ending_in_a_chip_pays_no_rebreak`] (0) |
-//! | `ifc_tab_rebuilds` | `ifc.rs` `build_inline_layout` (the paint layout and the root compute's measure) | [`a_pre_paragraph_of_tabs_is_set_in_one_rebuild`] (1 per layout), [`a_wrapping_paragraph_of_tabs_is_set_in_two_rebuilds`] (2 per layout) |
+//! | `ifc_tab_rebuilds` | `ifc/build_inline_layout.rs` `build_inline_layout` (the paint layout and the root compute's measure) | [`a_pre_paragraph_of_tabs_is_set_in_one_rebuild`] (1 per layout), [`a_wrapping_paragraph_of_tabs_is_set_in_two_rebuilds`] (2 per layout) |
 //! | `table_column_measures` | `table_layout.rs` `column_weights_from_cells` (#2141) — **deleted in #2327**, with the counter | none: [`a_cell_edit_in_a_table_with_a_width_asks_that_cell_alone`] and [`a_cell_edit_in_a_spanning_table_costs_one_root_compute`] pin what a table edit costs without it |
-//! | `inline_block_computes` | `ifc.rs` `resolve_percentage_inline_blocks`, a `fit-content`/`stretch` atomic inline (#691) | [`fit_content_inline_blocks_are_not_remeasured_for_an_unrelated_change`] |
+//! | `inline_block_computes` | `ifc/percentage_resolve.rs` `resolve_percentage_inline_blocks`, a `fit-content`/`stretch` atomic inline (#691) | [`fit_content_inline_blocks_are_not_remeasured_for_an_unrelated_change`] |
 //! | `inline_block_computes` | the same, a percentage-sized atomic inline (#2136) | [`percentage_pills_in_a_grid_are_not_remeasured_for_an_unrelated_change`], [`one_changed_card_in_a_grid_measures_that_card_alone`] |
-//! | `abs_containing_block_passes` | `layout_engine.rs` `resolve_layout`'s fixpoint (#386) | [`an_absolute_box_under_a_non_parent_containing_block_pays_one_compute_per_resize`] (1 per resize of the block), [`a_position_only_absolute_box_under_a_grandparent_pays_no_compute`] (0) |
-//! | `paint_nodes_visited` | `paint/mod.rs` `paints_nothing_within` (a hidden subtree with nothing visible, asked one level up: no visit, #2137) | [`a_closed_panel_and_a_hidden_chip_cost_paint_one_visit`] |
+//! | `abs_containing_block_passes` | `layout_engine/mod.rs` `resolve_layout`'s fixpoint (#386) | [`an_absolute_box_under_a_non_parent_containing_block_pays_one_compute_per_resize`] (1 per resize of the block), [`a_position_only_absolute_box_under_a_grandparent_pays_no_compute`] (0) |
+//! | `paint_nodes_visited` | `paint/zero_box.rs` `paints_nothing_within` (a hidden subtree with nothing visible, asked one level up: no visit, #2137) | [`a_closed_panel_and_a_hidden_chip_cost_paint_one_visit`] |
 //! | `paint_nodes_visited` | `paint/mod.rs` `paint_node` (the same, entered directly — an IFC's atomic inline: one visit, #2137) | [`a_closed_panel_and_a_hidden_chip_cost_paint_one_visit`] |
 //! | `read_only_selection_writes` | `paint/contenteditable.rs` `RinchDocument::set_read_only_selection` (the app writes only the roots whose part of a selection changed, #2229) | [`a_read_only_selection_writes_one_root_and_repaints_it`] |
-//! | `ifc_rebreak_at_width` | `layout_engine.rs`'s IFC measure, a box sized by its content wider than its room (#2425) | [`a_one_line_flex_label_is_not_broken_again_at_its_width`] (0: its lines hold, #2540), [`a_wrapped_flex_label_is_broken_again_only_when_its_width_changes`] (1, then 0 from the cache) |
-//! | `inline_font_family_resolves` | `ifc.rs` `inline_style_props` (review of #1326's perf finding) — fires only when a span's own `font-family` differs from the enclosing style's | [`a_spans_unchanged_font_family_resolves_nothing`] (0), [`a_spans_changed_font_family_resolves_once_per_rebuild`] (nonzero) |
+//! | `ifc_rebreak_at_width` | `layout_engine/taffy_compute.rs`'s IFC measure, a box sized by its content wider than its room (#2425) | [`a_one_line_flex_label_is_not_broken_again_at_its_width`] (0: its lines hold, #2540), [`a_wrapped_flex_label_is_broken_again_only_when_its_width_changes`] (1, then 0 from the cache) |
+//! | `inline_font_family_resolves` | `ifc/inline_style.rs` `inline_style_props` (review of #1326's perf finding) — fires only when a span's own `font-family` differs from the enclosing style's | [`a_spans_unchanged_font_family_resolves_nothing`] (0), [`a_spans_changed_font_family_resolves_once_per_rebuild`] (nonzero) |
 //!
 //! Every frame is asserted whole, #877's contract: every non-timing counter
 //! exact, anything unlisted `0` (`support/perf_expect.rs`). A failure prints the
@@ -77,7 +77,7 @@ const INTER: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
 const BASE_CSS: &str = "body, input, select, button { font-family: PerfInter; }
     body { font-size: 16px; line-height: 20px; }";
 
-fn doc_with(css: &str) -> RinchDocument {
+pub(crate) fn doc_with(css: &str) -> RinchDocument {
     use parley::fontique::{Blob, FontInfoOverride};
     let mut doc = RinchDocument::new();
     doc.set_animation_clock_ms(Some(1_000_000.0)); // pinned: exact samples (#2267)
@@ -95,7 +95,7 @@ fn doc_with(css: &str) -> RinchDocument {
     doc
 }
 
-fn el(doc: &mut RinchDocument, parent: NodeId, tag: &str, class: &str) -> NodeId {
+pub(crate) fn el(doc: &mut RinchDocument, parent: NodeId, tag: &str, class: &str) -> NodeId {
     let e = doc.create_element(tag);
     if !class.is_empty() {
         doc.set_attribute(e, "class", class);
@@ -104,7 +104,7 @@ fn el(doc: &mut RinchDocument, parent: NodeId, tag: &str, class: &str) -> NodeId
     e
 }
 
-fn text(doc: &mut RinchDocument, parent: NodeId, s: &str) -> NodeId {
+pub(crate) fn text(doc: &mut RinchDocument, parent: NodeId, s: &str) -> NodeId {
     let t = doc.create_text(s);
     doc.append_child(parent, t);
     t
@@ -201,7 +201,6 @@ fn a_text_control_finds_its_font_only_when_the_font_changes() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (ShapeIfcBuild, 1),
             (IfcMeasureInvalidations, 1),
@@ -220,7 +219,6 @@ fn a_text_control_finds_its_font_only_when_the_font_changes() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (ShapeMeasureIfc, 1),
             (ShapeIfcBuild, 1),
@@ -242,7 +240,6 @@ fn a_text_control_finds_its_font_only_when_the_font_changes() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (ShapeMeasureIfc, 1),
             (ShapeIfcBuild, 1),
@@ -289,7 +286,6 @@ fn an_auto_width_select_shapes_its_labels_only_when_they_change() {
             (ElementsCascaded, 1),
             (ElementsRecascaded, 2),
             (StyleNodesVisited, 3),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 3),
             // 3 → 1 (#509, #826): each `<option>` is `display: none` by the
             // UA sheet, so before the fix each one was *also* wrongly
@@ -413,7 +409,6 @@ fn an_option_label_edited_through_a_wrapper_or_its_label_attribute_reshapes_once
         &s,
         &[
             (StyleResolves, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             // `TaffyStyleChanges` 1 → 0 (#1129): the label width is the
             // select's measure context, not its Taffy style.
@@ -854,7 +849,7 @@ fn a_flex_item_text_leaf_is_not_reshaped_by_paint() {
     );
 }
 
-/// `shape_paint`'s third site (`paint/mod.rs`): a text leaf that reaches paint
+/// `shape_paint`'s third site (`paint/node_paint/text_leaf.rs`): a text leaf that reaches paint
 /// with no cached layout is shaped by paint itself. Since #904 a text leaf
 /// keeps the layout its measure shaped, in the root compute and the atomic one
 /// alike, so this state is **constructed** — the
@@ -3105,14 +3100,15 @@ fn a_structural_change_in_a_grid_of_contents_wrappers_measures_only_what_moved()
         let s = doc.tree.perf.end_frame();
         // The two cards change cells of the same size, so their Taffy caches
         // still answer most of what is asked (with nine entries a node it was
-        // 36 shapes).
+        // 36 shapes). Their cells' unrounded widths differ by a fraction of a
+        // pixel, and each card's lines fit both, so neither paint layout is
+        // built (`ifc::WidthKeep`, #3243; both were until then).
         expect(
             &format!("two wrappers swapped among {cards}"),
             &s,
             &[
                 (ShapeMeasureIfc, 1),
                 (ShapeMeasureText, 8),
-                (ShapeIfcBuild, 2),
                 (IfcMeasureCacheHits, 5),
                 (IfcMeasureInvalidations, 1),
                 (LayoutResolves, 1),
@@ -3202,27 +3198,45 @@ fn probed_card_grid(cards: usize) -> (RinchDocument, Vec<NodeId>) {
 /// `taffy_measure_calls`, 402 ms; the count at 24 and 48 cards here is in the
 /// PR). The taffy fork keeps sixteen now (`dependencies.md`, "Taffy Fork",
 /// item 6): the edit measures that card's text, at either number of cards.
+///
+/// The second edit is a checked write (#3313): the first armed the count's
+/// measure log. Its new text is wider ("89" against "88" in Inter's
+/// proportional figures), so the check finds a changed answer and the
+/// compute runs; the answers the check took are put in the leaf's cache, so
+/// nothing is shaped twice, and the check, which replays the box's final
+/// layout last, stops at the first changed answer: two shapes and two
+/// measure calls fewer than the first edit. It forgets no IFC root's measures:
+/// the count is a text leaf, and the first edit's two invalidations were of
+/// its parent, `.meta`, which holds no IFC.
 #[test]
 fn a_label_edit_in_a_grid_probed_at_four_widths_measures_one_card() {
     for cards in [24, 48] {
         let (mut doc, counts) = probed_card_grid(cards);
         // Twice: the second edit is the steady state, where the thrash was.
-        for (label, hits, calls) in [("88 uses", 17, 114), ("89 uses", 16, 113)] {
+        for (label, shapes, hits, calls, checked) in [
+            ("88 uses", 24, 17, 114, false),
+            ("89 uses", 22, 16, 111, true),
+        ] {
             doc.set_text_content(counts[10], label);
             doc.resolve_layout(1440.0, 900.0);
             let s = doc.tree.perf.end_frame();
+            let mut frame = vec![
+                (ShapeMeasureText, shapes),
+                (IfcMeasureCacheHits, hits),
+                (LayoutResolves, 1),
+                (TaffyRootComputes, 1),
+                (TaffyMeasureCalls, calls),
+                (AbsBoxesVisited, 1),
+            ];
+            frame.push(if checked {
+                (TextWritesRelaidOut, 1)
+            } else {
+                (IfcMeasureInvalidations, 2)
+            });
             expect(
                 &format!("a count edited to {label:?} among {cards}"),
                 &s,
-                &[
-                    (ShapeMeasureText, 24),
-                    (IfcMeasureCacheHits, hits),
-                    (IfcMeasureInvalidations, 2),
-                    (LayoutResolves, 1),
-                    (TaffyRootComputes, 1),
-                    (TaffyMeasureCalls, calls),
-                    (AbsBoxesVisited, 1),
-                ],
+                &frame,
             );
         }
     }
@@ -3272,7 +3286,6 @@ fn fit_content_inline_blocks_are_not_remeasured_for_an_unrelated_change() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -3292,7 +3305,6 @@ fn fit_content_inline_blocks_are_not_remeasured_for_an_unrelated_change() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 21),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (ShapeMeasureIfc, 2),
@@ -3336,7 +3348,6 @@ fn a_form_control_label_is_shaped_only_when_the_font_changes() {
             (StyleResolves, 1),
             (ElementsCascaded, 2),
             (StyleNodesVisited, 2),
-            (StyleInvalidations, 2),
             (TaffyStyleSyncs, 2),
             (ShapeIfcBuild, 1),
             (IfcMeasureInvalidations, 2),
@@ -3356,7 +3367,6 @@ fn a_form_control_label_is_shaped_only_when_the_font_changes() {
             (StyleResolves, 1),
             (ElementsCascaded, 2),
             (StyleNodesVisited, 2),
-            (StyleInvalidations, 2),
             (TaffyStyleSyncs, 2),
             (ShapeMeasureIfc, 1),
             (ShapeIfcBuild, 1),
@@ -3436,7 +3446,6 @@ fn a_spans_changed_font_family_resolves_once_per_rebuild() {
             (StyleResolves, 3),
             (ElementsCascaded, 5),
             (StyleNodesVisited, 5),
-            (StyleInvalidations, 1),
             (FullStyleWalks, 1),
             (TaffyStyleSyncs, 5),
             (TaffyStyleChanges, 3),
@@ -3543,7 +3552,6 @@ fn an_absolute_box_under_a_non_parent_containing_block_pays_one_compute_per_resi
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 2),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 2),
             (LayoutResolves, 1),
@@ -3598,7 +3606,6 @@ fn a_position_only_absolute_box_under_a_grandparent_pays_no_compute() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 2),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -3689,7 +3696,6 @@ fn absolute_children_of_their_positioned_parent_are_in_no_out_of_flow_pass() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -3718,7 +3724,6 @@ fn ancestor_resolved_boxes_are_visited_twice_per_layout_and_not_by_an_outer_scro
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -3749,7 +3754,6 @@ fn icb_boxes_inside_a_scroller_are_visited_once_per_layout_and_once_per_scroll()
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -3781,7 +3785,6 @@ fn icb_boxes_inside_a_scroller_are_visited_once_per_layout_and_once_per_scroll()
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 3),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -3800,7 +3803,6 @@ fn icb_boxes_inside_a_scroller_are_visited_once_per_layout_and_once_per_scroll()
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -3903,7 +3905,6 @@ fn position_only_boxes_hung_from_a_span_cost_no_compute() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -3935,7 +3936,6 @@ fn a_box_sized_from_a_span_costs_one_more_compute_when_the_span_resizes() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -4233,7 +4233,7 @@ fn a_colour_hover_with_a_relayout_on_a_row_of_chips_in_flex_items() {
             (ElementsCascaded, 2),
             (ElementsRecascaded, 5),
             (StyleNodesVisited, 16),
-            (StyleInvalidations, 2),
+            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 7),
             (TaffyStyleChanges, 1),
             (ShapeMeasureIfc, 9),
@@ -4290,6 +4290,17 @@ fn a_text_edit_in_a_chip_in_a_flex_item() {
 /// where main (whose chips are never capped, so the layout is not Chrome's)
 /// measures and shapes nothing: `inline_block_computes` 0,
 /// `taffy_root_computes` 1, no shape.
+///
+/// `shape_ifc_build` is 10 of the 20 wrapped roots: each chip and tag is
+/// capped, so its text wraps, and wrapped lines are broken at the root's
+/// unrounded width, the width its measure broke them at (#3202), which moves
+/// by a fraction of a pixel. A wrapped root whose breaks all hold at the new
+/// width is kept (`ifc::WidthKeep`, #3249: parley reports the widths its
+/// breaking holds at), and so is the label's one line, which fits both
+/// widths (#3243); the roots whose breaks move are built again. It was 30 once
+/// paint broke at the unrounded width and built again on any move of it, 20
+/// with #3243's keep, and 10 before #3202, when paint broke at the rounded
+/// width (the roots whose rounded box moved).
 #[test]
 fn a_one_pixel_resize_with_every_chip_capped() {
     let (mut doc, row, _) = chip_rows();
@@ -4308,7 +4319,6 @@ fn a_one_pixel_resize_with_every_chip_capped() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 11),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (ShapeMeasureIfc, 50),
@@ -4776,6 +4786,10 @@ fn a_colour_tick_on_every_pill_refreshes_the_paragraph_once() {
         let _ = rinch_dom::paint::compute_damage(&doc.tree, 1.0, VP.0 as f64, VP.1 as f64);
         paint(&mut doc);
         doc.tree.consume_paint_dirty();
+        // Half-way through, where each tick's colour is a visible one: a
+        // tick that would draw every span unchanged writes nothing (#3344).
+        let now = doc.animation_now_ms();
+        doc.set_animation_clock_ms(Some(now + 50_000_000.0));
         doc.tree.perf.reset();
         assert!(doc.tick_transitions(), "precondition: the transitions run");
         doc.resolve_layout(VP.0, VP.1);
@@ -5016,8 +5030,9 @@ fn a_long_paragraph_in_a_scroller_draws_only_its_visible_lines() {
             (TextLinesCulled, 64),
             (StackingOrderBuilds, 1),
             (GlyphAtlasHits, 520),
+            // The scroller's clip is a whole-pixel rect: a full mask, no
+            // bytes (#3660; `ClipMaskPx` 40800 before).
             (ClipMasks, 1),
-            (ClipMaskPx, 40800),
         ],
     );
 }
@@ -5163,7 +5178,6 @@ fn outside_list_markers_are_placed_only_when_they_can_have_moved() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (IfcMeasureCacheHits, 1),
@@ -5186,7 +5200,6 @@ fn outside_list_markers_are_placed_only_when_they_can_have_moved() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 1),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (LayoutResolves, 1),
@@ -5291,7 +5304,6 @@ fn a_relative_spans_new_top_moves_it_without_a_reshape() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 2),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (RelativeSpanRefreshes, 1),
             (LayoutResolves, 1),
@@ -5379,7 +5391,6 @@ fn a_one_line_flex_label_is_not_broken_again_at_its_width() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 2),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             (IfcMeasureCacheHits, 2),
@@ -5412,7 +5423,6 @@ fn a_wrapped_flex_label_is_broken_again_only_when_its_width_changes() {
             (StyleResolves, 1),
             (ElementsCascaded, 1),
             (StyleNodesVisited, 2),
-            (StyleInvalidations, 1),
             (TaffyStyleSyncs, 1),
             (TaffyStyleChanges, 1),
             // The min-content measure is served its at-width lines too.
@@ -5444,6 +5454,11 @@ fn a_wrapped_flex_label_is_broken_again_only_when_its_width_changes() {
     );
     assert_eq!(label_geometry(&doc, label), ((0.0, 0.0, 79.0, 20.0), 1));
 
+    // A checked write (#3313; the last one armed the label's log): its
+    // answers change, so the compute runs, served the one the check took
+    // from the label's cache. It forgets the label's measures once, where
+    // the unchecked path forgot them three times over (the text's root, its
+    // parent and the root again, all the label).
     doc.set_text_content(t, "12345678");
     doc.resolve_layout(VP.0, VP.1);
     let s = doc.tree.perf.end_frame();
@@ -5454,7 +5469,8 @@ fn a_wrapped_flex_label_is_broken_again_only_when_its_width_changes() {
             (ShapeMeasureIfc, 3),
             (ShapeIfcBuild, 1),
             (IfcMeasureCacheHits, 1),
-            (IfcMeasureInvalidations, 3),
+            (IfcMeasureInvalidations, 1),
+            (TextWritesRelaidOut, 1),
             (LayoutResolves, 1),
             (TaffyRootComputes, 1),
             (TaffyMeasureCalls, 4),
@@ -5467,7 +5483,11 @@ fn a_wrapped_flex_label_is_broken_again_only_when_its_width_changes() {
 /// layout, from the measure cache: the one-line label's kept lines are its
 /// at-width answer there (#2540), so the label is served, not shaped, when
 /// a sibling's text changes. (Without that answer stored the cached entry,
-/// wider than its room, would be refused and the label shaped again.)
+/// wider than its room, would be refused and the label shaped again.) When
+/// the label's own text changes, only its paint layout is built: the
+/// sibling's track moves by a fraction of a pixel, and its one line fits
+/// both widths (`ifc::WidthKeep`, #3243; it was built too until then), and
+/// the same for the label when the sibling's text changes.
 #[test]
 fn a_one_line_grid_label_is_served_its_kept_lines_from_the_cache() {
     let mut doc =
@@ -5491,7 +5511,7 @@ fn a_one_line_grid_label_is_served_its_kept_lines_from_the_cache() {
         &s,
         &[
             (ShapeMeasureIfc, 4),
-            (ShapeIfcBuild, 2),
+            (ShapeIfcBuild, 1),
             (IfcMeasureCacheHits, 5),
             (IfcMeasureInvalidations, 3),
             (LayoutResolves, 1),
@@ -5505,14 +5525,16 @@ fn a_one_line_grid_label_is_served_its_kept_lines_from_the_cache() {
     let s = doc.tree.perf.end_frame();
     assert_eq!(label_geometry(&doc, label), ((0.0, 0.0, 159.0, 20.0), 1));
     // Every shape is the sibling's: its two words wrap at its min-content
-    // room, so its own re-break is made.
+    // room, so its own re-break is made. The label's box grows a pixel and
+    // its one line fits both widths, so its paint layout is kept
+    // (`ifc::WidthKeep`, #3243; it was built again until then).
     expect(
         "a sibling's text changes",
         &s,
         &[
             (ShapeMeasureIfc, 4),
             (IfcRebreakAtWidth, 1),
-            (ShapeIfcBuild, 2),
+            (ShapeIfcBuild, 1),
             (IfcMeasureCacheHits, 5),
             (IfcMeasureInvalidations, 3),
             (LayoutResolves, 1),

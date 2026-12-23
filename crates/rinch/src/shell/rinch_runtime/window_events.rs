@@ -116,6 +116,16 @@ impl RinchRuntime {
         } = &event
         {
             let pressed = *state == ElementState::Pressed;
+            // A file dialog this window parented is open: the press goes
+            // nowhere, not even to close a popup (#3146). Its release still
+            // goes through, which a pointer never pressed here ignores.
+            #[cfg(feature = "file-dialogs")]
+            if pressed && self.file_dialog_holds_input(role) {
+                return;
+            }
+            // A press or release is news the OS's earlier "nothing held"
+            // did not account for (#381): the watch starts over.
+            self.w(role).release_watch.reset();
             // Any press or release ends a layer move or resize (#1523); a
             // press proves a release was missed.
             if let Some(layer) = self.w(role).layer.as_mut() {
@@ -160,6 +170,9 @@ impl RinchRuntime {
             if let Some(w) = self.w(role).window.as_ref().map(|w| w.window.clone()) {
                 self.w(role).note_geometry(&*w);
             }
+            // And where a screen reader measures the window's nodes from.
+            #[cfg(feature = "a11y")]
+            self.w(role).note_a11y_bounds();
         }
 
         let platform_event = match event {
@@ -233,6 +246,10 @@ impl RinchRuntime {
                 if self.awaits_gpu(role) {
                     return;
                 }
+                // A software present moves the window's next frame on a
+                // refresh (#3317).
+                let presents_before = self.w(role).soft_presents();
+                let started = std::time::Instant::now();
                 // Paint directly -- this is shell-level, not delegated
                 let painted = match role {
                     WindowRole::Main => self.paint(),
@@ -244,10 +261,13 @@ impl RinchRuntime {
                         painted
                     }
                 };
+                self.w(role).note_redraw(presents_before, started);
                 // The first frame shown: the generic families are resolved
-                // on a thread from here (#2552).
+                // on a thread from here (#2552), and the pages only starting
+                // up touched are released a little later (#3295).
                 if painted.is_ok() {
                     crate::font_warmup::window_presented();
+                    crate::startup_pages::window_presented();
                 }
                 if let Err(e) = painted {
                     // Not `eprintln!`, which panics on a closed stderr (#2531).
@@ -379,6 +399,11 @@ impl RinchRuntime {
             // A pinch no surface takes is an `onwheel` with Ctrl held, as a
             // browser reports it.
             WindowEvent::PinchGesture { delta, .. } => {
+                // A held window takes no pinch, as it takes no wheel (#3146).
+                #[cfg(feature = "file-dialogs")]
+                if self.file_dialog_holds_input(role) {
+                    return;
+                }
                 if delta.is_finite()
                     && !self.w(role).app.surface_pinch_gesture(delta as f32)
                     && self.w(role).app.pinch_as_wheel(delta as f32)
@@ -388,12 +413,26 @@ impl RinchRuntime {
                 }
                 return;
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel {
+                delta,
+                phase,
+                source,
+                ..
+            } => {
                 // Already logical: set from the converted `PointerMoved` above.
                 let cursor = self.w(role).app.cursor_pos.unwrap_or((0.0, 0.0));
+                // A finger's or a coast's gesture goes first, so the wheel
+                // that follows is read as part of it (scroll snapping, #3630).
+                if let Some(gesture) = scroll_gesture_event(source, phase, cursor) {
+                    self.dispatch_event(role, gesture, event_loop);
+                }
                 match wheel_platform_event(delta, cursor, self.w(role).scale_factor()) {
                     Some(event) => event,
-                    None => return,
+                    None => {
+                        // No wheel follows its gesture (#3658).
+                        self.w(role).app.scroll_gesture_had_no_wheel();
+                        return;
+                    }
                 }
             }
             // KWin moves the keyboard from a menu's parent to the menu: the
@@ -439,6 +478,13 @@ impl RinchRuntime {
                 PlatformEvent::ModifiersChanged(mods)
             }
             WindowEvent::KeyboardInput { ref event, .. } => {
+                // A held window's key-down runs no menu shortcut either: it
+                // is matched here, before `dispatch_event` would drop it
+                // (#3146). Its key-up goes through.
+                #[cfg(feature = "file-dialogs")]
+                if event.state == ElementState::Pressed && self.file_dialog_holds_input(role) {
+                    return;
+                }
                 let mods = self.w(role).translate_modifiers();
                 let locked = crate::pointer_lock::is_locked_in(self.w(role).facts_key);
                 match Self::route_key_event(&self.w(role).app, event, mods, locked) {
@@ -516,9 +562,28 @@ impl RinchRuntime {
                 self.run_file_drag_steps(role, steps, event_loop);
                 return;
             }
+            // A window that cannot be seen draws nothing while it is: a
+            // software window presents no frame (#3317), and its animation
+            // clock stops ticking (#3328); the `AboutToWait` after the event
+            // that shows it catches its animations up.
+            WindowEvent::Occluded(occluded) => {
+                self.w(role).set_occluded(occluded);
+                self.w(role).app.set_occluded(occluded);
+                return;
+            }
             WindowEvent::DragLeft { id } => {
                 let steps = self.w(role).os_file_drag.left(id);
                 self.run_file_drag_steps(role, steps, event_loop);
+                return;
+            }
+            // The system's colour scheme changed (#3277). rinch sets no
+            // window theme, so a window's theme is the system's. Linux and
+            // the BSDs read the desktop portal instead (`color_scheme::portal`).
+            #[cfg(not(freedesktop))]
+            WindowEvent::ThemeChanged(theme) => {
+                crate::color_scheme::set_system_color_scheme_here(Some(
+                    crate::color_scheme::from_winit(theme),
+                ));
                 return;
             }
             _ => return,

@@ -107,6 +107,28 @@ where
         self
     }
 
+    /// Choose which GPU the GPU renderer uses on a machine with more than one
+    /// (issue #3364). The default,
+    /// [`GpuPreference::System`](crate::GpuPreference::System), is the GPU the
+    /// desktop is drawn with, as a browser chooses: on a hybrid laptop the
+    /// integrated one, so a rinch window does not wake the discrete GPU and
+    /// keep it awake. [`LowPower`](crate::GpuPreference::LowPower) and
+    /// [`HighPerformance`](crate::GpuPreference::HighPerformance) pick by kind
+    /// of GPU instead. The `RINCH_GPU_PREFERENCE` environment variable
+    /// (`system`, `low-power`, `high-performance`) overrides it.
+    ///
+    /// Unlike [`gpu_config`](App::gpu_config), this does not count as
+    /// configuring the device: [`Renderer::Auto`](crate::Renderer::Auto) still
+    /// falls back to software when the GPU cannot start, and
+    /// `RINCH_RENDERER=software` is still honoured. It has no effect on a
+    /// device the app supplies ([`external_gpu`](App::external_gpu)), whose
+    /// adapter the app chose.
+    #[cfg(feature = "gpu-renderer")]
+    pub fn gpu_preference(mut self, preference: crate::GpuPreference) -> Self {
+        self.gpu_preference = Some(preference);
+        self
+    }
+
     /// Choose the antialiasing the GPU renderer draws every window with
     /// (issue #2286): [`GpuAntialiasing::Area`](crate::GpuAntialiasing::Area),
     /// the default, or MSAA, for paths that overlap themselves (self-crossing
@@ -185,6 +207,36 @@ where
     #[cfg(feature = "gpu-renderer")]
     pub fn external_gpu(mut self, gpu: crate::shell::desktop::ExternalGpu) -> Self {
         self.gpu = Some(crate::shell::desktop::GpuInit::External(gpu));
+        self
+    }
+
+    /// Draw CSS animations and transitions at most `hz` times a second, in
+    /// every window of the app, each on its own (#3329). Off by default: an
+    /// animation draws every frame its output changes, as in Chrome. A cap
+    /// suits an app that sits open in the background (a dashboard, a system
+    /// monitor) or a battery-saver mode, and costs smoothness: a spinner capped at 20 draws
+    /// 20 frames a second whatever the display's rate. The end of an
+    /// animation's run and of a transition is never held back. `hz` must be
+    /// positive and finite; anything else leaves the cap off. Change it while
+    /// the app runs with [`crate::set_max_animation_rate`], which explains the
+    /// details. Not applied on the web, where the browser runs the
+    /// animations.
+    #[cfg(any(feature = "windowing", feature = "android"))]
+    pub fn max_animation_rate(mut self, hz: f64) -> Self {
+        self.animation.max_rate = Some(hz).filter(|hz| hz.is_finite() && *hz > 0.0);
+        self
+    }
+
+    /// Keep CSS animations and transitions ticking in a window that cannot
+    /// be seen: minimized, fully covered, on another workspace, or hidden by
+    /// the app (#3328). Off by default: such a window ticks nothing and does
+    /// not wake the event loop for its animations, and when it is shown they
+    /// are where they would have been, as a browser tab's are. See
+    /// [`crate::set_animate_while_hidden`], which changes it while the app
+    /// runs.
+    #[cfg(any(feature = "windowing", feature = "android"))]
+    pub fn animate_while_hidden(mut self, on: bool) -> Self {
+        self.animation.while_hidden = on;
         self
     }
 }

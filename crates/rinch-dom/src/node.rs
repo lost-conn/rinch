@@ -32,9 +32,11 @@
 
 use std::cell::Cell;
 
+mod attr_value;
 mod attributes;
 mod cold;
 mod display;
+mod focus_ring;
 mod form_state;
 mod ifc_measure;
 mod inline_layout;
@@ -59,10 +61,13 @@ mod tree_scroll;
 
 pub use attributes::Attributes;
 pub use display::{DisplayMode, InlineFlowRole, is_atomic_at_display_inline};
+pub(crate) use focus_ring::editable_by_style;
+pub use focus_ring::{matches_focus_visible, rings_on_any_focus, rings_unforced};
 pub use form_state::{
-    first_legend_child, node_is_disabled, node_is_disabled_in_tree, node_is_optional,
-    node_is_placeholder_shown, node_is_read_only, node_is_read_write, node_is_required,
-    tag_is_disableable, tag_is_readonly_capable, tag_supports_required,
+    effective_tabindex, first_legend_child, node_is_disabled, node_is_disabled_in_tree,
+    node_is_optional, node_is_placeholder_shown, node_is_read_only, node_is_read_write,
+    node_is_required, node_tabindex, tag_is_disableable, tag_is_focusable, tag_is_readonly_capable,
+    tag_supports_required,
 };
 pub use ifc_measure::{IfcMeasure, IfcRootMeasures};
 pub use inline_layout::InlineLayout;
@@ -70,25 +75,34 @@ pub use inline_spans::{
     EllipsisCut, EllipsisMark, IfcTextRange, InlineBackgroundSpan, InlineDecorationSpan,
     InlineRelativeSpan, InlineVerticalAlignSpan, SpellingMarks,
 };
-pub use layout_tree::{LayoutBoxId, LayoutBoxKind, LayoutTree};
+pub(crate) use layout_tree::LayoutBox;
+pub use layout_tree::{LayoutBoxId, LayoutBoxKind, LayoutTree, OverrideSource};
 pub use node_struct::Node;
 pub use painted::{PaintedState, PaintedTransform, SubtreeReach, snap_to_device};
 pub use payload::{DirtyFlags, ElementData, LayoutResult, NodeKind, StyloData, TextData};
 pub use taffy_context::{
-    FormControlMeasure, ImageMeasure, NodeContext, ReplacedMeasure, TextMeasure, dom_node_of,
+    ContentSizing, FormControlMeasure, ImageMeasure, NodeContext, ReplacedMeasure, TextMeasure,
+    dom_node_of,
 };
+#[cfg(test)]
+pub(crate) use tree::DeclarationBlocks;
 pub use tree::{
-    Animations, AtomicInlineCaches, BlockStructure, ElementCounts, IfcState, Interaction,
-    Invalidation, NodeTree, OutOfFlowState, PaintDamage, PaintFeatures, PendingImages, ScrollState,
+    A11yChanges, Animations, AtomicInlineCaches, BlockStructure, ElementCounts, IfcState,
+    Interaction, Invalidation, NodeTree, OutOfFlowState, PaintDamage, PaintFeatures, PendingImages,
+    RootScrollStyle, ScrollState, SnapEventKind, SnapEventRecord, SnapRecord,
 };
 pub use tree_scroll::SmoothScrollRequest;
 
 pub(crate) use ifc_measure::LineBaselines;
 pub(crate) use inline_measure::{measured_width_of, unbroken_min_content};
 pub(crate) use inline_spans::OutOfFlowMark;
-pub(crate) use node_struct::InputLineMetrics;
+pub(crate) use node_struct::{GeneratedBox, InputLineMetrics};
 pub(crate) use painted::unrounded_rect;
-pub(crate) use taffy_style::{body_taffy_overrides, display_contents_taffy_style};
+pub(crate) use taffy_style::{
+    anonymous_box_taffy_style, body_taffy_overrides, display_contents_taffy_style,
+    fixed_root_taffy_style, hidden_taffy_style, is_never_rendered_tag, measure_leaf_taffy_style,
+    text_leaf_taffy_style,
+};
 
 /// A node id inside `rinch-dom`: the packed bits of `rinch_core::dom::NodeId`
 /// (slot index in the low 32 bits, generation in the high 32; issue #723).

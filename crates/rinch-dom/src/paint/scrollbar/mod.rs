@@ -9,7 +9,7 @@
 //!
 //! * paint measured the **track** across the container's border box
 //!   (`layout.height - 2 * margin`), input across its **content** box
-//!   (`client_height - 4`). A 1px border is enough to separate them: measured
+//!   (then `client_height - 4`, `client_height` then the content box). A 1px border is enough to separate them: measured
 //!   live in `ui-zoo-desktop`, dragging that section's `overflow-x: auto`
 //!   sample 80px moved its thumb 80.74px — exactly `216 / 214`;
 //! * paint clamps a thumb to [`MIN_THUMB`] and input never knew, so a heavily
@@ -76,7 +76,7 @@ pub(crate) use overflow_abs::OverflowAbsolutes;
 
 /// How thick a thumb is drawn, in logical pixels.
 pub const THICKNESS: f64 = 6.0;
-/// How thick a `--rinch-scrollbar-width: thin` thumb is, in logical pixels.
+/// How thick a `scrollbar-width: thin` thumb is, in logical pixels.
 pub const THIN_THICKNESS: f64 = 4.0;
 /// The gap between a thumb and the container's edge, in logical pixels. Also
 /// the gap at each end of the track.
@@ -213,7 +213,7 @@ pub struct Scrollbars {
     pub vertical: Option<ScrollbarTrack>,
     pub horizontal: Option<ScrollbarTrack>,
     /// The thumb thickness at the requested scale — [`THICKNESS`], or
-    /// [`THIN_THICKNESS`] under `--rinch-scrollbar-width: thin`.
+    /// [`THIN_THICKNESS`] under `scrollbar-width: thin`.
     pub thickness: f64,
     /// [`MARGIN`] at the requested scale.
     pub margin: f64,
@@ -313,8 +313,9 @@ fn auto_thumb_color(color: Option<peniko::Color>) -> AlphaColor<Srgb> {
 /// the overflow was smaller than that — which is why it was rarely seen, not
 /// because components avoided it: the Drawer body, the FloatingPanel body,
 /// the Select dropdown, the menu-bar dropdowns and `Code` are all padded or
-/// bordered scroll regions. `DomScroll::client_height`/`client_width` and
-/// layout's `clamp_scroll_offsets` read it too. Prefer [`overflows`] when
+/// bordered scroll regions. Layout's `clamp_scroll_offsets` reads it too, and
+/// `DomScroll::client_height`/`client_width` add the padding to it: they
+/// answer the padding box, as a browser's `clientHeight` does (#3212). Prefer [`overflows`] when
 /// only the yes/no answer is wanted.
 pub fn visible_extents(tree: &NodeTree, node_id: RawNodeId) -> (f64, f64) {
     let Some(node) = tree.get(node_id) else {

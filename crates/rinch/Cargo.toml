@@ -25,7 +25,7 @@ log = "0.4"
 # named here directly so `rinch::font` builds without the desktop text stack —
 # on wasm32 too. Already in Cargo.lock through parley; no dependencies of its own.
 # From parley's fork at parley's rev (the workspace Cargo.toml), or it is a second copy.
-parlance = { version = "0.1", git = "https://github.com/joeleaver/parley-fork", rev = "3f0748fb598fc40ed09a7447f960c22f992e41f9", default-features = false }
+parlance = { version = "0.1", git = "https://github.com/joeleaver/parley-fork", rev = "a47151f2987d1fb508f3c8881ddb1ac410520a0d", default-features = false }
 
 # Spellchecking (#2862): the configuration `App::spellcheck` takes on every
 # target, and on the desktop the engine that marks text fields. Pure Rust; a
@@ -60,7 +60,6 @@ url = { version = "2", optional = true }
 
 # Optional features
 rinch-clipboard = { workspace = true, optional = true }
-tray-icon = { workspace = true, optional = true }
 
 # Platform-independent optional deps
 rinch-theme = { workspace = true, optional = true }
@@ -88,18 +87,23 @@ memory-stats = { version = "1.2", optional = true }
 # Accessibility (M7b) — `accesskit` core types are platform-neutral; the per-platform
 # adapter (`accesskit_unix` etc.) lives in the target tables below. Gated by `a11y`.
 accesskit = { version = "0.24", optional = true }
+# The window's accessibility tree from its DOM (#2737).
+rinch-a11y = { workspace = true, optional = true }
 softbuffer = { git = "https://github.com/rust-windowing/softbuffer", rev = "672d180", optional = true }
 
 [dev-dependencies]
+# Test-only: `a11y::tests` applies the window's updates to a consumer tree, as a
+# platform adapter does (the version accesskit_unix builds on).
+accesskit_consumer = "0.37"
 # Test-only: the headless DomDocument double, used by the new editor view's tests.
 rinch-core = { workspace = true, features = ["test-util"] }
 # Test-only: direct tree/text queries against RinchDocument (tests/main_thread/multi_context.rs).
 rinch-dom = { workspace = true }
-# Test-only: `app::component_radius_tests` loads the real theme variables, without
+# Test-only: `app::tests::component_radius_tests` loads the real theme variables, without
 # which every `var(--rinch-radius-*)` in the component CSS is invalid at
 # computed-value time and every radius reads 0.
 rinch-theme = { workspace = true }
-# Test-only: `app::text_context_menu_tests` observes what Cut/Copy put on the
+# Test-only: `app::tests::text_context_menu_tests` observes what Cut/Copy put on the
 # clipboard and preloads what Paste reads, through the in-memory backend.
 rinch-clipboard = { workspace = true, features = ["test-backend"] }
 # Test-only: `popup_backdrop_hit_tests` mounts a real `DropdownMenu` under its
@@ -108,14 +112,14 @@ rinch-clipboard = { workspace = true, features = ["test-backend"] }
 # the optional `components` feature: the test then runs under `cargo test -p
 # rinch` with no flags, which is how it will actually be run.
 rinch-components = { workspace = true }
-# Test-only: `app::click_link_tests` mounts a real `HtmlView` and clicks a
+# Test-only: `app::tests::click_link_tests` mounts a real `HtmlView` and clicks a
 # link inside the HTML it was given.
 rinch-html = { workspace = true }
-# Test-only: `app::stepper_state_709_tests` needs a `TablerIcon` to name a
+# Test-only: `app::tests::stepper_state_709_tests` needs a `TablerIcon` to name a
 # per-step icon with. The facade deliberately does not depend on this crate — the
 # icon enum is not in the prelude — so it is a dev-dependency.
 rinch-tabler-icons = { workspace = true }
-# Test-only: `app::graph_canvas_wheel_tests` drives the node-graph canvas's wheel
+# Test-only: `app::tests::graph_canvas_wheel_tests` drives the node-graph canvas's wheel
 # through the real desktop wheel path, without the optional `graph` feature (so
 # the test runs under `cargo test -p rinch` with no flags).
 rinch-graph-view = { workspace = true }
@@ -136,19 +140,9 @@ rinch = { path = ".", default-features = false, features = ["testing"] }
 vello = { workspace = true, optional = true, features = ["naga_ir"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Their `log` feature (#2531): without it both print their errors with
-# `eprintln!`, which panics when stderr is a closed pipe (a session that
-# ended), and a second panic while winit's Wayland state drops aborts the app.
-# With it the errors go through `log` to rinch's subscriber, which drops a
-# failed write. Already in Cargo.lock (winit's Wayland backend).
-wayland-backend = { version = "0.3", features = ["log"], optional = true }
-calloop-wayland-source = { version = "0.4", features = ["log"], optional = true }
-# Reading why the event loop could not be built (#2761, `shell/run_error.rs`):
-# its `ConnectError` (no compositor) and `WaylandError` (a connection that
-# broke). Already in Cargo.lock (winit's Wayland backend).
-wayland-client = { version = "0.31", optional = true }
 # `malloc_trim` after a GPU renderer compiles its shaders (#2468,
-# `gpu_init.rs`). Already in Cargo.lock.
+# `gpu_init.rs`), and the startup pages' release (#3295,
+# `startup_pages.rs`). Already in Cargo.lock.
 libc = { version = "0.2", optional = true }
 # The system font watch (#2537): inotify on the font directories, woken by an
 # eventfd, so an idle app makes no wake-ups for it. Already in Cargo.lock with
@@ -166,38 +160,67 @@ libc = { version = "0.2", optional = true }
 # this covers every rustix 1.x user linked with rinch (calloop, polling,
 # wayland-backend, …).
 rustix = { version = "1.1", features = ["fs", "event", "time", "use-libc-auxv"], optional = true }
-gtk = { version = "0.18", optional = true }
-ksni = { workspace = true, optional = true }
 # AT-SPI (D-Bus) accessibility adapter for Linux. Pulls zbus/atspi/async-io; only
 # compiled when the `a11y` feature is on. Windows/macOS adapters are a follow-up.
 accesskit_unix = { version = "0.22", optional = true }
-# X11 overlay hints (`WM_HINTS.input`, `_NET_WM_STATE_SKIP_TASKBAR`, #1519) that
-# winit has no API for, and global hotkeys' X11 grabs + XInput2 raw key events
-# (`global-hotkeys`, #1521). Already in the graph through winit-x11.
-# RandR: a monitor's CRTC rectangle, which winit's video mode gives unrotated
-# (a portrait monitor reads as landscape, #1884).
-x11rb = { version = "0.13", default-features = false, features = ["xfixes", "shape", "xinput", "xkb", "randr"], optional = true }
-# zbus for the Wayland GlobalShortcuts portal (`global-hotkeys`, #1521, see
-# hotkey/backend/portal.rs) and the freedesktop notification service
-# (`notifications`, #1522, see notification/backend/freedesktop.rs), each run
-# inside a current-thread tokio runtime on its own thread (right whether zbus
-# ends up in async-io or tokio mode). None adds a package to Cargo.lock. (tokio is the native optional
-# dependency beside rfd, so the feature builds it on every native platform; a Linux-only rename
-# of it does not survive a build that also has `gpu`: "depends on crate tokio
-# multiple times with different names".)
-zbus = { version = "5", default-features = false, features = ["async-io"], optional = true }
-futures-lite = { version = "2", optional = true }
 
 # Native file and message dialogs. The browser's message dialogs need no crate
 # and no feature (`dialogs::web`, #1821), and a browser file picker gives no
 # path (#1773).
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 rfd = { workspace = true, optional = true }
-# The GPU renderer, the notification and hotkey backends, and the runtime rfd's
-# portal dialogs run inside (`dialogs::portal_runtime`, #1526). Native only:
-# the workspace's tokio has `rt-multi-thread`, which tokio refuses on wasm, and
-# nothing in the browser build uses it, so `file-dialogs` still builds there.
+
+# tokio, only where rinch's code runs a runtime: the freedesktop D-Bus clients
+# on Linux and the BSDs (the colour-scheme portal reader of `windowing` #3277,
+# the notification, hotkey and tray-availability backends; #3723), and the runtime rfd's
+# portal dialogs run inside on Linux and the BSDs (`dialogs::portal_runtime`,
+# #1526). A feature's `dep:tokio` cannot be limited to a target, so the
+# dependency itself is: on macOS, Windows, Android and the browser no feature
+# builds tokio for rinch (#3395). Keep this cfg the union of the cfgs of the
+# code that names `tokio`, and declare tokio in no other table; a second
+# optional declaration would be enabled by the same `dep:tokio` everywhere.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 tokio = { workspace = true, optional = true }
+# The tray on Linux and the BSDs: the StatusNotifierItem service over D-Bus
+# (#3716 brought the BSDs to it; their desktops run the same SNI hosts).
+ksni = { workspace = true, optional = true }
+# Their `log` feature (#2531): without it both print their errors with
+# `eprintln!`, which panics when stderr is a closed pipe (a session that
+# ended), and a second panic while winit's Wayland state drops aborts the app.
+# With it the errors go through `log` to rinch's subscriber, which drops a
+# failed write. Already in Cargo.lock (winit's Wayland backend, which runs on
+# the BSDs as on Linux, #3723).
+wayland-backend = { version = "0.3", features = ["log"], optional = true }
+calloop-wayland-source = { version = "0.4", features = ["log"], optional = true }
+# Reading why the event loop could not be built (#2761, `shell/run_error.rs`):
+# its `ConnectError` (no compositor) and `WaylandError` (a connection that
+# broke), on Linux and the BSDs alike (#3723). Already in Cargo.lock
+# (winit's Wayland backend).
+wayland-client = { version = "0.31", optional = true }
+# The freedesktop notification backend joins the server's signals and its
+# owner changes into one stream in the bus's order (#3635), as zbus does
+# inside its own signal streams; the BSDs run the same service (#3723).
+# zbus's own dependency: adds nothing to Cargo.lock.
+ordered-stream = { version = "0.2", optional = true }
+# zbus for the Wayland GlobalShortcuts portal (`global-hotkeys`, #1521, see
+# hotkey/backend/portal.rs) and the freedesktop notification service or, in a
+# Flatpak, its portal (`notifications`, #1522/#3373, see
+# notification/backend/linux.rs), each run inside a current-thread tokio
+# runtime on its own thread (right whether zbus ends up in async-io or tokio
+# mode), the colour-scheme portal reader (`windowing`, #3277), and the tray's
+# availability check (`system-tray`, #3114, `tray::availability`): all of it
+# on Linux and the BSDs, whose desktops run the same D-Bus services (#3716,
+# #3723). None adds a package to Cargo.lock.
+zbus = { version = "5", default-features = false, features = ["async-io"], optional = true }
+futures-lite = { version = "2", optional = true }
+# X11 overlay hints (`WM_HINTS.input`, `_NET_WM_STATE_SKIP_TASKBAR`, #1519) that
+# winit has no API for, and global hotkeys' X11 grabs + XInput2 raw key events
+# (`global-hotkeys`, #1521). Already in the graph through winit-x11.
+# RandR: a monitor's CRTC rectangle, which winit's video mode gives unrotated
+# (a portrait monitor reads as landscape, #1884). The held-buttons query of a
+# drag's missed release (#381, `shell/held_buttons/x11.rs`, #3661). All of
+# it on Linux and the BSDs, where winit's X11 backend runs as well (#3723).
+x11rb = { version = "0.13", default-features = false, features = ["xfixes", "shape", "xinput", "xkb", "randr"], optional = true }
 
 # The browser: `wasm32-unknown-unknown`, not every `wasm32`. A WASI guest
 # (`wasm32-wasip1`) that embeds rinch's components runs inside a host that is
@@ -222,6 +245,8 @@ web-sys = { version = "0.3", features = [
     "console",
     # `rinch::window` (#1770): the page's resolution media query.
     "MediaQueryList",
+    # `rinch::color_scheme` (#3277): the page's `prefers-color-scheme` changing.
+    "MediaQueryListEvent",
     # `rinch::file` (#1771): the picker's hidden `<input type=file>` and the
     # `FileReader` a picked or dropped file is read with.
     "HtmlElement", "HtmlInputElement", "Node", "Event",
@@ -229,10 +254,15 @@ web-sys = { version = "0.3", features = [
     # `rinch::worker` (#1772): a Web Worker running the app's own module.
     "Worker", "WorkerOptions", "WorkerType", "MessageEvent", "ErrorEvent",
     "DedicatedWorkerGlobalScope", "BlobPropertyBag", "Url",
+    # `rinch::notification` in the browser (#3372): page notifications, and
+    # the service worker that shows them with action buttons.
+    "Notification", "NotificationOptions", "NotificationPermission",
+    "NotificationAction", "Navigator", "Location", "ServiceWorker",
+    "ServiceWorkerContainer", "ServiceWorkerRegistration", "ServiceWorkerState",
 ] }
 
-# `web-gpu` (#1768): the device acquisition is a promise, awaited in a task of
-# its own. Already in Cargo.lock (the dev-dependency below, and wgpu's `webgpu`).
+# `web-gpu` (#1768) and `notifications` (#3372): promises awaited in tasks of
+# their own. Already in Cargo.lock (the dev-dependency below, and wgpu's `webgpu`).
 wasm-bindgen-futures = { version = "0.4", optional = true }
 
 # Test-only: the browser tests under `tests/` that need `rinch` alone (no
@@ -241,9 +271,17 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 wasm-bindgen-test = "0.3"
 wasm-bindgen-futures = "0.4"
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Test-only: the live X11 hotkey test types through XTEST (`hotkey::backend::x11`).
+# Test-only: the live X11 hotkey test types through XTEST (`hotkey::backend::x11`),
+# and the held-buttons tests press buttons through it (`shell/held_buttons`,
+# Linux and the BSDs).
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dev-dependencies]
 x11rb = { version = "0.13", features = ["xinput", "xtest"] }
+# Test-only: the colour-scheme portal reader's fake portal (#3277) is told what
+# to announce over a tokio channel. The reader runs on the BSDs too (#3723).
+tokio = { workspace = true, features = ["sync"] }
+
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 # Test-only: the live activation-token test (`tests/it/activation_token_2501/`)
 # presses a key on a nested compositor, through wlroots' virtual keyboard
 # (`zwp_virtual_keyboard_v1`, protocols-misc) or KWin's fake input
@@ -268,6 +306,13 @@ libloading = "0.8"
 zbus = { version = "5", default-features = false, features = ["async-io"] }
 pollster = "0.4"
 
+# The tray on Windows and macOS (Linux and the BSDs use ksni, above). This
+# table leaves out the five targets its `libappindicator` backend is for;
+# it also admits Android, iOS and the browser, where `system-tray` builds it
+# for nothing, as before.
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd")))'.dependencies]
+tray-icon = { workspace = true, optional = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi", "Win32_Foundation", "Win32_UI_WindowsAndMessaging",
@@ -280,10 +325,17 @@ windows-sys = { version = "0.59", features = [
 ] }
 # Toast notifications (`notifications`, #1522): WinRT `Windows.UI.Notifications`
 # and the HKCU AppUserModelId registration. 0.62 is already in Cargo.lock.
+# A precision touchpad's scrolling through DirectManipulation (`windowing`,
+# #3658): the COM viewport, its event handlers (`implement`), the window
+# subclass and the pointer's type.
 windows = { version = "0.62", optional = true, features = [
     "UI_Notifications", "Data_Xml_Dom", "Foundation",
     "Win32_System_WinRT", "Win32_System_Registry", "Win32_Foundation", "Win32_Security",
+    "Win32_Graphics_DirectManipulation", "Win32_System_Com", "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
+# `windows`' `#[implement]` names this crate (#3658); 0.62 is in Cargo.lock.
+windows-core = { version = "0.62", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The non-activating panel's `becomesKeyOnlyIfNeeded` / `hidesOnDeactivate`
@@ -313,12 +365,21 @@ default = ["desktop", "gpu"]
 # Windows, input, the software and DOM renderers, the DOM menu bar: everything
 # a window needs, without the native menus. A layer-shell surface, a borderless
 # overlay or a game takes this one (with `gpu-renderer` for the GPU renderer),
-# and links no GTK and no libxdo on Linux (#2435).
+# and links no GTK on Linux and the BSDs (#2435).
 windowing = [
     "dep:rinch-dom", "dep:rinch-editable", "dep:parley",
     "dep:peniko", "dep:serde_json",
     "dep:winit",
     "dep:x11rb", "dep:objc2", "dep:rustix",
+    # Windows: a precision touchpad through DirectManipulation (#3658).
+    "dep:windows", "dep:windows-core",
+    # The desktop's colour scheme on Linux and the BSDs, from the XDG desktop portal over
+    # zbus in a current-thread tokio runtime of its own (#3277,
+    # `color_scheme::portal`). zbus is built on Linux and the BSDs only; all three are
+    # already in Cargo.lock.
+    "dep:zbus", "dep:futures-lite", "dep:tokio", "tokio/rt",
+    # The startup pages' release (#3295): dl_iterate_phdr, dlopen, madvise.
+    "dep:libc",
     "dep:wayland-backend", "dep:calloop-wayland-source", "dep:wayland-client",
     "dep:tracing-subscriber",
     "dep:png", "dep:base64", "dep:keyboard-types", "dep:url",
@@ -341,8 +402,9 @@ windowing = [
     "dep:rinch-words", "rinch-editable/word-dictionary",
 ]
 # The native menus, through muda: the menu bar a window wears on Windows and
-# macOS, and the menus a tray shows. On Linux muda links GTK 3 and libxdo, and
-# a window's menu is the DOM bar either way. Without this a `Menu` set on a
+# macOS, and the menus a tray shows. On Linux and the BSDs muda links GTK 3
+# (its backend there since muda 0.17.2, #3716), and a window's menu is the DOM
+# bar either way. Without this a `Menu` set on a
 # window is the DOM bar on every platform, with the same shortcuts and
 # callbacks (#2435).
 native-menus = ["windowing", "dep:muda"]
@@ -380,7 +442,7 @@ gpu-renderer = [
     "windowing",
     "dep:vello", "dep:wgpu", "dep:libc",
     "dep:rinch-renderer",
-    "dep:tokio", "dep:pollster", "dep:futures-util",
+    "dep:pollster", "dep:futures-util",
 ]
 # The GPU renderer on the full `desktop` build: the default.
 gpu = ["desktop", "gpu-renderer"]
@@ -420,14 +482,19 @@ embed = [
 ]
 # On Linux and the BSDs rfd's dialogs run inside a tokio runtime of rinch's own,
 # so they work whichever mode zbus is in (#1526, `dialogs::portal_runtime`).
-file-dialogs = ["rfd", "dep:tokio", "tokio/rt-multi-thread"]
+# The asynchronous dialogs are driven to their answer with pollster on a
+# thread of their own, so the event loop keeps running (#3146).
+file-dialogs = ["rfd", "dep:tokio", "tokio/rt-multi-thread", "dep:pollster"]
 clipboard = ["dep:rinch-clipboard"]
 # The tray's menus are muda's, so the tray brings the native menus with it.
-# zbus, tokio and futures-lite follow the tray's names on Linux (#3114,
-# `tray::availability`); ksni already brings zbus and tokio there.
+# zbus, tokio and futures-lite follow the tray's names on Linux and the BSDs
+# (#3114, `tray::availability`); ksni already brings zbus and tokio there.
+# tray-icon is built on Windows and macOS only (its target table).
 system-tray = [
-    "native-menus", "tray-icon", "gtk", "ksni",
+    "native-menus", "tray-icon", "ksni",
     "dep:zbus", "dep:futures-lite", "dep:tokio", "tokio/rt", "tokio/sync",
+    # The ksni services' runtime (`tray::runtime`, #3115).
+    "tokio/rt-multi-thread",
 ]
 memory-profile = ["memory-stats"]
 theme = ["dep:rinch-theme", "rinch-core/theme"]
@@ -446,11 +513,13 @@ video = ["dep:rinch-video"]
 # Node-and-wire editors: the graph model and canvas (docs/design/node-graph.md).
 graph = ["dep:rinch-graph-view"]
 image-network = ["dep:rinch-http"]
-# Editor accessibility (M7b): derive an accesskit TreeUpdate from EditorState and
-# push it through a per-platform adapter. Linux uses accesskit_unix (AT-SPI); other
-# desktop platforms fall back to a no-op bridge until their adapters land. Implies
+# Accessibility (#2737, the editor's since M7b): each window's AccessKit tree, from
+# its DOM (rinch-a11y) with the editors' trees merged in, through a per-platform
+# adapter, built only while an assistive technology listens. Linux uses
+# accesskit_unix (AT-SPI); other desktop platforms get a no-op adapter until theirs
+# land. Implies
 # `windowing`, not `desktop`: nothing of it needs the native menus (#2435).
-a11y = ["windowing", "rinch-editor-core/a11y", "dep:accesskit", "dep:accesskit_unix"]
+a11y = ["windowing", "rinch-editor-core/a11y", "dep:accesskit", "dep:accesskit_unix", "dep:rinch-a11y"]
 # Derive serde on the editor's durable wire shape (DocNode / BlockData).
 serde = ["rinch-editor-core/serde"]
 # Collaborative editing (M9): the Step↔CRDT adapter (yrs), wired into `EditorHandle`
@@ -464,10 +533,13 @@ collaboration = ["windowing", "rinch-editor-view/collaboration"]
 # freedesktop D-Bus service on Linux, WinRT toasts on Windows,
 # UserNotifications on macOS. Off by default; implies no windowing.
 notifications = [
-    "dep:zbus", "dep:futures-lite",
+    "dep:zbus", "dep:futures-lite", "dep:ordered-stream",
     "dep:tokio", "tokio/rt", "tokio/sync",
     "dep:windows",
     "dep:objc2", "dep:block2",
+    # The browser backend awaits the permission and service-worker promises
+    # (#3372).
+    "dep:wasm-bindgen-futures",
 ]
 # System-wide hotkeys with press/release (`rinch::hotkey`, issue #1521): Windows
 # low-level hook + RegisterHotKey, macOS Carbon hot keys + CGEventTap, X11
@@ -566,10 +638,10 @@ required-features = ["windowing"]
 # docs/internals/ci.md "Tests of what changed"). `changed_crates.py` fails
 # the job when a source reads outside the package without an entry here.
 [package.metadata.ci.reads]
-"src/app/editor_spellcheck_tests.rs" = ["crates/rinch-spell/tests/fixtures/"]
+"src/app/tests/editor_spellcheck_tests.rs" = ["crates/rinch-spell/tests/fixtures/"]
 "src/app/inline_box_hit_2618_tests.rs" = ["crates/rinch-dom/tests/support/inline_geom_2616.rs"]
-"src/app/spellcheck_menu_tests.rs" = ["crates/rinch-spell/tests/fixtures/"]
-"src/app/spellcheck_tests.rs" = ["crates/rinch-spell/tests/fixtures/"]
+"src/app/tests/spellcheck_menu_tests.rs" = ["crates/rinch-spell/tests/fixtures/"]
+"src/app/tests/spellcheck_tests.rs" = ["crates/rinch-spell/tests/fixtures/"]
 "src/font/ink/tests.rs" = ["crates/rinch-dom/assets/fonts/ink-test/"]
 "src/hotkey/tests.rs" = ["Cargo.lock"]
 # The test binary's own target directory, where it finds its probe.
@@ -578,11 +650,16 @@ required-features = ["windowing"]
 "tests/it/focus_race_2731/mod.rs" = ["target/"]
 "tests/it/input_region_2741/mod.rs" = ["target/"]
 "tests/it/support/layer_probe.rs" = ["target/"]
+# The workspace manifest's muda requirement (#3716).
+"tests/it/tray_backends_3716.rs" = ["Cargo.toml"]
+# The release tier's GPU job, which must name every gpu_ module (#3625).
+"tests/it/main.rs" = [".github/workflows/release.yml"]
 # rinch-dom's shared test tables and fonts, run here on the GPU.
 "tests/it/gpu_backdrop_2719.rs" = ["crates/rinch-dom/tests/support/backdrop_2719_chrome.rs"]
 "tests/it/gpu_border_dashes_2371.rs" = ["crates/rinch-dom/tests/support/border_dashes_2371.rs"]
 "tests/it/gpu_border_edges_2344.rs" = ["crates/rinch-dom/tests/support/border_edges_2344.rs"]
 "tests/it/gpu_box_snap_2368.rs" = ["crates/rinch-dom/tests/support/box_snap_2368.rs"]
+"tests/it/gpu_colr_glyphs_3153.rs" = ["crates/rinch-dom/assets/fonts/colr-test/RinchColrTest.ttf"]
 "tests/it/gpu_conic_gradient_2719.rs" = ["crates/rinch-dom/tests/support/conic_gradient_2719.rs"]
 "tests/it/gpu_faux_bold_2296.rs" = ["crates/rinch-dom/assets/fonts/Inter-Regular.ttf"]
 "tests/it/gpu_glyph_atlas_2286.rs" = ["crates/rinch-dom/assets/fonts/Inter-Regular.ttf", "crates/rinch-dom/assets/fonts/NotoColorEmoji-U1F600.ttf"]

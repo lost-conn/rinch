@@ -101,6 +101,10 @@ pub struct App<F, M = NoMenuBar> {
     pub(crate) props: WindowProps,
     pub(crate) title: Option<String>,
     pub(crate) size: Option<(u32, u32)>,
+    /// [`min_size`](App::min_size) / [`max_size`](App::max_size), held
+    /// apart and applied over [`props`](Self::props) as `size` is.
+    pub(crate) min_size: Option<(f32, f32)>,
+    pub(crate) max_size: Option<(f32, f32)>,
     pub(crate) theme: Option<ThemeProviderProps>,
     /// Faces the build carries, in the order they were added. Not an `Option`:
     /// "no bundled fonts" and "an empty list of them" are the same startup.
@@ -130,9 +134,15 @@ pub struct App<F, M = NoMenuBar> {
     /// See [`title_tooltips`](App::title_tooltips).
     #[cfg(feature = "windowing")]
     pub(crate) title_tooltips: bool,
+    /// See [`startup_focus_ring`](App::startup_focus_ring).
+    #[cfg(feature = "windowing")]
+    pub(crate) startup_focus_ring: bool,
     /// See [`font_warmup`](App::font_warmup).
     #[cfg(feature = "windowing")]
     pub(crate) font_warmup: crate::font::FontWarmup,
+    /// See [`release_startup_pages`](App::release_startup_pages).
+    #[cfg(feature = "windowing")]
+    pub(crate) release_startup_pages: bool,
     /// See [`smooth_wheel_scroll`](App::smooth_wheel_scroll).
     #[cfg(feature = "windowing")]
     pub(crate) smooth_wheel_scroll: bool,
@@ -149,6 +159,10 @@ pub struct App<F, M = NoMenuBar> {
     /// winit (and a bundle's `Info.plist`).
     #[cfg(feature = "windowing")]
     pub(crate) activation_policy: Option<crate::shell::activation::ActivationPolicy>,
+    /// See [`max_animation_rate`](App::max_animation_rate) and
+    /// [`animate_while_hidden`](App::animate_while_hidden).
+    #[cfg(any(feature = "windowing", feature = "android"))]
+    pub(crate) animation: crate::animation_policy::AnimationSettings,
     /// See [`text_rasterization`](App::text_rasterization).
     #[cfg(any(feature = "windowing", feature = "android"))]
     pub(crate) text_rasterization: crate::text_rasterization::TextRasterization,
@@ -156,6 +170,10 @@ pub struct App<F, M = NoMenuBar> {
     /// `RINCH_GPU_AA` and the default.
     #[cfg(feature = "gpu-renderer")]
     pub(crate) gpu_antialiasing: Option<crate::gpu_antialiasing::GpuAntialiasing>,
+    /// See [`gpu_preference`](App::gpu_preference); `None` leaves it to
+    /// `RINCH_GPU_PREFERENCE` and the default.
+    #[cfg(feature = "gpu-renderer")]
+    pub(crate) gpu_preference: Option<crate::GpuPreference>,
     #[cfg(feature = "gpu-renderer")]
     pub(crate) gpu: Option<crate::shell::desktop::GpuInit>,
     /// Whether a web build was given a menu bar — see [`NoMenuBar`].
@@ -209,6 +227,8 @@ where
             props: WindowProps::default(),
             title: None,
             size: None,
+            min_size: None,
+            max_size: None,
             theme: None,
             fonts: Vec::new(),
             font_defaults: None,
@@ -229,7 +249,11 @@ where
             #[cfg(feature = "windowing")]
             title_tooltips: true,
             #[cfg(feature = "windowing")]
+            startup_focus_ring: true,
+            #[cfg(feature = "windowing")]
             font_warmup: crate::font::FontWarmup::AfterFirstFrame,
+            #[cfg(feature = "windowing")]
+            release_startup_pages: true,
             #[cfg(feature = "windowing")]
             smooth_wheel_scroll: true,
             #[cfg(feature = "windowing")]
@@ -241,9 +265,13 @@ where
             #[cfg(feature = "windowing")]
             activation_policy: None,
             #[cfg(any(feature = "windowing", feature = "android"))]
+            animation: Default::default(),
+            #[cfg(any(feature = "windowing", feature = "android"))]
             text_rasterization: Default::default(),
             #[cfg(feature = "gpu-renderer")]
             gpu_antialiasing: None,
+            #[cfg(feature = "gpu-renderer")]
+            gpu_preference: None,
             #[cfg(feature = "gpu-renderer")]
             gpu: None,
             menu_bar: PhantomData,
@@ -254,11 +282,7 @@ where
 mod launch;
 #[cfg(all(
     feature = "windowing",
-    any(
-        target_os = "linux",
-        target_os = "windows",
-        not(feature = "native-menus")
-    )
+    any(freedesktop, target_os = "windows", not(feature = "native-menus"))
 ))]
 pub(crate) mod menu_bar;
 mod render_options;
@@ -267,11 +291,7 @@ mod window_options;
 #[cfg(all(
     test,
     feature = "windowing",
-    any(
-        target_os = "linux",
-        target_os = "windows",
-        not(feature = "native-menus")
-    )
+    any(freedesktop, target_os = "windows", not(feature = "native-menus"))
 ))]
 mod menu_bar_2435_tests;
 
@@ -305,8 +325,8 @@ pub struct WebParts<F> {
 #[cfg(feature = "windowing")]
 pub(crate) struct Startup<F> {
     pub(crate) component: F,
-    /// Window props with `title` / `size` folded in and the borderless resize
-    /// inset armed.
+    /// Window props with `title` / `size` / `min_size` / `max_size` folded in
+    /// and the borderless resize inset armed.
     pub(crate) props: WindowProps,
     /// The theme to install — the default when none was configured, which is
     /// what makes components visible out of the box.
@@ -332,8 +352,12 @@ pub(crate) struct Startup<F> {
     pub(crate) windowless: bool,
     /// See [`App::title_tooltips`].
     pub(crate) title_tooltips: bool,
+    /// See [`App::startup_focus_ring`].
+    pub(crate) startup_focus_ring: bool,
     /// See [`App::font_warmup`].
     pub(crate) font_warmup: crate::font::FontWarmup,
+    /// See [`App::release_startup_pages`].
+    pub(crate) release_startup_pages: bool,
     /// See [`App::smooth_wheel_scroll`].
     pub(crate) smooth_wheel_scroll: bool,
     /// See [`App::devtools`].
@@ -344,37 +368,61 @@ pub(crate) struct Startup<F> {
     pub(crate) vsync: Option<bool>,
     /// See [`App::activation_policy`].
     pub(crate) activation_policy: Option<crate::shell::activation::ActivationPolicy>,
+    /// See [`App::max_animation_rate`] and [`App::animate_while_hidden`].
+    pub(crate) animation: crate::animation_policy::AnimationSettings,
     /// See [`App::text_rasterization`].
     pub(crate) text_rasterization: crate::text_rasterization::TextRasterization,
     /// See [`App::gpu_antialiasing`].
     #[cfg(feature = "gpu-renderer")]
     pub(crate) gpu_antialiasing: Option<crate::gpu_antialiasing::GpuAntialiasing>,
+    /// See [`gpu_preference`](App::gpu_preference); `None` leaves it to
+    /// `RINCH_GPU_PREFERENCE` and the default.
+    #[cfg(feature = "gpu-renderer")]
+    pub(crate) gpu_preference: Option<crate::GpuPreference>,
     #[cfg(feature = "gpu-renderer")]
     pub(crate) gpu: Option<crate::shell::desktop::GpuInit>,
 }
 
-/// Fold the builder's `title` / `size` overrides into the window props, and
-/// arm the borderless resize handles.
+/// The builder's window settings held apart from [`App::window_props`]:
+/// [`App::title`], [`App::size`], [`App::min_size`] and [`App::max_size`].
+/// `None` leaves the props' own value.
+#[cfg(feature = "windowing")]
+#[derive(Debug, Default)]
+pub(crate) struct WindowOverrides {
+    pub(crate) title: Option<String>,
+    pub(crate) size: Option<(u32, u32)>,
+    pub(crate) min_size: Option<(f32, f32)>,
+    pub(crate) max_size: Option<(f32, f32)>,
+}
+
+/// Fold the builder's overrides ([`WindowOverrides`]) into the window props,
+/// and arm the borderless resize handles.
 ///
 /// Pure, and the only place the precedence rule lives: an explicit
-/// [`App::title`] / [`App::size`] beats whatever [`App::window_props`] carried,
-/// in either call order. Losing a title to a later `window_props` would be
-/// silent — the window would just open named "Rinch Window".
+/// [`App::title`] / [`App::size`] / [`App::min_size`] / [`App::max_size`]
+/// beats whatever [`App::window_props`] carried, in either call order.
+/// Losing a title to a later `window_props` would be silent — the window
+/// would just open named "Rinch Window".
 ///
 /// Desktop-only: Android draws into the Activity's surface, so it has no window
 /// props to resolve.
 #[cfg(feature = "windowing")]
 pub(crate) fn resolve_window_props(
     mut props: WindowProps,
-    title: Option<String>,
-    size: Option<(u32, u32)>,
+    overrides: WindowOverrides,
 ) -> WindowProps {
-    if let Some(title) = title {
+    if let Some(title) = overrides.title {
         props.title = title;
     }
-    if let Some((width, height)) = size {
+    if let Some((width, height)) = overrides.size {
         props.width = width;
         props.height = height;
+    }
+    if let Some(min) = overrides.min_size {
+        props.min_size = Some(min);
+    }
+    if let Some(max) = overrides.max_size {
+        props.max_size = Some(max);
     }
     // Borderless windows have no native resize handles, so arm the custom ones
     // unless the app opted out by setting an inset itself.

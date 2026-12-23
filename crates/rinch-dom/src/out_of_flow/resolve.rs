@@ -7,20 +7,20 @@
 use super::place::replace_all;
 use super::size::{
     apply_out_of_flow_size_overrides, copy_baked_fields, fit_in_layout_parent,
-    fits_from_static_position, same_baked_fields, unbake,
+    fits_from_static_position, same_baked_fields, sizes_from_static_position, unbake,
 };
-use super::static_position::{StaticAnchor, static_anchor};
+use super::static_anchor::{StaticAnchor, static_anchors};
 use super::{ContainingBox, OutOfFlowKind, has_inline_containing_block, out_of_flow_kind};
 use crate::RinchDocument;
 use crate::computed_style::PositionValue;
-use crate::node::RawNodeId;
+use crate::node::{OverrideSource, RawNodeId};
 
 impl RinchDocument {
     /// Bring every absolute box that is **shrunk to fit from its static
     /// position** (#1404; `OutOfFlowState::abs_static_fits`, the ones the read-back
     /// placed) into agreement with where that position is now: the box's
     /// room is what that position leaves of its containing block
-    /// ([`static_anchor`]). Returns whether any Taffy style was
+    /// ([`static_anchors`]). Returns whether any Taffy style was
     /// rewritten; the caller then goes round — compute, read-back, lines.
     ///
     /// Called once the lines are built, because that is when the position is
@@ -51,17 +51,26 @@ impl RinchDocument {
             .add(crate::perf::Counter::AbsBoxesVisited, fits.len() as u64);
         let mut changed = false;
         for &(id, kind) in &fits {
-            let statics = fits_from_static_position(&self.tree.nodes[id].computed_style);
-            let anchor = if statics {
-                match static_anchor(&mut self.tree, id, kind) {
-                    Some(anchor) => anchor,
+            let cs = &self.tree.nodes[id].computed_style;
+            let (statics_x, statics_y) = match kind {
+                Some(_) => sizes_from_static_position(cs),
+                None => (fits_from_static_position(cs), false),
+            };
+            let (anchor, anchor_y) = if statics_x || statics_y {
+                match static_anchors(&mut self.tree, id, kind) {
+                    Some((x, y)) => (
+                        if statics_x { x } else { StaticAnchor::EDGE },
+                        if statics_y { y } else { StaticAnchor::EDGE },
+                    ),
                     None => continue,
                 }
             } else {
-                StaticAnchor::EDGE
+                (StaticAnchor::EDGE, StaticAnchor::EDGE)
             };
             let node = &self.tree.nodes[id];
-            let moved = !node.rare_layout().abs_static_anchor.same(anchor);
+            let rare = node.rare_layout();
+            let moved =
+                !rare.abs_static_anchor.same(anchor) || !rare.abs_static_anchor_y.same(anchor_y);
             // A box resolved against a block Taffy does not know is kept in
             // step with that block's size by the bake sites and
             // `resolve_ancestor_absolutes`, which read the offset: only a
@@ -71,7 +80,7 @@ impl RinchDocument {
             if kind.is_some() && !moved {
                 continue;
             }
-            let Some(taffy_id) = node.taffy_id else {
+            let Some(taffy_id) = self.tree.taffy.taffy_of_node(node.id) else {
                 continue;
             };
             // Neither has a size built from its computed values.
@@ -79,6 +88,7 @@ impl RinchDocument {
                 continue;
             }
             self.tree.nodes[id].set_rare_layout(|r| &mut r.abs_static_anchor, anchor);
+            self.tree.nodes[id].set_rare_layout(|r| &mut r.abs_static_anchor_y, anchor_y);
             let node = &self.tree.nodes[id];
             let Ok(current) = self.tree.taffy.style(taffy_id) else {
                 continue;
@@ -94,8 +104,11 @@ impl RinchDocument {
                 }
                 None => fit_in_layout_parent(&self.tree, node, &mut next),
             }
-            if next.size != current.size {
-                let _ = self.tree.taffy.set_style(taffy_id, next);
+            if !same_baked_fields(&next, current) {
+                let _ = self
+                    .tree
+                    .taffy
+                    .override_style(taffy_id, OverrideSource::OutOfFlow, next);
                 // The root compute does not reach a box inside an atomic
                 // inline (#661).
                 self.mark_atomic_inline_dirty(id);
@@ -170,7 +183,7 @@ impl RinchDocument {
                 continue;
             }
             let node = &self.tree.nodes[id];
-            let Some(taffy_id) = node.taffy_id else {
+            let Some(taffy_id) = self.tree.taffy.taffy_of_node(node.id) else {
                 continue;
             };
             // Neither has a size built from its computed values to compare.
@@ -245,7 +258,10 @@ impl RinchDocument {
                 self.tree.out_of_flow.ancestor_absolutes.remove(&id);
             }
             if let Some(full) = rewritten {
-                let _ = self.tree.taffy.set_style(taffy_id, full);
+                let _ = self
+                    .tree
+                    .taffy
+                    .override_style(taffy_id, OverrideSource::OutOfFlow, full);
                 // The root compute does not reach a box inside an atomic
                 // inline (#661).
                 self.mark_atomic_inline_dirty(id);

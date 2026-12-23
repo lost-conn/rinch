@@ -4,22 +4,48 @@ use std::sync::OnceLock;
 
 use super::{Backend, NotificationError};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "macos",
+    all(test, not(all(target_arch = "wasm32", target_os = "unknown")))
+))]
+pub(crate) mod apple_actions;
+#[cfg(any(
+    target_os = "macos",
+    all(test, not(all(target_arch = "wasm32", target_os = "unknown")))
+))]
+pub(crate) mod apple_pending;
+#[cfg(freedesktop)]
+pub(crate) mod click_tokens;
+#[cfg(freedesktop)]
 pub(crate) mod freedesktop;
+#[cfg(freedesktop)]
+mod freedesktop_ids;
+#[cfg(freedesktop)]
+pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(windows, test))]
+#[cfg(freedesktop)]
+pub(crate) mod portal;
+#[cfg(any(
+    windows,
+    all(test, not(all(target_arch = "wasm32", target_os = "unknown")))
+))]
 pub(crate) mod toast_xml;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) mod web;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod web_worker;
 #[cfg(windows)]
 mod windows;
 
 static BACKEND: OnceLock<Result<Box<dyn Backend>, NotificationError>> = OnceLock::new();
 
 fn start() -> Result<Box<dyn Backend>, NotificationError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(freedesktop)]
     {
-        Ok(Box::new(freedesktop::FreedesktopBackend::start(
+        Ok(Box::new(linux::LinuxBackend::start(
             None,
+            linux::Route::from_env(),
             super::main_thread_sink(),
         )?))
     }
@@ -35,7 +61,16 @@ fn start() -> Result<Box<dyn Backend>, NotificationError> {
             super::main_thread_sink(),
         )?))
     }
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        Ok(Box::new(web::WebBackend))
+    }
+    #[cfg(not(any(
+        freedesktop,
+        windows,
+        target_os = "macos",
+        all(target_arch = "wasm32", target_os = "unknown")
+    )))]
     {
         Err(NotificationError::Unsupported(format!(
             "no notification backend for {}",

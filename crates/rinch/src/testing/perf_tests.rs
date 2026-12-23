@@ -21,7 +21,7 @@ use rinch_core::dom::RenderScope;
 use rinch_dom::perf::{Counter, FrameStats};
 
 use super::{HarnessWork, TestApp};
-use crate::app::perf_expect::expect_frame;
+use crate::app::tests::perf_expect::expect_frame;
 
 /// A window with a button and a box whose width a signal sets. No text, so
 /// no number depends on the host's fonts.
@@ -101,11 +101,10 @@ fn a_single_window_turn_does_what_it_did() {
 }
 
 const IDLE: [(Counter, u64); 0] = [];
-const WRITE: [(Counter, u64); 21] = [
+const WRITE: [(Counter, u64); 18] = [
     (Counter::StyleResolves, 1),
     (Counter::ElementsCascaded, 1),
     (Counter::StyleNodesVisited, 1),
-    (Counter::StyleInvalidations, 1),
     (Counter::TaffyStyleSyncs, 1),
     (Counter::TaffyStyleChanges, 1),
     (Counter::LayoutResolves, 1),
@@ -119,16 +118,13 @@ const WRITE: [(Counter, u64); 21] = [
     (Counter::PaintNodesVisited, 5),
     (Counter::StackingOrderBuilds, 1),
     (Counter::ClipMasks, 1),
-    (Counter::ClipMaskPx, 1892),
-    (Counter::PaintSurfaceAllocs, 1),
     (Counter::EffectRuns, 1),
     (Counter::SignalNotifies, 1),
 ];
-const CLICK: [(Counter, u64); 24] = [
+const CLICK: [(Counter, u64); 22] = [
     (Counter::StyleResolves, 1),
     (Counter::ElementsCascaded, 1),
     (Counter::StyleNodesVisited, 1),
-    (Counter::StyleInvalidations, 1),
     (Counter::TaffyStyleSyncs, 1),
     (Counter::TaffyStyleChanges, 1),
     (Counter::LayoutResolves, 1),
@@ -142,7 +138,6 @@ const CLICK: [(Counter, u64); 24] = [
     (Counter::PaintNodesVisited, 5),
     (Counter::StackingOrderBuilds, 4),
     (Counter::ClipMasks, 1),
-    (Counter::ClipMaskPx, 2112),
     (Counter::HitTests, 4),
     (Counter::HitTestNodesVisited, 16),
     (Counter::HitExtentsComputed, 8),
@@ -167,13 +162,19 @@ fn an_open_childs_part_of_a_turn_is_counted() {
     assert_eq!(app.child_turns, before + 1);
 }
 
-/// The harness's own work for a pump after a signal write.
+/// The harness's own work for a pump after a signal write: the wake asks for
+/// the frame, whose layout comes before `AboutToWait`, as winit delivers the
+/// redraw before `about_to_wait` (#3256). It was `0` while `AboutToWait` ran
+/// first and resolved the write itself; the document's own counters (`WRITE`)
+/// are the same either way.
 const WRITE_WORK: HarnessWork = HarnessWork {
     about_to_waits: 1,
-    layouts: 0,
+    layouts: 1,
 };
-/// The harness's own work for a click.
+/// The harness's own work for a click: its layout is the frame's, before
+/// `AboutToWait`, as for `WRITE_WORK` (#3256; it was `0`, the document's own
+/// counters unchanged).
 const CLICK_WORK: HarnessWork = HarnessWork {
     about_to_waits: 3,
-    layouts: 0,
+    layouts: 1,
 };

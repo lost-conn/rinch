@@ -11,6 +11,9 @@
 //! scope (trailing `<body>` children the reconciler never touches) and are torn
 //! down through the [focus arbiter](super::RinchApp::set_focus_target): the popup
 //! is open exactly when `focus_target == FocusTarget::Select(_)`.
+//!
+//! The open list's keyboard (highlight, type-ahead, scrolling the highlight
+//! into view) is in [`super::select_keys`].
 
 use super::*;
 use rinch_core::dom::NodeId;
@@ -22,7 +25,7 @@ const ROW_HEIGHT_ESTIMATE: f32 = 30.0;
 /// Cap on popup height; longer lists scroll.
 const MAX_POPUP_HEIGHT: f32 = 260.0;
 /// Type-ahead buffer resets after this idle gap.
-const TYPEAHEAD_RESET_MS: u128 = 900;
+pub(super) const TYPEAHEAD_RESET_MS: u128 = 900;
 
 /// The open native-`<select>` popup: the app-created DOM nodes plus keyboard
 /// highlight/type-ahead state. Index-aligned vectors mirror the resolved options.
@@ -423,8 +426,9 @@ impl RinchApp {
     ///
     /// Separate from [`Self::close_select_popup`] because only two of the four
     /// close paths want it: committing an option and Escape return to the
-    /// control, while opening *another* popup and clicking **outside**
-    /// deliberately do not — an outside click belongs to whatever it landed on.
+    /// control, while opening *another* popup and a press **outside** do not:
+    /// an outside press goes on to the page, which focuses what it lands on,
+    /// the select itself included (`handle_open_select_press`, #3444, #3457).
     ///
     /// Without this the keyboard route stranded Tab (issue #437, and a
     /// regression that route introduced). `focus_element` sets both
@@ -447,7 +451,7 @@ impl RinchApp {
     /// Refuses a control that vanished or was disabled while the popup was
     /// open — a change handler that disables the select it just committed must
     /// not be handed the keyboard back (issue #315).
-    fn focus_select_control(&mut self, select_id: u64) {
+    pub(super) fn focus_select_control(&mut self, select_id: u64) {
         let ok = self.doc.as_ref().is_some_and(|doc| {
             let d = doc.borrow();
             d.tree.get(select_id).is_some() && !Self::node_is_disabled_in_tree(&d.tree, select_id)
@@ -466,14 +470,32 @@ impl RinchApp {
         self.scene_dirty = true;
     }
 
-    /// Handle a click while a popup is open. Returns `true` (the click is always
-    /// consumed while open — the backdrop is modal).
+    /// A press while the popup is open, ahead of every other press handling.
+    /// Returns `true` when the popup consumed it.
     ///
-    /// Only the **primary** button picks an option (issue #1111): a right or
-    /// middle press on the list is consumed and leaves it open, as a browser's
-    /// list ignores them. A press **outside** the list dismisses it whatever the
-    /// button — a browser takes a transient popup down on any press elsewhere.
-    pub(super) fn handle_open_select_click(
+    /// A press on the list is the popup's. Only the **primary** button picks
+    /// an option (issue #1111): a right or middle press on the list is
+    /// consumed and leaves it open, as a browser's list ignores them.
+    ///
+    /// A primary press on the list's scrollbar is not consumed either, and
+    /// leaves the list open: it goes on to the `MouseDown` arm's scrollbar
+    /// branch, which grabs the thumb or jumps the list.
+    ///
+    /// A press **outside** the list, whatever the button, closes it and is
+    /// *not* consumed: it goes on down the ordinary press path, so it focuses,
+    /// presses and clicks what it lands on (#3457). That is Chrome's order
+    /// (`WebFrameWidgetImpl::HandleMouseDown`): it cancels the page popup,
+    /// delivers the press to the page, and cancels the popup again if the
+    /// press re-opened the same one. The last step is
+    /// [`RinchApp::select_closed_by_press`]: a press on the `<select>` itself
+    /// closes its list and leaves the control focused, and does not open it
+    /// again. Measured in Chrome 159: a press on a button outside an open
+    /// select focuses the button and fires its click.
+    ///
+    /// The popup's nodes leave the tree and the document is laid out again
+    /// before this returns, so the rest of the press hits what is under the
+    /// backdrop, not the backdrop.
+    pub(super) fn handle_open_select_press(
         &mut self,
         x: f32,
         y: f32,
@@ -485,6 +507,7 @@ impl RinchApp {
             return false;
         };
         let panel_id = open.panel_id;
+        let select_id = open.select_id;
         let Some(doc) = self.doc.clone() else {
             return false;
         };
@@ -492,11 +515,20 @@ impl RinchApp {
         enum Hit {
             Option(usize),
             InsidePanel,
+            /// The list's own scrollbar, under a primary press.
+            PanelScrollbar,
             Outside,
         }
         let hit = {
             let d = doc.borrow();
+            // A long list scrolls (#474), and a primary press on its bar is
+            // the bar's — a grab or a jump, which the `MouseDown` arm's
+            // scrollbar branch runs — not a pick of the option under it.
+            let on_panel_bar = button == MouseButton::Left
+                && super::hit_testing::find_scrollbar_hit(&d.tree, x, y)
+                    .is_some_and(|bar| bar.node_id == panel_id);
             match self.shared_hit(&d, x, y) {
+                Some(_) if on_panel_bar => Hit::PanelScrollbar,
                 Some(hid) => {
                     let mut cur = Some(hid);
                     let mut result = Hit::Outside;
@@ -527,14 +559,23 @@ impl RinchApp {
                 if button == MouseButton::Left && !open.disabled.get(idx).copied().unwrap_or(true) {
                     self.commit_select(idx, vp_w, vp_h);
                 }
+                true
             }
-            Hit::InsidePanel => {} // click on the panel's own padding — keep open
+            Hit::InsidePanel => true, // the panel's own padding — keep open
+            // Not consumed, and the list stays open: the press goes on to the
+            // scrollbar branch.
+            Hit::PanelScrollbar => false,
             Hit::Outside => {
                 self.close_select_popup();
                 self.resolve_and_repaint(vp_w, vp_h);
+                // Every hit so far was memoised against the tree with the
+                // backdrop in it.
+                self.hit_memo.set(None);
+                self.select_closed_by_press = Some(select_id);
+                self.scene_dirty = true;
+                false
             }
         }
-        true
     }
 
     /// Commit option `index`: write the value back to the `<select>`, dispatch the
@@ -543,7 +584,7 @@ impl RinchApp {
     /// A **disabled** `<select>` commits nothing, and the guard lives here for
     /// the same reason [`Self::open_select_popup`]'s lives there: this is the
     /// one place a commit happens, so both routes to it — an option click via
-    /// `handle_open_select_click` and `Enter`/`Space` via `handle_select_key`
+    /// `handle_open_select_press` and `Enter`/`Space` via `handle_select_key`
     /// — are covered by the single check.
     ///
     /// The open-side guard cannot reach this case. It refuses to *build* a
@@ -557,12 +598,12 @@ impl RinchApp {
     /// application state" the first half was filed for.
     ///
     /// The orphaned popup is **dismissed** rather than left up. It can never
-    /// commit again, and its backdrop is modal (`handle_click`'s Phase -1
-    /// consumes every click while open), so leaving it would trap the pointer
+    /// commit again, and every press on its list is the popup's
+    /// (`handle_open_select_press`), so leaving it would trap the pointer
     /// against a control that is no longer listening. Focus is not handed back
     /// to the control either — [`Self::focus_select_control`] refuses a
     /// disabled one on the same rule.
-    fn commit_select(&mut self, index: usize, vp_w: f32, vp_h: f32) {
+    pub(super) fn commit_select(&mut self, index: usize, vp_w: f32, vp_h: f32) {
         let Some(open) = self.open_select.as_ref() else {
             return;
         };
@@ -625,261 +666,5 @@ impl RinchApp {
         self.focus_select_control(select_id);
         self.scene_dirty = true;
         self.resolve_and_repaint(vp_w, vp_h);
-    }
-
-    /// Route a key to the open popup. Returns `true` if the key was consumed
-    /// (every key is consumed while the popup is open, so typing doesn't leak to
-    /// the global handlers).
-    pub(super) fn handle_select_key(
-        &mut self,
-        key: KeyCode,
-        text: Option<&str>,
-        vp_w: f32,
-        vp_h: f32,
-    ) -> bool {
-        if self.open_select.is_none() {
-            return false;
-        }
-        match key {
-            KeyCode::Escape => {
-                // Escape returns to the closed control, browser-style — and
-                // gives Tab its anchor back (issue #437).
-                self.close_select_popup_returning_focus();
-                self.resolve_and_repaint(vp_w, vp_h);
-            }
-            KeyCode::Enter | KeyCode::Space => {
-                if let Some(open) = self.open_select.as_ref() {
-                    let idx = open.highlighted;
-                    if !open.disabled.get(idx).copied().unwrap_or(true) {
-                        self.commit_select(idx, vp_w, vp_h);
-                    }
-                }
-            }
-            KeyCode::ArrowDown => self.step_select_highlight(1, vp_w, vp_h),
-            KeyCode::ArrowUp => self.step_select_highlight(-1, vp_w, vp_h),
-            KeyCode::Home => self.jump_select_highlight(true, vp_w, vp_h),
-            KeyCode::End => self.jump_select_highlight(false, vp_w, vp_h),
-            _ => {
-                if let Some(t) = text
-                    && !t.is_empty()
-                    && t.chars().all(|c| !c.is_control())
-                {
-                    self.select_typeahead(t, vp_w, vp_h);
-                }
-                // Consume all other keys while open.
-            }
-        }
-        true
-    }
-
-    /// Move the highlight by `dir` (+1 down / -1 up) to the next enabled option.
-    fn step_select_highlight(&mut self, dir: isize, vp_w: f32, vp_h: f32) {
-        let Some(open) = self.open_select.as_ref() else {
-            return;
-        };
-        let n = open.option_ids.len() as isize;
-        let mut i = open.highlighted as isize;
-        loop {
-            let next = i + dir;
-            if next < 0 || next >= n {
-                return; // no wrap — stay put at the ends
-            }
-            i = next;
-            if !open.disabled.get(i as usize).copied().unwrap_or(false) {
-                break;
-            }
-        }
-        self.set_select_highlight(i as usize, vp_w, vp_h);
-    }
-
-    /// Highlight the first (`home`) or last enabled option.
-    fn jump_select_highlight(&mut self, home: bool, vp_w: f32, vp_h: f32) {
-        let Some(open) = self.open_select.as_ref() else {
-            return;
-        };
-        let n = open.option_ids.len();
-        let target = if home {
-            (0..n).find(|&i| !open.disabled[i])
-        } else {
-            (0..n).rev().find(|&i| !open.disabled[i])
-        };
-        if let Some(i) = target {
-            self.set_select_highlight(i, vp_w, vp_h);
-        }
-    }
-
-    /// Type-ahead: extend the buffer and jump to the first enabled option whose
-    /// label starts with it (case-insensitive). A single repeated letter cycles
-    /// through the options that start with that letter.
-    fn select_typeahead(&mut self, ch: &str, vp_w: f32, vp_h: f32) {
-        let now = rinch_core::timer::now();
-        let Some(open) = self.open_select.as_mut() else {
-            return;
-        };
-        let expired = open
-            .typeahead_at
-            .map(|t| now.duration_since(t).as_millis() > TYPEAHEAD_RESET_MS)
-            .unwrap_or(true);
-        if expired {
-            open.typeahead.clear();
-        }
-        open.typeahead.push_str(&ch.to_lowercase());
-        open.typeahead_at = Some(now);
-
-        let query = open.typeahead.clone();
-        let start = open.highlighted;
-        let n = open.labels.len();
-
-        // If the buffer is a single repeated char, advance to the next match;
-        // otherwise match from the current position.
-        let single_repeat =
-            query.len() >= 2 && query.chars().all(|c| c == query.chars().next().unwrap());
-        let (needle, from) = if single_repeat {
-            (query[..1].to_string(), (start + 1) % n)
-        } else {
-            (query.clone(), start)
-        };
-
-        let mut found = None;
-        for k in 0..n {
-            let i = (from + k) % n;
-            if open.disabled[i] {
-                continue;
-            }
-            if open.labels[i].to_lowercase().starts_with(&needle) {
-                found = Some(i);
-                break;
-            }
-        }
-        if let Some(i) = found {
-            self.set_select_highlight(i, vp_w, vp_h);
-        }
-    }
-
-    /// Move the highlight to option `index`, swapping the `data-highlighted`
-    /// attribute and scrolling it into view.
-    fn set_select_highlight(&mut self, index: usize, vp_w: f32, vp_h: f32) {
-        let Some(open) = self.open_select.as_mut() else {
-            return;
-        };
-        if index == open.highlighted || index >= open.option_ids.len() {
-            return;
-        }
-        let prev = open.option_ids[open.highlighted];
-        let next = open.option_ids[index];
-        open.highlighted = index;
-
-        if let Some(doc) = self.doc.clone() {
-            let mut d = doc.borrow_mut();
-            d.remove_attribute(NodeId(prev), "data-highlighted");
-            d.set_attribute(NodeId(next), "data-highlighted", "");
-        }
-        self.scene_dirty = true;
-        self.resolve_and_repaint(vp_w, vp_h);
-        self.scroll_highlight_into_view(vp_w, vp_h);
-    }
-
-    /// Scroll the panel so the highlighted option is visible.
-    fn scroll_highlight_into_view(&mut self, vp_w: f32, vp_h: f32) {
-        let Some(open) = self.open_select.as_ref() else {
-            return;
-        };
-        let (panel_id, opt_id) = (open.panel_id, open.option_ids[open.highlighted]);
-        let Some(doc) = self.doc.clone() else {
-            return;
-        };
-
-        let new_scroll = {
-            let d = doc.borrow();
-            let (Some(panel), Some(opt)) = (d.tree.get(panel_id), d.tree.get(opt_id)) else {
-                return;
-            };
-            // Option y is relative to the panel's content box; the panel clips to
-            // its own height minus padding.
-            let pad_top = panel.computed_style.padding_top.to_px();
-            let pad_bottom = panel.computed_style.padding_bottom.to_px();
-            let visible = panel.layout.height - pad_top - pad_bottom;
-            let scroll = panel.scroll_offset.1 as f32;
-            let opt_top = opt.layout.y;
-            let opt_bottom = opt_top + opt.layout.height;
-            if opt_top < scroll {
-                Some(opt_top)
-            } else if opt_bottom > scroll + visible {
-                Some(opt_bottom - visible)
-            } else {
-                None
-            }
-        };
-
-        if let Some(s) = new_scroll {
-            doc.borrow_mut()
-                .set_scroll_top(NodeId(panel_id), s.max(0.0) as f64);
-            self.scene_dirty = true;
-            self.resolve_and_repaint(vp_w, vp_h);
-        }
-    }
-
-    /// Re-sync the open popup's highlight with the model's resolved selection
-    /// (issue #757's "vice versa"). A script that writes an option's
-    /// `selected` attribute, or the select's own `value`, while the popup is
-    /// still open moves `resolve_select_model`'s answer; this is what makes
-    /// the popup follow it rather than freezing at whatever was selected when
-    /// it opened. Compares against [`OpenSelect::last_known_selected_index`],
-    /// not `highlighted` — see that field's doc for why.
-    ///
-    /// Called from the top of [`RinchApp::resolve_and_repaint`], ahead of its
-    /// short-circuit, so it runs on the next repaint after any such write —
-    /// including the one *within* `resolve_and_repaint` that a changed
-    /// `data-highlighted`/`data-selected` attribute itself triggers here,
-    /// which is why this function never calls `resolve_and_repaint` (or
-    /// anything that does): it just writes the attributes and marks the
-    /// scene dirty, the way `set_select_highlight`'s own writes would be
-    /// picked up by the *caller's* next repaint.
-    pub(super) fn sync_open_select_highlight_from_dom(&mut self) {
-        let Some((select_id, baseline)) = self
-            .open_select
-            .as_ref()
-            .map(|o| (o.select_id, o.last_known_selected_index))
-        else {
-            return;
-        };
-        let Some(doc) = self.doc.clone() else {
-            return;
-        };
-        let resolved = {
-            let d = doc.borrow();
-            resolve_select_model(&d.tree, select_id).selected_index
-        };
-        let Some(new_idx) = resolved else {
-            return;
-        };
-        if new_idx == baseline {
-            return;
-        }
-        let Some(open) = self.open_select.as_mut() else {
-            return;
-        };
-        open.last_known_selected_index = new_idx;
-        if new_idx >= open.option_ids.len() {
-            return;
-        }
-        let old_highlighted_id = open.option_ids[open.highlighted];
-        let old_selected_id = open.option_ids.get(baseline).copied();
-        let new_id = open.option_ids[new_idx];
-        open.highlighted = new_idx;
-
-        let mut d = doc.borrow_mut();
-        if old_highlighted_id != new_id {
-            d.remove_attribute(NodeId(old_highlighted_id), "data-highlighted");
-        }
-        if let Some(old_sel) = old_selected_id
-            && old_sel != new_id
-        {
-            d.remove_attribute(NodeId(old_sel), "data-selected");
-        }
-        d.set_attribute(NodeId(new_id), "data-highlighted", "");
-        d.set_attribute(NodeId(new_id), "data-selected", "");
-        drop(d);
-        self.scene_dirty = true;
     }
 }

@@ -372,8 +372,8 @@ relied on that asymmetry needs a real `z-index` now.
 ### Without native menus
 
 The native menus are the `native-menus` feature, which `desktop` turns on. On
-Linux muda links GTK 3 and libxdo, though a Linux window never shows a native
-menu, so an app that shows no OS menu bar (a layer-shell panel or dock, a
+Linux and the BSDs muda links GTK 3, though a window there never shows a
+native menu, so an app that shows no OS menu bar (a layer-shell panel or dock, a
 borderless overlay, a game) can leave it out (#2435):
 
 ```toml
@@ -382,8 +382,8 @@ rinch = { version = "…", default-features = false, features = ["windowing", "g
 
 `windowing` is `desktop` without `native-menus`, and `gpu-renderer` is the GPU
 renderer on it (`gpu` is `desktop` plus `gpu-renderer`). Such a build links no
-muda, and on Linux no GTK 3 and no libxdo; it needs neither `libgtk-3-dev` nor
-`libxdo-dev` to build.
+muda, and on Linux and the BSDs no GTK 3; it needs no `libgtk-3-dev` to
+build.
 
 The whole menu API stays: `Menu`, `MenuItem`, `App::menu`, shortcuts,
 callbacks, checkbox and radio items, `render_with_menu_bar` and
@@ -430,17 +430,53 @@ ContextMenu {
 }
 ```
 
-The `ContextMenu` component automatically:
-- Wires up the `oncontextmenu` handler on the target
-- Positions the dropdown at the click coordinates: it hangs from the pointer, or
-  stands on it when there is little room below, and starts at the pointer, or
-  ends there when its minimum width does not fit to the right
-- Closes on Escape and answers the arrow keys (see below)
-- Keeps it inside the window: a menu that would run past the bottom or right edge
-  is shifted back by its overflow, 4px from the edge, as native menus are; a menu
-  taller than the whole window starts 4px below the top and scrolls
-- Shows an invisible overlay for click-outside-to-close
-- Reuses `DropdownMenuItem` and `DropdownMenuDivider` for consistent styling
+The `ContextMenu` component behaves as Chrome's own context menu does (#2170),
+and each of these is a prop (see [Component Props › ContextMenu](component-props.md#contextmenu)):
+
+- A right press on the target opens it at the pointer. So do the menu key and
+  Shift+F10 with the focus on the target or inside it (`open_on_menu_key`), and
+  then the first item is focused; a pointer-opened menu focuses nothing, and the
+  arrow keys start from the first or last item.
+- It is placed by its measured size: it starts at the pointer, or ends there
+  when it only fits to the left; it hangs from the pointer, or stands on it when
+  it only fits above. A menu that fits on neither side is shifted back inside,
+  4px from the edge (`collision_padding`), and one taller than the window
+  scrolls.
+- Escape, an item, or a left press outside closes it; that press reaches nothing
+  under it. A right press elsewhere closes it and opens the menu of whatever is
+  there, at the new point (`reopen_on_context_click`).
+- It stacks above modals and notifications: `z-index: 400` from
+  `--rinch-context-menu-z-index`, or the `z_index` prop.
+- `on_open` can cancel an open; `on_close` hears every close; `opened_fn` makes
+  it controlled; `disabled` lets the right press go on to an outer menu.
+- It reuses `DropdownMenuItem`, `DropdownMenuDivider` and `DropdownMenuSub`.
+
+One menu can serve many rows: give it no target and open it from code with a
+`ContextMenuHandle`:
+
+```rust
+let menu = ContextMenuHandle::new();
+rsx! {
+    ContextMenu { handle: menu.clone(),
+        ContextMenuDropdown {
+            DropdownMenuItem { onclick: || rename(), "Rename" }
+        }
+    }
+    for row in rows() {
+        div {
+            key: row.id,
+            oncontextmenu: {
+                let menu = menu.clone();
+                move || {
+                    let ctx = get_click_context();
+                    menu.open_at(ctx.mouse_x, ctx.mouse_y);
+                }
+            },
+            {row.name.clone()}
+        }
+    }
+}
+```
 
 ### Submenus in rendered menus
 
@@ -499,7 +535,7 @@ do (`keyboard_nav`, on by default):
 
 | Key | Does |
 |-----|------|
-| ArrowDown / ArrowUp | Next / previous item of the menu the focus is in, wrapping (`loop_focus`). With the focus outside the menu (opened with the mouse), the first / last item |
+| ArrowDown / ArrowUp | Next / previous item of the menu the focus is in, wrapping (`loop_focus`). With the focus outside the menu (opened with the mouse), the first / last item. A `ContextMenu` opened from the keyboard starts with its first item focused |
 | Home / End | First / last item |
 | A letter or digit | Type-ahead (`typeahead`): the next item whose label starts with it; a single match is activated |
 | Enter / Space | Activate the focused item |
@@ -508,7 +544,15 @@ do (`keyboard_nav`, on by default):
 | Escape | Close the innermost open submenu, else the menu (`close_on_escape`); the focus goes back to where it was |
 
 A text field keeps its own keys: nothing is taken while one holds the focus.
-`on_key` is offered every key first, as an escape hatch.
+`on_key` is an escape hatch: it is offered each key press the menu would
+answer before the menu acts, and returning `true` consumes the key. That
+includes Escape: with `close_on_escape` on, the menu offers Escape to `on_key`
+and closes only when it returns `false`, so a hook can keep the menu open (to
+leave a mode inside it first, say). A key something earlier took never reaches
+it: the keyboard interceptor, the focused element's own `onkeydown` (a
+submenu's keys: ArrowRight/Enter/Space on its row, ArrowLeft/Escape inside it),
+or an overlay in front of the menu, an open submenu included, which closes on
+Escape before the menu sees it.
 
 A `DropdownMenu` closes (through `on_close`) when the focus leaves it — its
 trigger and its panel — or the window loses the keyboard: Tab past its last

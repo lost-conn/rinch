@@ -20,6 +20,23 @@ impl DomFocus for WebDocument {
         }
     }
 
+    /// The browser's `focus(options)`, after the borrow as `focus_element`
+    /// (#3767). Only the members the caller set are written, so an unset
+    /// `focusVisible` leaves the browser's own rule.
+    fn focus_element_with(&mut self, node_id: NodeId, options: rinch_core::dom::FocusOptions) {
+        if let Some(n) = self.nodes.get(&node_id.0)
+            && let Ok(el) = n.clone().dyn_into::<web_sys::HtmlElement>()
+        {
+            self.after_borrow.push(Box::new(move || {
+                let opts = web_sys::FocusOptions::new();
+                if let Some(visible) = options.focus_visible_override() {
+                    opts.set_focus_visible(visible);
+                }
+                el.focus_with_options(&opts).ok();
+            }));
+        }
+    }
+
     fn take_after_borrow(&mut self) -> Option<Box<dyn FnOnce()>> {
         if self.after_borrow.is_empty() {
             return None;
@@ -549,10 +566,7 @@ impl DomFocus for WebDocument {
         self.after_borrow.push(Box::new(move || {
             for el in candidates {
                 let _ = el.focus();
-                if browser_doc
-                    .active_element()
-                    .is_some_and(|a| el.is_same_node(Some(a.unchecked_ref())))
-                {
+                if crate::event_delegation::focus_landed_on(&browser_doc, &el) {
                     return;
                 }
             }

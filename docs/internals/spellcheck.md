@@ -275,7 +275,7 @@ Marks reach the DOM as `rinch_dom::SpellingMarks { text, ranges }` on the
 node (`RinchDocument::set_spelling_marks`): a node field, not an attribute,
 so no style invalidation; an unchanged write does nothing; a changed one is a
 paint-dirty mark (`spelling_mark_writes` counts it). Paint
-(`paint/contenteditable.rs` `paint_input_value`) draws them only while the
+(`paint/field_value.rs` `paint_input_value`) draws them only while the
 control shows exactly `text` (so an app's `value` write never shows a mark
 under the wrong letters before the next check), never on the placeholder or
 a password, only while focused for an `<input>`, and shifted past an IME
@@ -303,7 +303,13 @@ Known limit: with `require_interaction` on, a field whose value the app
 rewrites while it is unfocused is re-checked at the next interaction (until
 then its stale marks are simply not drawn).
 
-### The editor (`crates/rinch-editor-view/src/spellcheck.rs`)
+### The editor (`crates/rinch-editor-view/src/spellcheck.rs` and `spellcheck/`)
+
+The module root holds the shared types (`SpellState`, `Skip`, `Slicer`,
+`Driver`) and `wanted`; `spellcheck/plugin.rs` the plugin, `jobs.rs` what a
+check covers and the web's pieces, `handle.rs` the handle's state, queries and
+timer, `checking.rs` the checks themselves and the slices, and `tests.rs` the
+unit tests.
 
 `SpellcheckPlugin` (key `"spellcheck"`, public with `SPELLCHECK_KEY` and
 `SPELL_ERROR_CLASS`, so an editor built with `EditorHandle::new` and its own
@@ -378,7 +384,7 @@ props pass through as written.
 `contenteditable`, so the browser cannot check it, and rinch does, with the
 same plugin and the same handle code as the desktop, when the app supplied
 dictionaries. Differences, all in `crates/rinch-editor-view/src/spellcheck.rs`
-behind `web_path()` (`cfg!(target_family = "wasm")`, or a test switch that
+and `spellcheck/` behind `web_path()` (`cfg!(target_family = "wasm")`, or a test switch that
 puts a native unit test on the web's path):
 
 - **No work without dictionaries.** `set_config` settles
@@ -456,19 +462,20 @@ targets (#812), and that menu knows nothing of rinch's marks. Recorded on
 
 ### Tests
 
-`crates/rinch-spell/src/runtime.rs` (states, inheritance, types, edit
-mapping), `crates/rinch-dom/tests/it/text_and_fonts/spelling_marks_tests.rs` (the wave under
+`crates/rinch-spell/src/runtime/tests.rs` (states, inheritance, types, edit
+mapping; the module itself is split by job under `runtime/`: `fields`,
+`edits`, `config`, `state`, `snapshot`, `worker`), `crates/rinch-dom/tests/it/text_and_fonts/spelling_marks_tests.rs` (the wave under
 the named words, colour/style properties, hidden on a blurred input, stale
-text not drawn), `crates/rinch/src/app/spellcheck_tests.rs` (press / Tab /
+text not drawn), `crates/rinch/src/app/tests/spellcheck_tests.rs` (press / Tab /
 script focus, inheritance, types, the switch, an edit re-checking only its
 word, an unconfigured app doing nothing),
 `crates/rinch-components/tests/it/spellcheck_prop_2862.rs`,
 `crates/rinch-web/tests/it/document/spellcheck_2862.rs` (the browser's resolved
-`HTMLElement.spellcheck`), `crates/rinch-editor-view/src/spellcheck.rs`
-tests (marks through unrelated edits, a stale result dropped, the container's
+`HTMLElement.spellcheck`), `crates/rinch-editor-view/src/spellcheck/tests.rs`
+(marks through unrelated edits, a stale result dropped, the container's
 inherited attribute; on the web's path: a long document in slices ending
 with the desktop's marks, an edit between slices, dictionaries arriving
-later), `crates/rinch/src/app/editor_spellcheck_tests.rs`
+later), `crates/rinch/src/app/tests/editor_spellcheck_tests.rs`
 (a press marks the words as red waves over the right IFC bytes, a script
 focus marks nothing, the custom properties, the prop) and
 `crates/rinch-web/tests/it/editor/editor_spellcheck_2862.rs` (in the browser: a
@@ -507,8 +514,8 @@ its four edit rows as they are.
 
 ### The rule
 
-`text_context_menu.rs`: `prepare_target` runs the caret rule as before, then
-`spell_select_in_input` / `spell_select_in_editor`: the mark at the press
+`text_menu_target.rs`: `prepare_target` runs the caret rule as before, then
+(`text_menu_spelling.rs`) `spell_select_in_input` / `spell_select_in_editor`: the mark at the press
 (`RinchApp::spell_misspelling_at`, a field's marks while it still shows the
 text they were made for; `EditorHandle::misspelling_at`), ends included. A
 collapsed selection (or one that is exactly the word) becomes the word; any
@@ -577,7 +584,7 @@ plus `rinch-tcm-suggestion`, `rinch-tcm-add-to-dictionary` and
 `TextEditState::spelling` and runs `perform_text_edit(Suggestion(i))` /
 `AddToDictionary`; Android's toolbar does not show them yet (no UI built).
 
-Pins: `crates/rinch/src/app/spellcheck_menu_tests.rs` (rows and order, the
+Pins: `crates/rinch/src/app/tests/spellcheck_menu_tests.rs` (rows and order, the
 count, the no-suggestions cases, an unmarked word and a wider selection, a
 suggestion in an `<input>`, a `<textarea>` and the editor with one undo, Add to
 dictionary everywhere, row and seam agreeing, slow suggestions filled in),

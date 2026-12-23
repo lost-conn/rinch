@@ -45,9 +45,26 @@ impl NodeTree {
 
     /// Record a whole-document restyle: count it under `reason`, and mark the
     /// document damaged everywhere ([`PaintDamage::whole_document_damaged`](crate::PaintDamage::whole_document_damaged)).
+    ///
+    /// Called before the caller sets `invalidation.full_style_walk`. A request
+    /// for a reason the owed walk was already asked for is that same restyle,
+    /// and is counted once (#3430): a change of the colour scheme in a window
+    /// whose theme follows the scheme asks for the Device change and then for
+    /// the regenerated theme (`recompute_all_styles_full`), both `Theme`, and
+    /// one walk serves both. A request for another reason is still counted
+    /// beside it.
     pub fn note_full_restyle(&mut self, reason: crate::perf::FullRestyleReason) {
-        self.perf.full_restyle(reason);
+        let bit = 1u8 << reason as u8;
+        if !self.invalidation.full_style_walk {
+            // No walk is owed: whatever was asked for before has been walked.
+            self.invalidation.full_restyles_owed = 0;
+        }
+        if self.invalidation.full_restyles_owed & bit == 0 {
+            self.invalidation.full_restyles_owed |= bit;
+            self.perf.full_restyle(reason);
+        }
         self.damage.whole_document_damaged = true;
+        self.note_a11y_everything();
         // Whatever caused it is something every cascade reads.
         self.cascade_sharing.clear();
     }
@@ -81,8 +98,10 @@ impl NodeTree {
 
     /// If `id` is a `<textarea>` or one of its text children, queue the
     /// textarea for the extent refresh and scroll clamp the next resolve owes
-    /// it ([`Invalidation::textarea_extent_dirty`](crate::Invalidation::textarea_extent_dirty)).
-    fn note_textarea_extent_dirty(&mut self, id: RawNodeId) {
+    /// it ([`Invalidation::textarea_extent_dirty`](crate::Invalidation::textarea_extent_dirty)),
+    /// and, for a `field-sizing: content` one, the re-measure of its box
+    /// (#3203).
+    pub(crate) fn note_textarea_extent_dirty(&mut self, id: RawNodeId) {
         if self.counts.textarea_elements == 0 {
             return;
         }

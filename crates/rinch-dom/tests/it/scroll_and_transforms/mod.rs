@@ -5,6 +5,7 @@
 //! test program of its own until 2026-12-01, and this area a program of its own
 //! until 2026-12-03.
 
+mod client_box_3212_tests;
 mod contents_scroll_extent_tests;
 mod deep_overflow_kept_2054_tests;
 mod deep_overflow_kept_records_2054_tests;
@@ -19,6 +20,8 @@ mod scroll_clamp_after_layout_tests;
 mod scroll_device_snap_1543_tests;
 mod scroll_range_descendants_2054_tests;
 mod scroll_range_margin_transform_776_tests;
+mod scroll_snap_events_tests;
+mod scroll_snap_tests;
 mod scrollable_overflow_tests;
 #[cfg(feature = "software-renderer")]
 mod scrollbar_over_hoisted_1717_review_tests;

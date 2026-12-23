@@ -118,7 +118,7 @@ pub fn styles() -> String {
 
 /* Focus styles */
 .rinch-tree__node-content:focus-visible {
-    outline: 2px solid var(--rinch-primary-color);
+    outline: var(--rinch-focus-ring-width, 2px) solid var(--rinch-primary-color);
     outline-offset: 2px;
 }
 
@@ -235,3 +235,6 @@ pub fn styles() -> String {
 "#
     .to_string()
 }
+
+/// Classes that make this sheet needed (`super::CATALOG`, #3315).
+pub const TRIGGERS: &[&str] = &["rinch-tree"];

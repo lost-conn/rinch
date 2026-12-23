@@ -14,7 +14,7 @@
 //! different route.
 //!
 //! This file pins the rinch-dom half: what `tick_animations` answers and what
-//! it leaves dirty. `crates/rinch/src/app/paused_animation_frames_tests.rs`
+//! it leaves dirty. `crates/rinch/src/app/tests/paused_animation_frames_tests.rs`
 //! pins the frame clock itself, both of its readers (the redraw request and
 //! K23's "was there anything to tick").
 //!
@@ -36,7 +36,7 @@
 //! Measured: each mutant applied to the committed source, `cargo test -p
 //! rinch-dom -p rinch --no-fail-fast` run against it (86 result lines, the
 //! unmutated control green), the source restored from the commit. "shell" names
-//! fixtures in `crates/rinch/src/app/paused_animation_frames_tests.rs`; "filled"
+//! fixtures in `crates/rinch/src/app/tests/paused_animation_frames_tests.rs`; "filled"
 //! names fixtures in `filled_animation_frame_tests.rs`. Round 1 is PR #779 as
 //! first opened; round 2 is its review.
 //!
@@ -136,6 +136,11 @@ fn mount(classes: &[&str]) -> (RinchDocument, Vec<NodeId>) {
 fn a_running_animation_asks_for_frames() {
     let (mut doc, boxes) = mount(&["box spin"]);
     assert_eq!(animations(&doc, boxes[0]), 1, "precondition: registered");
+    // The first tick starts the animation at its first sample, which the
+    // cascade already wrote. A tick draws only a sample that is drawn
+    // differently (#3318): at 0.06 px a second, 10 s moves it 0.6 px.
+    doc.tick_animations();
+    doc.set_animation_clock_ms(Some(CLOCK_MS + 10_000.0));
     let _ = doc.take_dirty_nodes();
     doc.tree.damage.paint_dirty_nodes.clear();
     doc.tree.get_mut(boxes[0].0).unwrap().dirty = rinch_dom::DirtyFlags::empty();

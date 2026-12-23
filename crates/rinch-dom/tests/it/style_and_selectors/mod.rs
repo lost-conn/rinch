@@ -7,6 +7,8 @@
 
 mod attr_case_insensitive_selector_tests;
 mod attribute_name_case_tests;
+mod attribute_snapshot_nested_3541_tests;
+mod attribute_snapshot_skip_3527_tests;
 mod attribute_storage_tests;
 mod calc_tests;
 mod computed_style_tests;
@@ -15,8 +17,13 @@ mod contents_wrapper_inherited_style_tests;
 mod detached_style_roots_tests;
 #[cfg(feature = "software-renderer")]
 mod empty_content_pseudo_tests;
+mod focus_visible_text_fields_3758_tests;
+mod focus_visible_user_modify_3768_tests;
 #[cfg(feature = "software-renderer")]
 mod generated_boxes_survive_text_1630_tests;
+mod has_3604_3611_tests;
+mod has_child_list_twin_3598_tests;
+mod has_structural_3551_tests;
 mod id_selector_tests;
 mod identical_attribute_write_tests;
 mod inline_style_case_tests;
@@ -38,6 +45,10 @@ mod recascade_only_2571_tests;
 #[cfg(feature = "software-renderer")]
 mod reinserted_subtree_style_tests;
 mod rem_tests;
+mod root_element_scroll_style_3512_tests;
+mod root_element_style_3190_tests;
+mod root_element_viewport_3500_3501_tests;
+mod scroll_snap_properties_tests;
 mod set_style_shorthand_overlap_tests;
 mod sibling_attr_restyle_tests;
 mod sibling_class_restyle_tests;

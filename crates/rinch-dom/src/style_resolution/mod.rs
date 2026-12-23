@@ -16,29 +16,49 @@
 //! - `animated_cascade`, `style_sharing`: cascading with animation samples, and
 //!   sharing equal computed styles;
 //! - `cascade_element`, `cascade_sharing`: cascading one element, and sharing
-//!   one Stylo style between elements whose cascades had the same inputs.
+//!   one Stylo style between elements whose cascades had the same inputs;
+//! - `unused_styles`: freeing the styles, rule nodes and declaration blocks
+//!   no element holds any more, each frame.
 
 mod animated_cascade;
+mod attribute_invalidation;
 mod author_sheets;
 mod being_rendered;
 mod cascade_element;
 mod cascade_sharing;
 mod child_cascade;
+mod child_list_invalidation;
+mod component_sheets;
 mod device;
 mod invalidation;
+mod layer_order;
+mod list_markers;
+mod media_font;
+mod normal_line;
+mod nth_of_invalidation;
 mod pseudo;
 mod recompute;
+mod relative_invalidation;
+mod relative_position;
 mod resolve;
 mod sheets;
 mod state_tracking;
+mod style_check;
 mod style_parents;
 mod style_sharing;
 mod stylo_sharing_stats;
+pub(crate) mod taffy_base;
 mod taffy_style;
 mod taffy_sync;
+mod unused_styles;
 
+pub(crate) use author_sheets::SheetSource;
 pub(crate) use cascade_sharing::CascadeSharingCache;
-pub(crate) use sheets::{LayerPath, StyleElementSheet};
+pub(crate) use child_list_invalidation::Insertion;
+pub(crate) use component_sheets::ComponentSheetState;
+pub(crate) use layer_order::LayerPath;
+pub(crate) use relative_position::ChildListChange;
+pub(crate) use sheets::StyleElementSheet;
 pub use style_sharing::ComputedStyleSharing;
 pub(crate) use style_sharing::StyleSharingCache;
 pub use stylo_sharing_stats::StyloStyleSharing;

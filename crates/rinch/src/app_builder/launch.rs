@@ -3,11 +3,7 @@
 
 #[cfg(all(
     feature = "windowing",
-    any(
-        target_os = "linux",
-        target_os = "windows",
-        not(feature = "native-menus")
-    )
+    any(freedesktop, target_os = "windows", not(feature = "native-menus"))
 ))]
 use super::menu_bar::run_desktop_in_app_bar;
 use super::*;
@@ -22,7 +18,15 @@ where
     #[cfg(feature = "windowing")]
     pub(crate) fn into_startup(self) -> Startup<F> {
         Startup {
-            props: resolve_window_props(self.props, self.title, self.size),
+            props: resolve_window_props(
+                self.props,
+                WindowOverrides {
+                    title: self.title,
+                    size: self.size,
+                    min_size: self.min_size,
+                    max_size: self.max_size,
+                },
+            ),
             theme: self.theme.unwrap_or_default(),
             fonts: self.fonts,
             font_defaults: self.font_defaults,
@@ -35,14 +39,19 @@ where
             exit_when: self.exit_when,
             windowless: self.windowless,
             title_tooltips: self.title_tooltips,
+            startup_focus_ring: self.startup_focus_ring,
             font_warmup: self.font_warmup,
+            release_startup_pages: self.release_startup_pages,
             smooth_wheel_scroll: self.smooth_wheel_scroll,
             devtools: self.devtools,
             debug_interface: self.debug_interface,
             vsync: self.vsync,
+            animation: self.animation,
             text_rasterization: self.text_rasterization,
             #[cfg(feature = "gpu-renderer")]
             gpu_antialiasing: self.gpu_antialiasing,
+            #[cfg(feature = "gpu-renderer")]
+            gpu_preference: self.gpu_preference,
             activation_policy: self.activation_policy,
             #[cfg(feature = "gpu-renderer")]
             gpu: self.gpu,
@@ -181,14 +190,19 @@ where
             exit_when,
             windowless,
             title_tooltips,
+            startup_focus_ring,
             font_warmup,
+            release_startup_pages,
             smooth_wheel_scroll,
             devtools,
             debug_interface,
             vsync,
+            animation,
             text_rasterization,
             #[cfg(feature = "gpu-renderer")]
             gpu_antialiasing,
+            #[cfg(feature = "gpu-renderer")]
+            gpu_preference,
             activation_policy,
             #[cfg(feature = "gpu-renderer")]
             gpu,
@@ -196,9 +210,14 @@ where
         // The app's text rasterization; the OS's settings it follows are read
         // when the first glyph run is painted (#2286, #2773).
         crate::text_rasterization::set_text_rasterization(text_rasterization);
+        // The animation rate cap and the hidden-window policy (#3328, #3329).
+        animation.apply();
         // The OS's reduced-motion setting (#2209), read again whenever a
         // window gains focus.
         crate::reduced_motion::refresh_from_os();
+        // The desktop's colour scheme (#3277), read before the theme is made
+        // and followed while the app runs.
+        crate::color_scheme::start_following_os();
         // The app's spellcheck settings, for its text fields and editors
         // (#2862). Installing them loads nothing: the dictionaries are read
         // on the checking thread when the user first edits or focuses a field.
@@ -206,6 +225,11 @@ where
         #[cfg(feature = "gpu-renderer")]
         if let Some(mode) = gpu_antialiasing {
             crate::gpu_antialiasing::set_gpu_antialiasing(mode);
+        }
+        // Before the window exists: its renderer picks the adapter (#3364).
+        #[cfg(feature = "gpu-renderer")]
+        if let Some(preference) = gpu_preference {
+            crate::gpu_preference::set_requested(preference);
         }
         // Before any font context exists: the documents' contexts take the
         // generic families from it (#2255).
@@ -217,9 +241,11 @@ where
         // (#2774), then sleeps in inotify until something it read changes.
         crate::system_font_watch::start_default();
         crate::app::set_title_tooltips_default(title_tooltips);
+        crate::app::set_startup_focus_ring_default(startup_focus_ring);
         // After the font defaults above: the warm-up heads its lists with
         // them.
         crate::font_warmup::app_started(font_warmup);
+        crate::startup_pages::app_started(release_startup_pages);
         crate::app::set_smooth_wheel_scroll_default(smooth_wheel_scroll);
         crate::app::set_devtools_default(devtools);
         crate::shell::rinch_runtime::set_debug_interface_default(debug_interface);
@@ -248,9 +274,9 @@ where
 
         // Every Linux window draws its menu bar in the document, and so does
         // every window of a build without the native menus (#2435).
-        #[cfg(any(target_os = "linux", not(feature = "native-menus")))]
+        #[cfg(any(freedesktop, not(feature = "native-menus")))]
         {
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(freedesktop))]
             if menus.is_some() {
                 tracing::debug!(
                     "rinch was built without `native-menus`: the menu bar is drawn in \
@@ -269,7 +295,7 @@ where
             return run_desktop_in_app_bar(component, props, menus, &fonts);
         }
 
-        #[cfg(all(not(target_os = "linux"), feature = "native-menus"))]
+        #[cfg(all(not(freedesktop), feature = "native-menus"))]
         {
             let native_menu = menus.map(|menus| {
                 let refs: Vec<(&str, crate::menu::Menu)> = menus
@@ -320,6 +346,7 @@ where
             rinch_dom::fonts::set_font_defaults(defaults);
         }
         crate::text_rasterization::set_text_rasterization(self.text_rasterization);
+        self.animation.apply();
         rinch_spell::runtime::set_config(self.spellcheck.clone());
         crate::setup_theme_css(&self.theme.unwrap_or_default());
         crate::shell::android_runtime::run_component(android_app, self.component, &self.fonts);

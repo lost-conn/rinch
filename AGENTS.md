@@ -36,8 +36,8 @@ list if something looks off.
 
 | Crate | Role |
 |---|---|
-| `rinch` | Facade + desktop runtime. `app/` (platform-agnostic app logic), `shell/` (winit + renderer), `menu/`, `editor/` (desktop editor wiring), `embed.rs`, `render_surface.rs`. |
-| `rinch-core` | The reactive kernel and the DOM abstraction. `reactive/` (Signal, Effect, Memo, Scope), `dom/` (NodeHandle, RenderScope, `DomDocument`), `events/`, control flow (`show.rs`, `for_loop.rs`, `match_dom.rs`), `context.rs`, `timer.rs`. Almost no external deps. |
+| `rinch` | Facade + desktop runtime. `app/` (platform-agnostic app logic), `shell/` (winit + renderer), `menu/`, `editor/` (desktop editor wiring), `embed.rs` + `embed/`, `render_surface/`. |
+| `rinch-core` | The reactive kernel and the DOM abstraction. `reactive/` (Signal, Effect, Memo, Scope), `dom/` (NodeHandle, RenderScope, `DomDocument`), `events/`, control flow (`show.rs`, `for_loop.rs`, `match_dom.rs`), `context/`, `timer.rs`. Almost no external deps. |
 | `rinch-macros` | `rsx!` and `#[component]`. |
 | `rinch-platform` | Platform abstraction traits: `PlatformWindow`, `PlatformRenderer`, `PlatformEventLoop`, `PlatformMenu`, plus `PlatformEvent` / `AppAction`. |
 | `rinch-dom` | CSS + layout + paint engine (Stylo, Taffy, Parley, Vello/tiny-skia). The heaviest crate. |
@@ -101,8 +101,8 @@ rinch (facade)
   ├── rinch-core, rinch-macros, rinch-platform   (always)
   ├── rinch-dom, rinch-editable, rinch-editor-core, rinch-editor-view,
   │   winit, parley, softbuffer                  (windowing feature)
-  ├── muda (on Linux: GTK 3 with GLib, GIO,      (native-menus → implies windowing)
-  │   ATK, Cairo, Pango, gdk-pixbuf, + libxdo)   (desktop = windowing + native-menus)
+  ├── muda (on Linux, BSDs: GTK 3 with GLib,     (native-menus → implies windowing)
+  │   GIO, ATK, Cairo, Pango, gdk-pixbuf)        (desktop = windowing + native-menus)
   │                                              (a11y, collaboration, global-hotkeys
   │                                               → imply windowing, not desktop)
   ├── vello, wgpu, rinch-renderer                (gpu-renderer → implies windowing;
@@ -246,7 +246,7 @@ functions `show_dom()` / `for_each_dom_typed()` / `match_dom()`).
 `reactive/scope.rs` (ownership, disposal, the dispose fixpoint) and `reactive/mod.rs`
 (the runtime, subscriber sets, flush) are the most dangerous files in the workspace: a
 bug there breaks every app. `reactive/signal.rs`, `effect.rs`, `memo.rs` sit on top.
-`dom/traits/` (`DomDocument` and its supertraits), `dom/mod.rs` (`NodeHandle`) and `dom/render_scope.rs`
+`dom/traits/` (`DomDocument` and its supertraits), `dom/mod.rs` (`NodeHandle`) and `dom/render_scope.rs` + `dom/render_scope/`
 (`RenderScope`) are the contract between the reactive layer and every renderer, so a
 signature change there ripples into `rinch-dom`, `rinch-web`, `rinch-editor-view` and
 `rinch` at once.
@@ -258,7 +258,7 @@ crates test against the seam without a renderer. Prefer it over reaching for
 ### rinch-dom (CSS + layout + paint)
 
 `ifc.rs` (inline formatting / Parley), `paint/` (the `Painter` trait plus the Vello and
-tiny-skia backends), `layout_engine.rs` + `layout.rs` (Taffy), `computed_style/` (Stylo
+tiny-skia backends), `layout_engine/` + `layout.rs` (Taffy), `computed_style/` (Stylo
 → computed values), `style_resolution/`, `stylesheet/`, `dom_impl/` (`RinchDocument`),
 `stylo_impl.rs` (the Stylo DOM trait impls).
 
@@ -280,11 +280,12 @@ usually shows up as a type error at the component's field, not as a macro diagno
 
 ### rinch (desktop runtime / facade)
 
-`app/event_dispatch.rs` and `app/mod.rs` are the highest-coupling files — event
+`app/event_dispatch.rs` and `RinchApp` (`app/rinch_app.rs`, its methods in the
+modules beside it) are the highest-coupling code — event
 processing, hit testing, focus, the render loop. `shell/rinch_runtime.rs` owns the
 winit event loop and window creation. Also here: `shell/desktop.rs` (wgpu / GPU device
-injection), `shell/softbuffer_renderer.rs`, `shell/devtools_panel.rs`,
-`render_surface.rs`, `embed.rs`, `menu/`, `editor/`.
+injection), `shell/softbuffer_renderer.rs`, `shell/devtools_panel.rs` + `shell/devtools_panel/`,
+`render_surface/`, `embed.rs` + `embed/`, `menu/`, `editor/`.
 
 The `prelude` re-exports everything downstream users need; feature flags gate the heavy
 dependencies.
@@ -331,7 +332,8 @@ packages a PR changes and their dependents), `clippy`, `clippy-wasm` (per-crate 
 for `rinch-core`, `rinch-editor-core`, `rinch-editor-collab`, `rinch-editor-view`,
 `rinch-http`, `rinch-ws`, `rinch-web`) and `fmt`; on landing on `develop`
 (`.github/workflows/landing.yml`), `test` (workspace tests **plus** explicit feature-gated
-sets) and `test-wasm` (headless Chrome and Firefox, for `rinch-storage` and `rinch-web`).
+sets), `test-wasm` (headless Chrome and Firefox, for `rinch-storage` and `rinch-web`), and
+the lints and `docs (full)` again, so that one run holds every check `main` requires (#3446).
 
 **Live tests that need a compositor or a D-Bus bus run in an isolated session,
 always** (issue #2429): `scripts/isolated-session.sh [--kwin [KWIN_OPTION...]] --
@@ -354,9 +356,10 @@ gated test, add its feature combination to the "Run feature-gated tests" step; d
 assume the workspace run covers it. (`--all-features` is not an option — it pulls a
 transitive `ashpd` that fails to build.)
 
-**System deps (Linux):** GTK3, GLib, ATK, Cairo, Pango, gdk-pixbuf, libxdo
+**System deps (Linux):** GTK3, GLib, ATK, Cairo, Pango, gdk-pixbuf
 development packages. They come with muda (`native-menus`, in `desktop`):
-GTK 3 brings GLib, ATK, Cairo, Pango and gdk-pixbuf with it, and muda adds libxdo. A
+GTK 3 brings GLib, ATK, Cairo, Pango and gdk-pixbuf with it (muda 0.21 dropped
+libxdo, #3716). A
 `windowing` build without the native menus needs none of them (#2435). The whole
 workspace also needs ALSA (`rinch-av`) and PipeWire (`rinch-screen-capture`).
 rinch-video loads libmpv at run time and needs nothing of it to build (#3116); its

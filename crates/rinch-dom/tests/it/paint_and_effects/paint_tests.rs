@@ -1652,7 +1652,7 @@ mod svg_paint {
     }
 }
 
-/// Regression for the paint half of issue #61 (see `ifc.rs`,
+/// Regression for the paint half of issue #61 (see `ifc/`,
 /// `mark_inline_descendants`).
 ///
 /// rsx emits a comment marker for every `if`/`for`/`match`/component, and a
@@ -1869,9 +1869,8 @@ fn test_inline_after_a_block_wrapper_is_not_orphaned() {
         ),
         None => assert!(
             doc.tree
-                .get(text.0)
-                .unwrap()
-                .taffy_id
+                .taffy
+                .taffy_of_node(text.0)
                 .and_then(|t| doc.tree.taffy.parent(t))
                 .is_some()
                 || doc.tree.get(text_wrapper.0).unwrap().ifc_root.is_none(),
@@ -2757,10 +2756,10 @@ mod software_video_inline {
 //     `painter.push_layer(BlendMode::Normal, opacity, node_transform, &rect.into())`,
 //     where `rect` is the same `Rect` the background and borders are painted
 //     into.
-//   * `paint/skia_painter.rs` names that parameter `_bounds` and never reads
+//   * `paint/skia_painter/layers.rs` names that parameter `_bounds` and never reads
 //     it. Its layer is a full-surface pixmap and `pop_layer` composites the
 //     whole thing back, so nothing is clipped, ever.
-//   * `paint/vello_painter.rs` hands it to `vello::Scene::push_layer`, whose
+//   * `paint/vello_painter/` hands it to `vello::Scene::push_layer`, whose
 //     documentation is unambiguous: "Every drawing command after this call
 //     will be clipped by the shape until the layer is popped."
 //
@@ -3625,7 +3624,7 @@ mod opacity_layer_bounds {
 /// separate question, and `TinySkiaPainter` truncated the premultiply on both
 /// of its glyph paths — so text, which none of these fixtures touch, carried
 /// exactly the bias this module is about. That half now lives in
-/// `glyph_premultiply_tests.rs` and in `skia_painter.rs`'s own
+/// `glyph_premultiply_tests.rs` and in `skia_painter`'s own
 /// `premultiply_tests`.
 ///
 /// The *apparent* direction differs, which is worth knowing before reading the

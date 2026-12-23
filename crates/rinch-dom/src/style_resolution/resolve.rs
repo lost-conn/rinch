@@ -28,6 +28,14 @@ impl RinchDocument {
         // stamps vouch for, before and during its walk (#2627).
         crate::node::invalidate_sibling_marks();
         self.resolve_styles_inner();
+        // The focused element's `:focus-visible` reads its editability from
+        // the style just computed (#3768). Once: a rule making
+        // `-webkit-user-modify` depend on `:focus-visible` would flip it back,
+        // and is left as the second pass computes it.
+        if self.sync_focused_editable() {
+            crate::node::invalidate_sibling_marks();
+            self.resolve_styles_inner();
+        }
         crate::node::invalidate_sibling_marks();
         self.tree
             .perf
@@ -145,14 +153,22 @@ impl RinchDocument {
         // a root an earlier walk already reached — every node a walk cascades
         // has its hint and dirty-descendants bit cleared — is skipped as
         // having nothing left to do.
-        let mut sorted: Vec<(RawNodeId, usize)> = roots
-            .into_iter()
-            .filter_map(|id| Some((id, self.depth_if_connected(id)?)))
-            .collect();
+        let mut roots = roots;
+        let mut sorted = std::mem::take(&mut self.style_root_order);
+        sorted.extend(
+            roots
+                .drain(..)
+                .filter_map(|id| Some((id, self.depth_if_connected(id)?))),
+        );
+        // Both lists keep their room for the next frame (#3527): nothing has
+        // pushed a root since the take above.
+        if self.tree.invalidation.style_roots.is_empty() {
+            self.tree.invalidation.style_roots = roots;
+        }
         sorted.sort_unstable_by_key(|&(_, depth)| depth);
         sorted.dedup_by_key(|entry| entry.0);
 
-        for (root_id, _depth) in sorted {
+        for &(root_id, _depth) in &sorted {
             // A non-element root (the document node) is walked for whatever
             // below it needs a visit.
             if self.tree.nodes[root_id].is_element() && !self.node_needs_style_visit(root_id) {
@@ -162,6 +178,8 @@ impl RinchDocument {
             self.fill_style_bloom_for(root_id);
             self.resolve_styles_recursive(root_id, parent_style, ChildCascade::Skip, false);
         }
+        sorted.clear();
+        self.style_root_order = sorted;
     }
 
     /// Mark a node the style walk re-cascaded as paint-dirty. Only the paint
@@ -432,9 +450,11 @@ impl RinchDocument {
         // match it as one, which no pseudo rule does and a `span` rule must not
         // (#1004). Its style is the originator's to write — every cascade of
         // the originator gives it a fresh pseudo cascade, in place (#1023) —
-        // so the walk leaves it, and its text child, alone. A list marker is a pseudo-element node with
-        // no pseudo style, and is cascaded as before.
-        if node.is_pseudo_element && old_style.as_ref().is_some_and(|s| s.is_pseudo_style()) {
+        // so the walk leaves it, and its text child, alone — also when a full
+        // restyle has dropped its cached style, which the originator's cascade
+        // (run first, as its parent) has refilled (#3433). A list marker is a
+        // pseudo-element node with no pseudo style, and is cascaded as before.
+        if node.is_generated_box() {
             return;
         }
         let needs_cascade = match &old_style {
@@ -518,7 +538,7 @@ impl RinchDocument {
                     if !n.is_pseudo_element {
                         continue;
                     }
-                    match (n.is_generated_box(), n.is_generated_after) {
+                    match (n.is_generated_box(), n.is_generated_after()) {
                         (true, false) if kept_before.is_none() => kept_before = Some(cid),
                         (true, true) if kept_after.is_none() => kept_after = Some(cid),
                         _ => markers.push(cid),
